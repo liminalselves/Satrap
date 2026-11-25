@@ -294,7 +294,7 @@ class SimpleSession(Session, _SessionFeatures):
             from satrap.core.telemetry.capture import current_scope
 
             call_id = uuid4().hex
-            model_config = getattr(self, "model_config", "") or getattr(self._init_llm, "model_config", "") or current_scope().model_config
+            model_config = getattr(self, "model_config", "") or getattr(self.llm, "model_config_name", "") or current_scope().model_config
             model_id = str(getattr(self.llm, "model", "") or "")
             ctx = HandlerContext(
                 config=HandlerConfig(
