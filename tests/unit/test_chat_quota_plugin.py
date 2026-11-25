@@ -259,6 +259,135 @@ def test_isolated_first_spillover_and_all_pools_snapshot(
     assert {s.scope for s in eval_3.exceeded_scopes} == {"isolated:claude", "shared"}
 
 
+def test_multi_window_limits_on_pools_and_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """共享池, 独立池与分组同时配置多条天/周/小时限额时按与(AND)语义生效并正确溢出与展示"""
+    layout, models, cfg_mgr, store = _setup_quota_env(tmp_path, monkeypatch)
+    # 2026-11-25 15:00 UTC (周三), 同周周一 2026-11-23 10:00 UTC
+    now_ts = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc).timestamp()
+    monday_ts = datetime(2026, 11, 23, 10, 0, tzinfo=timezone.utc).timestamp()
+
+    # gpt (shared): 本周一消耗 $18, 今日消耗 $8 (日=$8 < $10, 周=$26 >= $25)
+    _append_usage(store, "mw_gpt_mon", "gpt", monday_ts, uncached_input=18_000_000)
+    _append_usage(store, "mw_gpt_today", "gpt", now_ts - 600, uncached_input=8_000_000)
+    # deepseek (isolated: 5小时上限 $3, 日上限 $10): 2小时前消耗 $3.5
+    _append_usage(store, "mw_ds_2h", "deepseek", now_ts - 7200, uncached_input=3_500_000)
+    # claude (isolated_first: 日上限 $5, 周上限 $20): 本周一消耗 $14, 今日消耗 $6 (今日溢出 $1 到共享池)
+    _append_usage(store, "mw_claude_mon", "claude", monday_ts, uncached_input=14_000_000)
+    _append_usage(store, "mw_claude_today", "claude", now_ts - 300, uncached_input=6_000_000)
+
+    config: dict[str, Any] = {
+        "enabled_enforce": True,
+        "currency_symbol": "$",
+        "price_unit_tokens": 1_000_000,
+        "timezone": "UTC",
+        "default_pricing": {"input": 1.0, "cache_read": 0.1, "cache_write": 1.25, "output": 3.0},
+        "model_pricing": [],
+        "shared_pool": {
+            "enabled": True,
+            "hours_limit": {"enabled": False, "window_value": 5, "limit": 5.0},
+            "day_limit": {"enabled": True, "window_value": 1, "limit": 10.0},
+            "week_limit": {"enabled": True, "window_value": 1, "limit": 25.0},
+            "month_limit": {"enabled": False, "window_value": 1, "limit": 75.0},
+        },
+        "model_policies": [
+            {
+                "model": "deepseek",
+                "pool": "isolated",
+                "hours_limit": {"enabled": True, "window_value": 5, "limit": 3.0},
+                "day_limit": {"enabled": True, "window_value": 1, "limit": 10.0},
+                "week_limit": {"enabled": False, "window_value": 1, "limit": 20.0},
+                "month_limit": {"enabled": False, "window_value": 1, "limit": 50.0},
+            },
+            {
+                "model": "claude",
+                "pool": "isolated_first",
+                "hours_limit": {"enabled": False, "window_value": 5, "limit": 5.0},
+                "day_limit": {"enabled": True, "window_value": 1, "limit": 5.0},
+                "week_limit": {"enabled": True, "window_value": 1, "limit": 20.0},
+                "month_limit": {"enabled": False, "window_value": 1, "limit": 50.0},
+            },
+        ],
+        "groups": [
+            {
+                "id": "eng",
+                "name": "工程组",
+                "models": ["gpt", "claude"],
+                "hours_limit": {"enabled": False, "window_value": 5, "limit": 10.0},
+                "day_limit": {"enabled": True, "window_value": 1, "limit": 15.0},
+                "week_limit": {"enabled": False, "window_value": 1, "limit": 30.0},
+                "month_limit": {"enabled": True, "window_value": 1, "limit": 50.0},
+            },
+        ],
+    }
+    host = StandalonePluginHost("chat_quota", _storage_layout=layout, _model_reader=models, _config_manager=cfg_mgr)
+
+    # deepseek 仅 5h 超限 ($3.5 >= $3, 日=$3.5 < $10) -> 即刻拦截
+    eval_ds = evaluate_model_quota("deepseek", config, host, now=now_ts)
+    assert eval_ds.blocked is True
+    assert [s.scope for s in eval_ds.exceeded_scopes] == ["isolated:deepseek:hours:5"]
+
+    # gpt 共享池日规则未超 ($8 + claude溢出$1 = $9 < $10), 周规则已超 ($26 + $1 = $27 >= $25), eng组未超(月=$46 < $50) -> 仅周规则触发拦截
+    eval_gpt = evaluate_model_quota("gpt", config, host, now=now_ts)
+    assert eval_gpt.blocked is True
+    assert [s.scope for s in eval_gpt.exceeded_scopes] == ["shared:week:1"]
+
+    # claude: 独立池日规则已耗尽 ($6 >= $5 -> 转入共享池$1), 周规则未超 ($20 <= $20 为 >=20! 注意: 周=20>=20 也命中独立池周上限); 共享池周规则已超 -> 阻断
+    eval_claude = evaluate_model_quota("claude", config, host, now=now_ts)
+    assert eval_claude.blocked is True
+    assert {s.scope for s in eval_claude.exceeded_scopes} == {
+        "isolated:claude:day:1",
+        "isolated:claude:week:1",
+        "shared:week:1",
+    }
+
+    snap = build_frontend_snapshot(
+        FrontendViewContext(slot="chat-bar", model_config="claude"),
+        config,
+        host,
+        now=now_ts,
+    )
+    assert [item["scope"] for item in snap["all_scopes"]] == [
+        "isolated:claude:day:1",
+        "isolated:claude:week:1",
+        "shared:day:1",
+        "shared:week:1",
+        "group:eng:day:1",
+        "group:eng:month:1",
+        "isolated:deepseek:hours:5",
+        "isolated:deepseek:day:1",
+    ]
+    # 调额与重置支持直接定位多规则作用域键 shared:week:1
+    from satrap.expend.plugins.chat_quota.engine import find_scope_window_key, record_quota_adjustment
+
+    wkey = find_scope_window_key(config, "shared:week:1", now=now_ts)
+    assert wkey.startswith("week:")
+    record_quota_adjustment(host, "shared:week:1", 5.0, window_key=wkey, now=now_ts)
+    eval_gpt_after = evaluate_model_quota("gpt", config, host, now=now_ts)
+    assert eval_gpt_after.blocked is False
+
+    # 停用所有周期开关不崩溃且返回空作用域; 验证 meta.yaml 默认生成四周期对象
+    disabled_cfg = {
+        **config,
+        "shared_pool": {
+            "enabled": True,
+            "hours_limit": {"enabled": False, "window_value": 5, "limit": 5.0},
+            "day_limit": {"enabled": False, "window_value": 1, "limit": 10.0},
+            "week_limit": {"enabled": False, "window_value": 1, "limit": 25.0},
+            "month_limit": {"enabled": False, "window_value": 1, "limit": 75.0},
+        },
+        "model_policies": [],
+        "groups": [],
+    }
+    assert evaluate_model_quota("gpt", disabled_cfg, host, now=now_ts).blocked is False
+    entry = PluginCatalog(preset_dir=PLUGINS_PRESET_DIR, user_dir=tmp_path / "u").get("chat_quota")
+    assert entry is not None
+    default_shared = entry.config_schema["shared_pool"].default_value()
+    assert set(default_shared) == {"enabled", "hours_limit", "day_limit", "week_limit", "month_limit"}
+
+
 def test_chat_quota_handler_and_frontend_actions_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

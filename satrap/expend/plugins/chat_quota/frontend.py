@@ -39,6 +39,16 @@ def get_frontend_data(
     return build_frontend_snapshot(context, config, plugin_host)
 
 
+def _default_period_fields() -> dict[str, dict[str, Any]]:
+    """构造新独立策略条目的四类周期开关默认对象"""
+    return {
+        "hours_limit": {"enabled": False, "window_value": 5, "limit": 5.0},
+        "day_limit": {"enabled": True, "window_value": 1, "limit": 5.0},
+        "week_limit": {"enabled": False, "window_value": 1, "limit": 20.0},
+        "month_limit": {"enabled": False, "window_value": 1, "limit": 50.0},
+    }
+
+
 def _update_model_pool_policies(
     config: dict[str, Any],
     model_name: str,
@@ -48,6 +58,7 @@ def _update_model_pool_policies(
     raw_list = config.get("model_policies")
     policies: list[dict[str, Any]] = []
     updated = False
+    period_keys = {"hours_limit", "day_limit", "week_limit", "month_limit", "limits", "window_type"}
     if isinstance(raw_list, list):
         for item in raw_list:
             if not isinstance(item, dict):
@@ -55,18 +66,15 @@ def _update_model_pool_policies(
             entry = dict(item)
             if str(entry.get("model") or "").strip() == model_name:
                 entry["pool"] = pool
-                entry.setdefault("window_type", "day")
-                entry.setdefault("window_value", 1)
-                entry.setdefault("limit", 5.0)
+                if not any(k in entry for k in period_keys):
+                    entry.update(_default_period_fields())
                 updated = True
             policies.append(entry)
     if not updated:
         policies.append({
             "model": model_name,
             "pool": pool,
-            "window_type": "day",
-            "window_value": 1,
-            "limit": 5.0,
+            **_default_period_fields(),
         })
     return policies
 

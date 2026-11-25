@@ -543,7 +543,8 @@ def _evaluate_scopes(
             pool_mode = str(spec.get("pool_mode") or "isolated")
             if pool_mode == "isolated_first" and shared_pool_enabled:
                 overflow = max(0.0, raw_used - effective_limit)
-                isolated_overflow[model_name] = overflow
+                if overflow > isolated_overflow.get(model_name, 0.0):
+                    isolated_overflow[model_name] = overflow
                 used = min(raw_used, effective_limit)
                 exceeded = telemetry_enabled and (raw_used >= effective_limit)
                 if exceeded and overflow > 0:
@@ -591,6 +592,95 @@ def _evaluate_scopes(
     return statuses, breakdown_usage
 
 
+def _rule_label_suffix(window_type: str, window_value: int) -> str:
+    """生成多规则场景下的周期简短展示标签"""
+    wtype = window_type if window_type in VALID_WINDOW_TYPES else "day"
+    wval = max(1, int(window_value))
+    if wtype == "hours":
+        return f"{wval}小时"
+    if wtype == "day":
+        return "日" if wval == 1 else f"{wval}日"
+    if wtype == "week":
+        return "周" if wval == 1 else f"{wval}周"
+    return "月" if wval == 1 else f"{wval}月"
+
+
+_PERIOD_FIELD_DEFS: tuple[tuple[str, str, int], ...] = (
+    ("hours_limit", "hours", 5),
+    ("day_limit", "day", 1),
+    ("week_limit", "week", 1),
+    ("month_limit", "month", 1),
+)
+"""四类固定周期开关字段与默认窗口定义, 结构上避免同周期重复配置"""
+
+
+def _extract_limit_rules(
+    entry: Mapping[str, Any],
+    *,
+    default_window_type: str,
+    default_limit: float,
+) -> list[dict[str, Any]]:
+    """
+    提取限额池或分组的多条周期限额规则;
+    优先读取四类固定周期开关字段 (hours_limit / day_limit / week_limit / month_limit),
+    同时兼容旧版 limits 数组及单条扁平字段
+
+    参数:
+    - entry: shared_pool, model_policies 项或 groups 项字典
+    - default_window_type: 缺省周期类型
+    - default_limit: 缺省上限金额
+
+    返回:
+    - 规范化后的已启用限额规则列表, 每项包含 tag, suffix, window_type, window_value, limit
+    """
+    raw_rules: list[dict[str, Any]] = []
+    if any(field_key in entry for field_key, _, _ in _PERIOD_FIELD_DEFS):
+        for field_key, wtype, default_val in _PERIOD_FIELD_DEFS:
+            sub = entry.get(field_key)
+            if not isinstance(sub, Mapping) or not bool(sub.get("enabled", False)):
+                continue
+            wval = _safe_int(sub.get("window_value"), default_val, minimum=1)
+            limit_val = max(0.0, _safe_float(sub.get("limit"), default_limit))
+            raw_rules.append({"window_type": wtype, "window_value": wval, "limit": limit_val})
+        if not raw_rules:
+            return []
+    else:
+        limits_raw = entry.get("limits")
+        if isinstance(limits_raw, list) and limits_raw:
+            for item in cast(list[object], limits_raw):
+                if not isinstance(item, Mapping):
+                    continue
+                if item.get("enabled") is False:
+                    continue
+                wtype = str(item.get("window_type") or default_window_type).strip()
+                if wtype not in VALID_WINDOW_TYPES:
+                    wtype = default_window_type
+                wval = _safe_int(item.get("window_value"), 1, minimum=1)
+                limit_val = max(0.0, _safe_float(item.get("limit"), default_limit))
+                raw_rules.append({"window_type": wtype, "window_value": wval, "limit": limit_val})
+
+        if not raw_rules:
+            wtype = str(entry.get("window_type") or default_window_type).strip()
+            if wtype not in VALID_WINDOW_TYPES:
+                wtype = default_window_type
+            wval = _safe_int(entry.get("window_value"), 1, minimum=1)
+            limit_val = max(0.0, _safe_float(entry.get("limit"), default_limit))
+            raw_rules.append({"window_type": wtype, "window_value": wval, "limit": limit_val})
+
+    seen_tags: dict[str, int] = {}
+    rules: list[dict[str, Any]] = []
+    for item in raw_rules:
+        base_tag = f"{item['window_type']}:{item['window_value']}"
+        count = seen_tags.get(base_tag, 0) + 1
+        seen_tags[base_tag] = count
+        tag = base_tag if count == 1 else f"{base_tag}#{count}"
+        suffix = _rule_label_suffix(str(item["window_type"]), int(item["window_value"]))
+        if count > 1:
+            suffix = f"{suffix}#{count}"
+        rules.append({**item, "tag": tag, "suffix": suffix})
+    return rules
+
+
 def find_scope_window_key(
     config: Mapping[str, Any],
     scope: str,
@@ -600,50 +690,33 @@ def find_scope_window_key(
     """查找指定作用域名称对应的当前周期 window_key, 未知范围抛 ValueError"""
     tz_name = str(config.get("timezone") or "Asia/Shanghai")
     now_ts = time.time() if now is None else float(now)
-    if scope == "shared":
-        shared_raw = config.get("shared_pool")
-        shared: Mapping[str, Any] = cast(Mapping[str, Any], shared_raw) if isinstance(shared_raw, Mapping) else {}
-        bounds = compute_window(
-            str(shared.get("window_type") or "day"),
-            _safe_int(shared.get("window_value"), 1, minimum=1),
-            tz_name,
-            now=now_ts,
-        )
-        return bounds.window_key
+    extra: list[str] = []
     if scope.startswith("isolated:"):
-        target_model = scope[len("isolated:"):]
-        policy = _model_policy_map(config).get(target_model)
-        if policy is None:
-            raise ValueError(f"未找到独立池配置: {target_model}")
-        bounds = compute_window(
-            str(policy.get("window_type") or "day"),
-            _safe_int(policy.get("window_value"), 1, minimum=1),
-            tz_name,
-            now=now_ts,
-        )
-        return bounds.window_key
-    if scope.startswith("group:"):
-        target_id = scope[len("group:"):]
-        groups_raw = config.get("groups")
-        groups: list[object] = list(cast(list[object], groups_raw)) if isinstance(groups_raw, list) else []
-        for grp in groups:
-            if isinstance(grp, Mapping) and str(grp.get("id") or "").strip() == target_id:
-                bounds = compute_window(
-                    str(grp.get("window_type") or "month"),
-                    _safe_int(grp.get("window_value"), 1, minimum=1),
-                    tz_name,
-                    now=now_ts,
-                )
-                return bounds.window_key
-        raise ValueError(f"未找到分组配置: {target_id}")
-    raise ValueError(f"无效的额度范围: {scope}")
+        parts = scope[len("isolated:"):].split(":", 1)
+        if parts[0]:
+            extra.append(parts[0])
+    known = list(_model_policy_map(config))
+    for item in extra:
+        if item not in known:
+            known.append(item)
+    specs, _, _ = _build_all_scope_specs(config, known)
+    for spec in specs:
+        if spec["scope"] == scope:
+            bounds = compute_window(
+                str(spec["window_type"]),
+                _safe_int(spec["window_value"], 1, minimum=1),
+                tz_name,
+                now=now_ts,
+            )
+            return bounds.window_key
+    raise ValueError(f"无效或未找到额度范围: {scope}")
 
 
 def _build_all_scope_specs(
     config: Mapping[str, Any],
     known_models: list[str],
 ) -> tuple[list[dict[str, Any]], dict[str, str], bool]:
-    """生成全部配置的作用域定义, 模型归属策略映射及共享池启用标志"""
+    """生成全部配置的作用域定义 (支持每池/每分组同时多条周期限额), 模型归属策略映射及共享池启用标志"""
     policies = _model_policy_map(config)
     model_pools: dict[str, str] = {}
     for m in known_models:
@@ -657,32 +730,38 @@ def _build_all_scope_specs(
     if shared_enabled:
         direct_shared = tuple(m for m in known_models if model_pools.get(m, "shared") == "shared")
         spillover_models = tuple(m for m in known_models if model_pools.get(m) == "isolated_first")
-        specs.append({
-            "scope": "shared",
-            "kind": "shared",
-            "label": "共享池",
-            "models": direct_shared + spillover_models,
-            "direct_models": direct_shared,
-            "spillover_models": spillover_models,
-            "window_type": str(shared_cfg.get("window_type") or "day"),
-            "window_value": _safe_int(shared_cfg.get("window_value"), 1, minimum=1),
-            "limit": _safe_float(shared_cfg.get("limit"), 10.0),
-        })
+        shared_rules = _extract_limit_rules(shared_cfg, default_window_type="day", default_limit=10.0)
+        multi = len(shared_rules) > 1
+        for rule in shared_rules:
+            specs.append({
+                "scope": f"shared:{rule['tag']}" if multi else "shared",
+                "kind": "shared",
+                "label": f"共享池 · {rule['suffix']}" if multi else "共享池",
+                "models": direct_shared + spillover_models,
+                "direct_models": direct_shared,
+                "spillover_models": spillover_models,
+                "window_type": rule["window_type"],
+                "window_value": rule["window_value"],
+                "limit": rule["limit"],
+            })
 
     for m in known_models:
         pool_mode = model_pools.get(m, "shared")
         if pool_mode in {"isolated_first", "isolated"}:
             p = policies[m]
-            specs.append({
-                "scope": f"isolated:{m}",
-                "kind": "isolated",
-                "pool_mode": pool_mode,
-                "label": f"独立池 · {m}",
-                "models": (m,),
-                "window_type": str(p.get("window_type") or "day"),
-                "window_value": _safe_int(p.get("window_value"), 1, minimum=1),
-                "limit": _safe_float(p.get("limit"), 5.0),
-            })
+            iso_rules = _extract_limit_rules(p, default_window_type="day", default_limit=5.0)
+            multi = len(iso_rules) > 1
+            for rule in iso_rules:
+                specs.append({
+                    "scope": f"isolated:{m}:{rule['tag']}" if multi else f"isolated:{m}",
+                    "kind": "isolated",
+                    "pool_mode": pool_mode,
+                    "label": f"独立池 · {m} · {rule['suffix']}" if multi else f"独立池 · {m}",
+                    "models": (m,),
+                    "window_type": rule["window_type"],
+                    "window_value": rule["window_value"],
+                    "limit": rule["limit"],
+                })
 
     groups_raw = config.get("groups")
     groups: list[object] = list(cast(list[object], groups_raw)) if isinstance(groups_raw, list) else []
@@ -696,15 +775,18 @@ def _build_all_scope_specs(
         models_raw = grp.get("models")
         raw_models: list[object] = list(cast(list[object], models_raw)) if isinstance(models_raw, list) else []
         gmodels = tuple(str(m).strip() for m in raw_models if str(m or "").strip())
-        specs.append({
-            "scope": f"group:{gid}",
-            "kind": "group",
-            "label": f"分组 · {gname}",
-            "models": gmodels,
-            "window_type": str(grp.get("window_type") or "month"),
-            "window_value": _safe_int(grp.get("window_value"), 1, minimum=1),
-            "limit": _safe_float(grp.get("limit"), 20.0),
-        })
+        grp_rules = _extract_limit_rules(grp, default_window_type="month", default_limit=20.0)
+        multi = len(grp_rules) > 1
+        for rule in grp_rules:
+            specs.append({
+                "scope": f"group:{gid}:{rule['tag']}" if multi else f"group:{gid}",
+                "kind": "group",
+                "label": f"分组 · {gname} · {rule['suffix']}" if multi else f"分组 · {gname}",
+                "models": gmodels,
+                "window_type": rule["window_type"],
+                "window_value": rule["window_value"],
+                "limit": rule["limit"],
+            })
 
     return specs, model_pools, shared_enabled
 
@@ -713,40 +795,41 @@ def _select_active_scopes(
     target_model: str,
     pool: str,
     all_statuses: list[ScopeQuotaStatus],
-) -> tuple[list[ScopeQuotaStatus], ScopeQuotaStatus | None, ScopeQuotaStatus | None, list[ScopeQuotaStatus]]:
-    """筛选指定模型受约束的作用域, 并拆分出独立池、共享池与匹配分组"""
-    iso_status: ScopeQuotaStatus | None = None
-    shared_status: ScopeQuotaStatus | None = None
+) -> tuple[list[ScopeQuotaStatus], list[ScopeQuotaStatus], list[ScopeQuotaStatus], list[ScopeQuotaStatus]]:
+    """筛选指定模型受约束的作用域列表, 并按独立池、共享池与匹配分组归类"""
+    iso_statuses: list[ScopeQuotaStatus] = []
+    shared_statuses: list[ScopeQuotaStatus] = []
     group_statuses: list[ScopeQuotaStatus] = []
     active: list[ScopeQuotaStatus] = []
     for item in all_statuses:
-        if item.scope == f"isolated:{target_model}":
-            iso_status = item
+        if item.kind == "isolated" and item.models == (target_model,):
+            iso_statuses.append(item)
             active.append(item)
         elif item.kind == "shared" and pool in {"shared", "isolated_first"}:
-            shared_status = item
+            shared_statuses.append(item)
             active.append(item)
         elif item.kind == "group" and target_model in item.models:
             group_statuses.append(item)
             active.append(item)
-    return active, iso_status, shared_status, group_statuses
+    return active, iso_statuses, shared_statuses, group_statuses
 
 
 def _pick_primary_scope(
     pool: str,
     active_statuses: list[ScopeQuotaStatus],
-    iso_status: ScopeQuotaStatus | None,
-    shared_status: ScopeQuotaStatus | None,
+    iso_statuses: list[ScopeQuotaStatus],
+    shared_statuses: list[ScopeQuotaStatus],
     group_statuses: list[ScopeQuotaStatus],
     fallback_scopes: list[ScopeQuotaStatus],
 ) -> ScopeQuotaStatus | None:
-    """选择在对话栏环形进度上最先展示的主作用域 (先独立后共享策略在独立池有余量时优先展示独立池)"""
-    if pool == "isolated_first" and iso_status is not None:
-        if not iso_status.exceeded:
-            candidates = [iso_status, *group_statuses]
+    """选择在对话栏环形进度上最先展示的主作用域 (先独立后共享策略在独立池均有余量时优先展示独立池)"""
+    if pool == "isolated_first" and iso_statuses:
+        iso_exhausted = any(item.exceeded for item in iso_statuses)
+        if not iso_exhausted:
+            candidates = [*iso_statuses, *group_statuses]
             return max(candidates, key=lambda item: (item.ratio, item.kind == "isolated", item.used))
-        if shared_status is not None:
-            candidates = [shared_status, *group_statuses]
+        if shared_statuses:
+            candidates = [*shared_statuses, *group_statuses]
             return max(candidates, key=lambda item: (item.ratio, item.used))
     pool_set = active_statuses or fallback_scopes
     return max(pool_set, key=lambda item: (item.ratio, item.used)) if pool_set else None
@@ -760,7 +843,7 @@ def evaluate_model_quota(
     now: float | None = None,
 ) -> QuotaEvaluation:
     """
-    按先独立后共享 / 仅独立 / 仅共享池以及多分组与(AND)语义评估模型额度状态
+    按先独立后共享 / 仅独立 / 仅共享池以及多窗口、多分组与(AND)语义评估模型额度状态
 
     参数:
     - model_name: 逻辑模型配置名
@@ -782,7 +865,7 @@ def evaluate_model_quota(
 
     needed_specs = [
         spec for spec in all_specs
-        if (spec["scope"] == f"isolated:{target_model}")
+        if (spec["kind"] == "isolated" and spec["models"] == (target_model,))
         or (spec["kind"] == "shared" and pool in {"shared", "isolated_first"})
         or (pool in {"shared", "isolated_first"} and spec["kind"] == "isolated" and spec.get("pool_mode") == "isolated_first")
         or (spec["kind"] == "group" and target_model in spec["models"])
@@ -795,29 +878,30 @@ def evaluate_model_quota(
         telemetry_enabled=telemetry_enabled,
         shared_pool_enabled=shared_enabled,
     )
-    active_statuses, iso_status, shared_status, group_statuses = _select_active_scopes(
+    active_statuses, iso_statuses, shared_statuses, group_statuses = _select_active_scopes(
         target_model, pool, evaluated_statuses
     )
 
     exceeded_pool: list[ScopeQuotaStatus] = []
     if telemetry_enabled:
+        iso_exceeded = [item for item in iso_statuses if item.exceeded]
+        shared_exceeded = [item for item in shared_statuses if item.exceeded]
         if pool == "isolated_first":
-            if iso_status is not None and iso_status.exceeded:
-                if shared_status is not None:
-                    if shared_status.exceeded:
-                        exceeded_pool = [iso_status, shared_status]
+            if iso_exceeded:
+                if shared_statuses:
+                    if shared_exceeded:
+                        exceeded_pool = [*iso_exceeded, *shared_exceeded]
                 else:
-                    exceeded_pool = [iso_status]
+                    exceeded_pool = iso_exceeded
         elif pool == "isolated":
-            if iso_status is not None and iso_status.exceeded:
-                exceeded_pool = [iso_status]
-        elif shared_status is not None and shared_status.exceeded:
-            exceeded_pool = [shared_status]
+            exceeded_pool = iso_exceeded
+        else:
+            exceeded_pool = shared_exceeded
 
     exceeded_groups = [item for item in group_statuses if item.exceeded]
     exceeded = tuple(exceeded_pool + exceeded_groups)
     blocked = enforce and telemetry_enabled and bool(exceeded)
-    primary = _pick_primary_scope(pool, active_statuses, iso_status, shared_status, group_statuses, [])
+    primary = _pick_primary_scope(pool, active_statuses, iso_statuses, shared_statuses, group_statuses, [])
 
     reject_reason = ""
     if blocked:
@@ -895,24 +979,24 @@ def build_frontend_snapshot(
         shared_pool_enabled=shared_enabled,
     )
     current_pool = model_pools.get(current_model, "shared")
-    active_statuses, iso_status, shared_status, group_statuses = _select_active_scopes(
+    active_statuses, iso_statuses, shared_statuses, group_statuses = _select_active_scopes(
         current_model, current_pool, all_statuses
     )
 
-    def _scope_sort_key(item: ScopeQuotaStatus) -> tuple[int, str]:
-        if item.scope == f"isolated:{current_model}":
-            return (0, item.scope)
+    def _scope_sort_key(item: ScopeQuotaStatus) -> int:
+        if item.kind == "isolated" and item.models == (current_model,):
+            return 0
         if item.kind == "shared":
-            return (1, item.scope)
+            return 1
         if item.kind == "group" and current_model in item.models:
-            return (2, item.scope)
+            return 2
         if item.kind == "isolated":
-            return (3, item.scope)
-        return (4, item.scope)
+            return 3
+        return 4
 
     ordered_all_statuses = sorted(all_statuses, key=_scope_sort_key)
     primary = _pick_primary_scope(
-        current_pool, active_statuses, iso_status, shared_status, group_statuses, ordered_all_statuses
+        current_pool, active_statuses, iso_statuses, shared_statuses, group_statuses, ordered_all_statuses
     )
 
     model_breakdown: list[dict[str, Any]] = []

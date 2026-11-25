@@ -78,7 +78,7 @@ config_schema:
     display: table
     unique_by: model
     sync_from: llm
-    item_label: model
+    item_label: "{model}"
     group: "定价配置"
     session_overridable: false
     item_schema:
@@ -109,7 +109,7 @@ config_schema:
   shared_pool:
     type: object
     label: "全局共享池"
-    description: "所有 shared 模型以及 isolated_first 模型超出独立额度的部分共用同一窗口额度池"
+    description: "所有 shared 模型以及 isolated_first 模型超出独立额度的部分共用共享池 (按滚动小时 / 自然日 / 自然周 / 自然月分别开关与设限)"
     group: "限额策略"
     session_overridable: false
     fields:
@@ -117,39 +117,106 @@ config_schema:
         type: bool
         label: "启用共享池"
         default: true
-      window_type:
-        type: select
-        label: "周期类型"
-        default: day
-        options:
-          - hours
-          - day
-          - week
-          - month
-        option_labels:
-          hours: "滚动小时"
-          day: "自然日"
-          week: "自然周"
-          month: "自然月"
-      window_value:
-        type: number
-        integer: true
-        label: "周期长度"
-        default: 1
-        minimum: 1
-      limit:
-        type: number
-        label: "额度上限"
-        default: 10.0
-        minimum: 0
+      hours_limit:
+        type: object
+        label: "滚动小时限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用滚动小时限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "滚动小时数"
+            default: 5
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "额度上限"
+            default: 5.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      day_limit:
+        type: object
+        label: "自然日限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然日限额"
+            default: true
+          window_value:
+            type: number
+            integer: true
+            label: "自然日数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "额度上限"
+            default: 10.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      week_limit:
+        type: object
+        label: "自然周限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然周限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然周数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "额度上限"
+            default: 25.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      month_limit:
+        type: object
+        label: "自然月限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然月限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然月数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "额度上限"
+            default: 75.0
+            minimum: 0
+            visible_when:
+              enabled: true
   model_policies:
     type: list
     label: "独立模型策略"
-    description: "配置模型归属模式: 先独立后共享 (独立池用尽后溢出至共享池)、仅独立池或仅共享池"
+    description: "配置模型归属模式与四类周期限额开关: 先独立后共享 (独立池用尽后溢出至共享池)、仅独立池或仅共享池"
     display: cards
     unique_by: model
     sync_from: llm
-    item_label: model
+    item_label: "{model}"
     group: "限额策略"
     session_overridable: false
     item_schema:
@@ -169,38 +236,105 @@ config_schema:
           isolated_first: "先独立后共享"
           isolated: "仅独立池"
           shared: "仅共享池"
-      window_type:
-        type: select
-        label: "独立窗口类型"
-        default: day
-        options:
-          - hours
-          - day
-          - week
-          - month
-        option_labels:
-          hours: "滚动小时"
-          day: "自然日"
-          week: "自然周"
-          month: "自然月"
-      window_value:
-        type: number
-        integer: true
-        label: "独立周期长度"
-        default: 1
-        minimum: 1
-      limit:
-        type: number
-        label: "独立池上限"
-        default: 5.0
-        minimum: 0
+      hours_limit:
+        type: object
+        label: "滚动小时限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用滚动小时限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "滚动小时数"
+            default: 5
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "独立池上限"
+            default: 5.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      day_limit:
+        type: object
+        label: "自然日限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然日限额"
+            default: true
+          window_value:
+            type: number
+            integer: true
+            label: "自然日数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "独立池上限"
+            default: 5.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      week_limit:
+        type: object
+        label: "自然周限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然周限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然周数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "独立池上限"
+            default: 20.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      month_limit:
+        type: object
+        label: "自然月限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然月限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然月数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "独立池上限"
+            default: 50.0
+            minimum: 0
+            visible_when:
+              enabled: true
   groups:
     type: list
     label: "多分组限额"
-    description: "同一模型可同时属于多个分组; 发送前采用与(AND)语义, 任一所属分组超限即阻止"
+    description: "同一模型可同时属于多个分组; 每个分组按小时/日/周/月独立开关并采用与(AND)语义叠加"
     display: cards
     unique_by: id
-    item_label: name
+    item_label: "{name}"
     group: "限额策略"
     session_overridable: false
     item_schema:
@@ -216,31 +350,98 @@ config_schema:
         type: llms
         label: "包含模型"
         default: []
-      window_type:
-        type: select
-        label: "周期类型"
-        default: month
-        options:
-          - hours
-          - day
-          - week
-          - month
-        option_labels:
-          hours: "滚动小时"
-          day: "自然日"
-          week: "自然周"
-          month: "自然月"
-      window_value:
-        type: number
-        integer: true
-        label: "周期长度"
-        default: 1
-        minimum: 1
-      limit:
-        type: number
-        label: "分组上限"
-        default: 20.0
-        minimum: 0
+      hours_limit:
+        type: object
+        label: "滚动小时限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用滚动小时限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "滚动小时数"
+            default: 5
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "分组上限"
+            default: 10.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      day_limit:
+        type: object
+        label: "自然日限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然日限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然日数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "分组上限"
+            default: 15.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      week_limit:
+        type: object
+        label: "自然周限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然周限额"
+            default: false
+          window_value:
+            type: number
+            integer: true
+            label: "自然周数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "分组上限"
+            default: 30.0
+            minimum: 0
+            visible_when:
+              enabled: true
+      month_limit:
+        type: object
+        label: "自然月限额"
+        fields:
+          enabled:
+            type: bool
+            label: "启用自然月限额"
+            default: true
+          window_value:
+            type: number
+            integer: true
+            label: "自然月数"
+            default: 1
+            minimum: 1
+            visible_when:
+              enabled: true
+          limit:
+            type: number
+            label: "分组上限"
+            default: 20.0
+            minimum: 0
+            visible_when:
+              enabled: true
 frontend:
   enabled: true
   actions:
