@@ -520,6 +520,7 @@ async function edictum_settings(runtime) {
     assert.equal(writes.at(-1).plugins[0].config_version, 1);
     await dialog.getByRole('button', { name: '恢复继承', exact: true }).click();
     assert.equal(await dialog.getByLabel('note', { exact: true }).inputValue(), '全局继承');
+    page.once('dialog', (nativeDialog) => { void nativeDialog.accept(); });
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
     await page.getByTitle('管理插件', { exact: true }).click();
@@ -649,6 +650,7 @@ async function friend_tool_settings(runtime) {
     await dialog.getByRole('alert').waitFor();
     assert.deepEqual(tools, { [deletion]: true });
     assert.equal(await dialog.getByLabel(handle).isChecked(), true);
+    page.once('dialog', (nativeDialog) => { void nativeDialog.accept(); });
     await dialog.getByRole('button', { name: '重新加载' }).click();
     await page.waitForFunction((name) => document.querySelector(`input[aria-label="${name}"]`)?.checked === false, handle);
     assert.equal(await dialog.getByLabel(handle).isChecked(), false);

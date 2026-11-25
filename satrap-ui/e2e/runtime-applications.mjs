@@ -91,7 +91,8 @@ async function control_plugin_application(runtime) {
       }
       const responses = { '/config/plugins': { plugins }, '/config/models': {}, '/config/session-classes': {},
         '/config/edictum/sessions': {}, '/config/edictum/types': { types: [] }, '/config/edictum/plugins': { plugins },
-        '/config/platforms': { platforms: [] }, '/api/sessions': { sessions: [] } };
+        '/config/platforms': { platforms: [] }, '/api/sessions': { sessions: [] },
+        '/api/platform-actions/summary': { pending_count: 0 } };
       if (!(pathname in responses) && !['/api/auth/session', '/api/health', '/api/chat/health', '/health'].includes(pathname)) {
         if (!pathname.includes('auth') && !pathname.includes('status')) errors.push('未预期接口: ' + pathname);
       }
@@ -486,6 +487,14 @@ async function scoped_plugin_apply(runtime) {
       const request = route.request(), url = new URL(request.url());
       const reply = (json, status = 200) => route.fulfill({ json, status, headers: cors });
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+      if (url.pathname === '/config/snapshot') {
+        const resource = url.searchParams.get('resource');
+        const snapshot = emptyConfigResponse(url.href);
+        if (resource === 'edictum_configs') snapshot.data = configs;
+        if (resource === 'models') snapshot.data = { model: { model: 'probe-model' } };
+        for (const version of Object.values(snapshot.versions)) version.change_token = JSON.stringify(configs);
+        return reply(snapshot);
+      }
       if (request.method() === 'GET') reads[url.pathname] = (reads[url.pathname] || 0) + 1;
       if (url.pathname === '/config/versions') {
         const resources = (url.searchParams.get('resources') || '').split(',');

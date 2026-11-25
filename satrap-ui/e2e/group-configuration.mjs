@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { load } from "js-yaml";
 import { runSuite, mockConfigVersions } from './runtime.mjs';
+import { emptyConfigResponse } from './config-fixtures.mjs';
 import { pathToFileURL } from 'node:url';
 
 async function groups(runtime) {
@@ -69,6 +70,32 @@ async function groups(runtime) {
     };
     let conflict = false;
     let actionState = 'pending';
+    let actionRevision = 1;
+    const approvalKey = { platform_id: 'ob', self_id: '100', source: 'group', action_id: 'action-123456' };
+    const approvalItem = () => ({
+      ...approvalKey, key: { ...approvalKey }, group_id: '456', group_name: '测试交流群',
+      action_type: 'kick_group_member', params: { user_id: '42' }, actor_kind: 'model', actor_id: 'model-1',
+      state: actionState, source_state: actionState, policy_revision: 1, revision: actionRevision,
+      created_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 600,
+      decision_at: null, decided_at: null, executed_at: null, result: null,
+      decided_by: actionState === 'pending' ? null : { kind: 'panel', id: null },
+      decision: actionState === 'pending' ? null : 'approved', note: null,
+      risk: 'high', risk_source: 'policy', target: { group_id: '456', user_id: '42' }, requester: null,
+      request: { action_type: 'kick_group_member', params: { user_id: '42' } },
+      can_decide: actionState === 'pending', unavailable_reason: actionState === 'pending' ? '' : '审批已完成',
+    });
+    const approvalCatalog = (items) => {
+      const pending = actionState === 'pending' ? 1 : 0;
+      return {
+        generated_at: Math.floor(Date.now() / 1000), items, total: items.length, complete: true, warnings: [],
+        platforms: [{ platform_id: 'ob', current_account: '100', online: true, accounts: ['100'], pending_count: pending }],
+        pending_count: pending, by_state: { pending, succeeded: 1 - pending }, by_source: { group: items.length },
+        today_decided: 1 - pending, automatic_count: 0, expired_count: 0, decision_latency_ms: null,
+        window: { from: null, to: null, tz: 'Asia/Shanghai', bucket: null },
+        today_window: { from: null, to: null, tz: 'Asia/Shanghai', bucket: 'day' },
+        has_more: false, next_cursor: null,
+      };
+    };
     let actionReject = 0;
     const injectAtMessage = (message) => {
       if (!message.includes('@100') || unbound || !directoryReady || !config.effective.policy.enabled) return null;
@@ -93,6 +120,15 @@ async function groups(runtime) {
         'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS' };
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
       const reply = (json, status = 200) => route.fulfill({ status, json, headers });
+      if (pathname === '/config/snapshot') {
+        const resource = url.searchParams.get('resource');
+        const snapshot = emptyConfigResponse(url.href);
+        if (resource === 'models') snapshot.data = modelConfigs;
+        if (resource === 'edictum_configs') snapshot.data = edictumConfigs;
+        const token = JSON.stringify({ modelConfigs, edictumConfigs, platforms, platformRevision });
+        for (const version of Object.values(snapshot.versions)) version.change_token = token;
+        return reply(snapshot);
+      }
       if (pathname === '/config/versions') {
         const resources = (url.searchParams.get('resources') || '').split(',');
         const token = JSON.stringify({ modelConfigs, edictumConfigs, platforms, platformRevision });
@@ -199,10 +235,30 @@ async function groups(runtime) {
           explicit: { triggered: true, reason: 'at_self' },
           automatic: { decision: { triggered: false, reason: 'disabled' } }, draft: true });
       }
-      if (pathname.endsWith('/actions/action-123456/decision') && request.method() === 'POST') {
-        decisions.push(request.postDataJSON());
+      if (pathname === '/api/platform-actions/summary') return reply(approvalCatalog([]));
+      if (pathname === '/api/platform-actions/decisions' && request.method() === 'POST') {
+        const payload = request.postDataJSON();
+        assert.equal(payload.items.length, 1);
+        const decision = payload.items[0];
+        assert.deepEqual(decision.key, approvalKey);
+        assert.equal(decision.expected_revision, actionRevision);
+        assert.equal(decision.approve, true);
+        decisions.push(decision);
         actionState = 'succeeded';
-        return reply({ action_id: 'action-123456', state: actionState });
+        actionRevision += 1;
+        return reply({ items: [{ key: approvalKey, result: 'applied', action: {
+          revision: actionRevision, state: actionState, source_state: actionState, decision: 'approved',
+        }, error: null }] });
+      }
+      if (pathname === '/api/platform-actions') {
+        assert.equal(url.searchParams.get('platform_id'), 'ob');
+        assert.equal(url.searchParams.get('account'), '100');
+        assert.equal(url.searchParams.get('source'), 'group');
+        assert.equal(url.searchParams.get('target'), '456');
+        assert.equal(url.searchParams.get('action_id'), 'action-123456');
+        const filter = url.searchParams.get('state');
+        const items = filter === 'all' || filter === actionState ? [approvalItem()] : [];
+        return reply(approvalCatalog(items));
       }
       if (pathname === '/api/platforms/ob/groups/456/send' && request.method() === 'POST') {
         const payload = request.postDataJSON();
@@ -337,7 +393,7 @@ async function groups(runtime) {
     await page.goto(`${origin}/models`);
     await page.getByRole('button', { name: '新增配置' }).click();
     await page.getByLabel('配置名称').fill('base');
-    await page.getByLabel('模型', { exact: true }).fill('fixture-model');
+    await page.getByLabel('模型 ID', { exact: true }).fill('fixture-model');
     await page.getByLabel('Base URL').fill('http://fixture.invalid/v1');
     await page.getByLabel('API Key').fill('fixture-key');
     await page.getByRole('button', { name: '创建', exact: true }).click();
@@ -352,11 +408,11 @@ async function groups(runtime) {
     await page.getByText('Edictum 配置已创建').waitFor();
     assert.equal(edictumConfigs.simple.model_name, 'base');
     await page.goto(`${origin}/platforms`);
-    await page.getByRole('button', { name: '添加平台' }).click();
+    await page.getByRole('button', { name: '添加平台' }).first().click();
     await page.getByLabel('平台名称').fill('ob');
     await page.getByLabel('类型', { exact: true }).selectOption('onebot');
     await page.getByLabel('平台默认流程').selectOption('edictum');
-    await page.getByLabel('Edictum 命名配置').selectOption('simple');
+    await page.getByRole('combobox', { name: /Edictum 命名配置/ }).selectOption('simple');
     await page.getByLabel('Self ID').fill('100');
     await page.getByLabel('Host').fill('127.0.0.1');
     await page.getByLabel('Port').fill('3000');
@@ -403,7 +459,7 @@ async function groups(runtime) {
     unbound = false;
     await page.goto(`${origin}/platforms/ob/groups?account=100`);
     await page.getByText('测试交流群').last().waitFor();
-    assert.equal(await page.getByText('关闭', { exact: true }).count() > 0, true);
+    assert.equal(await page.getByText(/关闭/).count() > 0, true);
     for (const theme of ['dark', 'light']) {
       await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
       await page.screenshot({ animations: 'disabled', fullPage: true, path: path.join(artifacts, `${theme}-list.png`) });
@@ -425,12 +481,12 @@ async function groups(runtime) {
     assert.equal(await page.getByText('移出成员', { exact: true }).locator('..').locator('[role=combobox]').inputValue(), 'auto_execute');
     await page.getByRole('button', { name: '取消' }).click();
     await page.getByRole('button', { name: '修改接入模式' }).click();
-    await page.getByLabel('全部群, 含以后新加入群').check();
+    await page.getByText('全部群, 含以后新加入群', { exact: true }).click();
     await page.getByRole('button', { name: '保存模式' }).click();
     await page.getByText('响应开启 1').waitFor();
     assert.equal(settingsMode, 'all');
     await page.getByRole('button', { name: '修改接入模式' }).click();
-    await page.getByLabel('仅所选群').check();
+    await page.getByText('仅所选群', { exact: true }).click();
     await page.getByRole('button', { name: '保存模式' }).click();
     await page.getByText('响应开启 0').waitFor();
     assert.equal(settingsMode, 'selected');
@@ -462,7 +518,7 @@ async function groups(runtime) {
     await page.getByPlaceholder('输入 1 到 1000 字符').fill('测试发送');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await page.getByText('连接中断').waitFor();
-    assert.equal(await page.getByRole('button', { name: '新操作' }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: '新操作' }).isDisabled(), false);
     await page.getByRole('button', { name: '按操作 ID 查询' }).click();
     await page.getByText('请先核实平台状态').waitFor();
     await page.getByRole('button', { name: '我已核实平台状态, 可以创建新操作' }).click();
@@ -509,11 +565,11 @@ async function groups(runtime) {
     await page.getByText('模型与提示词').waitFor();
     await page.getByText('当前路由可归属实例: 1').waitFor();
     await page.getByText('本群可归属实例 ID: session-a').waitFor();
-    await page.locator('label:has-text("模型来源") [role=combobox]').first().selectOption('value');
-    await page.locator('label:has-text("模型来源") [role=combobox]').last().selectOption('other');
-    await page.locator('label:has-text("系统提示词") [role=combobox]').selectOption('value');
-    await page.locator('label:has-text("系统提示词") textarea').fill('');
-    await page.locator('label:has-text("search") [role=combobox]').selectOption('disabled');
+    await page.getByRole('combobox', { name: '模型来源', exact: true }).selectOption('value');
+    await page.getByRole('combobox', { name: '模型配置', exact: true }).selectOption('other');
+    await page.getByRole('combobox', { name: '系统提示词来源', exact: true }).selectOption('value');
+    await page.getByRole('textbox', { name: '本群系统提示词', exact: true }).fill('');
+    await page.getByRole('combobox', { name: 'search 覆盖', exact: true }).selectOption('disabled');
     let backPrompt = 0;
     page.once('dialog', async (dialog) => {
       assert.equal(dialog.message(), '当前表单有未保存的修改, 确定放弃吗?');
@@ -524,7 +580,7 @@ async function groups(runtime) {
     await page.waitForTimeout(100);
     assert.equal(backPrompt, 1);
     assert.equal(new URL(page.url()).pathname.endsWith('/session'), true);
-    assert.equal(await page.locator('label:has-text("模型来源") [role=combobox]').last().inputValue(), 'other');
+    assert.equal(await page.getByRole('combobox', { name: '模型配置', exact: true }).inputValue(), 'other');
     await page.getByRole('button', { name: '保存并应用' }).click();
     await Promise.all([
       page.waitForResponse((response) => response.url().includes('/groups/456/config') && response.request().method() === 'PATCH'),
@@ -546,8 +602,8 @@ async function groups(runtime) {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.getByRole('link', { name: '查看本群可归属实例' }).click();
     await page.getByText('筛选机器人 100 的群 456').waitFor();
+    await page.getByRole('table').getByText('session-a', { exact: true }).waitFor();
     assert.equal(await page.getByRole('link', { name: '清除筛选' }).count(), 1);
-    await page.getByText('session-a', { exact: true }).waitFor();
     assert.equal(await page.getByText('session-b', { exact: true }).count(), 0);
     await page.goBack();
     await page.getByText('模型与提示词').waitFor();
@@ -557,7 +613,13 @@ async function groups(runtime) {
     const impactDialog = page.getByRole('dialog', { name: '切换会话绑定或范围' });
     await impactDialog.getByText('此后使用新会话; 原历史保留, 不自动迁移').waitFor();
     await impactDialog.getByText('当前路由可归属实例 1 个').waitFor();
-    assert.equal(await impactDialog.evaluate((element) => element.contains(document.activeElement)), true);
+    await page.waitForFunction(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      return dialog?.contains(document.activeElement) && document.activeElement?.textContent?.trim() === '取消';
+    });
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await impactDialog.getByRole('button', { name: '关闭弹窗' })
+      .evaluate((element) => element === document.activeElement), true);
     await page.keyboard.press('Shift+Tab');
     assert.equal(await impactDialog.getByRole('button', { name: '确认保存并切换' })
       .evaluate((element) => element === document.activeElement), true);
@@ -568,13 +630,17 @@ async function groups(runtime) {
     await page.locator('label:has-text("范围来源") [role=combobox]').selectOption('inherit');
     await page.getByRole('link', { name: '审批与记录' }).click();
     await page.getByText('action-123456').waitFor();
-    await Promise.all([
-      page.waitForResponse((response) => response.url().endsWith('/actions/action-123456/decision')),
-      page.getByRole('button', { name: '批准' }).click(),
-    ]);
+    await page.getByRole('link', { name: '前往审批中心', exact: true }).click();
+    await page.getByRole('heading', { name: '审批中心', exact: true }).waitFor();
+    await page.getByRole('button', { name: '通过', exact: true }).click();
+    const decisionDialog = page.getByRole('dialog', { name: '批准执行', exact: true });
+    await decisionDialog.getByRole('button', { name: '确认通过', exact: true }).click();
+    await page.getByText('批准 1 项: 1 项已写入', { exact: true }).waitFor();
     assert.equal(decisions.length, 1);
-    assert.equal(decisions[0].expected_self_id, '100');
-    await page.getByRole('button', { name: '刷新' }).click();
+    assert.equal(decisions[0].key.self_id, '100');
+    await page.goto(`${origin}/platforms/ob/groups/456/actions?account=100`);
+    await page.getByText('action-123456').waitFor();
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
     for (const theme of ['dark', 'light']) {
       await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
       await page.screenshot({ animations: 'disabled', fullPage: true, path: path.join(artifacts, `${theme}-actions.png`) });
@@ -586,7 +652,7 @@ async function groups(runtime) {
     await page.locator('[role=combobox]').first().selectOption('failed');
     await page.getByText('结果: 平台拒绝执行该动作 (retcode=100)', { exact: true }).waitFor();
     await page.getByText('结果: AdminActionRejected', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '批准', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('link', { name: '前往审批中心', exact: true }).count(), 0);
     await page.locator('[role=combobox]').first().selectOption('all');
     await page.getByText('action-123456').waitFor();
     holdPendingActions = true;
@@ -662,14 +728,14 @@ async function groups(runtime) {
     conflict = true;
     await page.goto(`${origin}/platforms/ob/groups/456/session?account=100`);
     await page.getByText('模型与提示词').waitFor();
-    await page.locator('label:has-text("系统提示词") textarea').fill('未保存草稿');
+    await page.getByRole('textbox', { name: '本群系统提示词', exact: true }).fill('未保存草稿');
     await page.getByRole('button', { name: '保存并应用' }).click();
     await Promise.all([
       page.waitForResponse((response) => response.url().includes('/groups/456/config') && response.request().method() === 'PATCH'),
       page.getByRole('button', { name: '确认保存覆盖' }).click(),
     ]);
-    await page.getByText('群配置已变化').waitFor();
-    assert.equal(await page.locator('label:has-text("系统提示词") textarea').inputValue(), '未保存草稿');
+    await page.getByRole('dialog', { name: '应用会话覆盖', exact: true }).getByText('群配置已变化', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('textbox', { name: '本群系统提示词', exact: true }).inputValue(), '未保存草稿');
     await page.getByRole('button', { name: '取消' }).click();
     await page.locator('label:has-text("绑定来源") [role=combobox]').selectOption('value');
     await page.locator('label:has-text("流程") [role=combobox]').selectOption('session_class');
@@ -715,7 +781,7 @@ async function groups(runtime) {
     assert.equal(config.route_generation, 1);
     await page.getByText('当前路由可归属实例: 0').waitFor();
     await page.getByRole('link', { name: '查看本群可归属实例' }).click();
-    await page.getByText('session-a', { exact: true }).waitFor();
+    await page.getByRole('table').getByText('session-a', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log(`groups E2E passed; screenshots: ${artifacts}`);
   } finally {
