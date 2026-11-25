@@ -29,12 +29,20 @@ from satrap.core.log import logger
 if TYPE_CHECKING:
     from satrap.edictum import AsyncSimpleSession, SimpleSession
     from satrap.edictum.plugin import Plugin
+    from satrap.edictum.plugin.catalog import PluginCatalog
+    from satrap.edictum.plugin.config import PluginConfigManager
+    from satrap.core.config.model_snapshot import ModelConfigReader
+    from satrap.core.storage.layout import StorageLayout
     from satrap.core.framework.command.async_ import AsyncCommandHandler
     from satrap.core.framework.command.sync import CommandHandler
     from satrap.core.plugin_interop.skills import SkillHostAccess
     from satrap.core.plugin_interop.artifacts import ArtifactAccess
     from satrap.core.plugin_interop.approvals import ApprovalAccess
     from satrap.core.plugin_interop.debug_logging import DebugLoggingAccess
+    from satrap.core.plugin_interop.models import ModelCatalogAccess
+    from satrap.core.plugin_interop.telemetry import TelemetryAccess
+    from satrap.core.plugin_interop.storage import PluginStorageAccess
+    from satrap.core.plugin_interop.config_access import PluginConfigAccess
 
     SessionType = SimpleSession | AsyncSimpleSession
 
@@ -410,6 +418,140 @@ class PluginHost:
 
         self._runtime()
         return DebugLoggingAccess(self)
+
+    @property
+    def models(self) -> ModelCatalogAccess:
+        """
+        取得只读脱敏模型目录接口
+
+        返回:
+        - 绑定当前会话模型读取器的只读目录入口
+        """
+        from satrap.core.plugin_interop.models import ModelCatalogAccess
+
+        session = self._runtime().session()
+        reader = cast("ModelConfigReader | None", getattr(session, "plugin_model_manager", None))
+        return ModelCatalogAccess(reader)
+
+    @property
+    def telemetry(self) -> TelemetryAccess:
+        """
+        取得只读 Telemetry 用量聚合查询接口
+
+        返回:
+        - 绑定当前会话数据布局的用量查询入口
+        """
+        from satrap.core.plugin_interop.telemetry import TelemetryAccess
+
+        session = self._runtime().session()
+        layout = cast("StorageLayout | None", getattr(session, "storage_layout", None))
+        return TelemetryAccess(layout)
+
+    @property
+    def storage(self) -> PluginStorageAccess:
+        """
+        取得当前插件的跨会话全局隔离存储接口
+
+        返回:
+        - 绑定当前插件名称和数据根的存储入口
+        """
+        from satrap.core.plugin_interop.storage import PluginStorageAccess
+
+        session = self._runtime().session()
+        layout = cast("StorageLayout | None", getattr(session, "storage_layout", None))
+        return PluginStorageAccess(layout, self._owner)
+
+    @property
+    def config(self) -> PluginConfigAccess:
+        """
+        取得受控插件全局配置读取与局部更新接口
+
+        返回:
+        - 绑定当前插件名称的配置入口
+        """
+        from satrap.core.plugin_interop.config_access import PluginConfigAccess
+
+        session = self._runtime().session()
+        reader = cast("ModelConfigReader | None", getattr(session, "plugin_model_manager", None))
+        return PluginConfigAccess(self._owner, _models=reader)
+
+
+@dataclass(frozen=True)
+class StandalonePluginHost:
+    """无活跃会话时供前端视图与后台入口使用的受控宿主接口"""
+
+    _owner: str
+    """当前插件名称"""
+    _storage_layout: StorageLayout | None = None
+    """宿主数据根目录布局"""
+    _model_reader: ModelConfigReader | None = None
+    """宿主只读模型配置来源"""
+    _config_manager: PluginConfigManager | None = None
+    """宿主插件全局配置管理器"""
+    _catalog: PluginCatalog | None = None
+    """宿主插件目录"""
+
+    @property
+    def models(self) -> ModelCatalogAccess:
+        """返回只读脱敏模型目录接口"""
+        from satrap.core.plugin_interop.models import ModelCatalogAccess
+
+        return ModelCatalogAccess(self._model_reader)
+
+    @property
+    def telemetry(self) -> TelemetryAccess:
+        """返回只读 Telemetry 用量聚合接口"""
+        from satrap.core.plugin_interop.telemetry import TelemetryAccess
+
+        return TelemetryAccess(self._storage_layout)
+
+    @property
+    def storage(self) -> PluginStorageAccess:
+        """返回当前插件的隔离全局存储接口"""
+        from satrap.core.plugin_interop.storage import PluginStorageAccess
+
+        return PluginStorageAccess(self._storage_layout, self._owner)
+
+    @property
+    def config(self) -> PluginConfigAccess:
+        """返回受控插件全局配置接口"""
+        from satrap.core.plugin_interop.config_access import PluginConfigAccess
+
+        return PluginConfigAccess(
+            self._owner,
+            _catalog=self._catalog,
+            _manager=self._config_manager,
+            _models=self._model_reader,
+        )
+
+    def environment_snapshot(self) -> EnvironmentSnapshot:
+        """无活跃会话时返回空环境快照"""
+        return EnvironmentSnapshot()
+
+    @property
+    def plugins(self) -> PluginAccess:
+        """无活跃会话时不支持跨插件调用"""
+        raise PluginInteractionError("capability_unavailable", "无活跃会话时不支持跨插件访问")
+
+    @property
+    def skills(self) -> SkillHostAccess:
+        """无活跃会话时不支持技能访问"""
+        raise PluginInteractionError("capability_unavailable", "无活跃会话时不支持技能访问")
+
+    @property
+    def artifacts(self) -> ArtifactAccess:
+        """无活跃会话时不支持产物访问"""
+        raise PluginInteractionError("capability_unavailable", "无活跃会话时不支持产物访问")
+
+    @property
+    def approvals(self) -> ApprovalAccess:
+        """无活跃会话时不支持审批接口"""
+        raise PluginInteractionError("capability_unavailable", "无活跃会话时不支持审批接口")
+
+    @property
+    def debug_logging(self) -> DebugLoggingAccess:
+        """无活跃会话时不支持诊断设置"""
+        raise PluginInteractionError("capability_unavailable", "无活跃会话时不支持诊断设置")
 
 
 @dataclass(frozen=True)

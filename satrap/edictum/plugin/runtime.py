@@ -352,7 +352,17 @@ def _preview_plugin_changes(
                 or applied.version != target.version
                 or applied.interop != target.interop
             ):
-                action = "reinstall" if target.enabled else "update_disabled"
+                if (
+                    target.enabled
+                    and target.reload_mode == "hot"
+                    and applied.resources_revision == target.resources_revision
+                    and applied.path == target.path
+                    and applied.version == target.version
+                    and applied.interop == target.interop
+                ):
+                    action = "hot_reload"
+                else:
+                    action = "reinstall" if target.enabled else "update_disabled"
             elif applied.capabilities != target.capabilities:
                 action = "capabilities"
             elif state is not None and (state.drift or state.status == "error"):
@@ -589,6 +599,15 @@ async def _reconcile_plugin_states_async(
                         result.update(status="rollback_error", error=message)
                     results.append(result)
                     continue
+                state.applied_spec = desired
+                state.mark("applied", status="loaded")
+                result["changes"] = changes
+            elif operation == "hot_reload":
+                if previous is None or desired is None or state.handle is None:
+                    raise RuntimeError(f"插件未处于可热更新状态: {name}")
+                changes: list[str] = ["hot_reload_config"]
+                if previous.capabilities != desired.capabilities:
+                    changes.extend(await apply_plugin_capabilities_async(state.handle, desired, previous))
                 state.applied_spec = desired
                 state.mark("applied", status="loaded")
                 result["changes"] = changes

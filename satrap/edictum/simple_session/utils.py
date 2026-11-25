@@ -137,6 +137,10 @@ class HandlerConfig:
     """每轮 run 唯一标识"""
     video_urls: list[str] | None = None
     """当前轮视频来源列表, 默认 None"""
+    model_config: str = ""
+    """当前轮次绑定的逻辑模型配置名, 未绑定时为空串"""
+    model_id: str = ""
+    """当前轮次主模型的物理模型标识, 未绑定时为空串"""
 
 
 @dataclass

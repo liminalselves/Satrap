@@ -666,3 +666,55 @@ def test_offline_source_logs_once_per_state_change(monkeypatch):
     api._note_source("chat", "source_invalid_response")
     assert [level for level, _ in records] == ["info", "info", "warning"]
     assert "未运行" in records[0][1] and "已恢复" in records[1][1] and "source_invalid_response" in records[2][1]
+
+
+def test_telemetry_records_cache_write_uncached_input_and_tracks_pending(tmp_path):
+    """遥测存储应持久化 cache_write 与 uncached_input, 并暴露队列内待写调用快照"""
+    import threading
+    import time
+    from satrap.core.telemetry.capture import TelemetryWriter, writer_for_service
+    from satrap.core.telemetry.health import ServiceRuntime
+    from satrap.core.telemetry.query import MetricQuery, local_metrics
+    from satrap.core.telemetry.store import SettingsStore, TelemetryStore
+    from satrap.core.type.telemetry import MetricScope, ModelCall
+
+    store = TelemetryStore(tmp_path / "telemetry" / "chat.sqlite", "chat")
+    entered, release = threading.Event(), threading.Event()
+    original_append = store.append
+
+    def slow_append(runtime_id, events, **kwargs):
+        if events:
+            entered.set()
+            assert release.wait(5)
+        return original_append(runtime_id, events, **kwargs)
+
+    store.append = slow_append
+    writer = TelemetryWriter(store, ServiceRuntime("chat"), settings_store=SettingsStore(tmp_path / "telemetry.json"))
+    now = time.time()
+    scope = MetricScope(platform_id="chat", session_id="s1", model_config="claude")
+    try:
+        assert writer.ready.wait(3)
+        c1 = ModelCall("c1", scope, "claude-sonnet", "api.example.com", now, now + 0.5, 500, "succeeded",
+                       input_tokens=100, output_tokens=20, cached_tokens=40, total_tokens=120,
+                       cache_write_tokens=30, uncached_input_tokens=30)
+        assert writer.submit(c1)
+        assert entered.wait(3)
+        c2 = ModelCall("c2", scope, "claude-sonnet", "api.example.com", now + 1, now + 1.5, 500, "succeeded",
+                       input_tokens=50, output_tokens=10, cached_tokens=10, total_tokens=60,
+                       cache_write_tokens=15, uncached_input_tokens=25)
+        assert writer.submit(c2)
+        pending_ids = {item.call_id for item in writer.pending_model_calls()}
+        assert "c2" in pending_ids
+        assert writer_for_service("other", tmp_path) is None
+    finally:
+        release.set()
+        writer.close()
+
+    assert writer.pending_model_calls() == ()
+    query = MetricQuery.parse({"from": str(now - 5), "to": str(now + 10), "tz": "UTC", "bucket": "minute"}, "models")
+    metrics = local_metrics(TelemetryStore(tmp_path / "telemetry" / "chat.sqlite", "chat"), query)
+    usage = metrics["usage"]
+    assert usage["cache_write_tokens"] == 45
+    assert usage["uncached_input_tokens"] == 55
+    assert usage["token_reported_calls"]["cache_write_tokens"] == 2
+    assert usage["token_reported_calls"]["uncached_input_tokens"] == 2

@@ -153,6 +153,7 @@ def parse_plugin_specs(
                 capabilities=_normalize_capabilities(item.get("capabilities"), entry),
                 version=entry.version if entry is not None else "",
                 interop=parse_interop({"name": name, "interop": entry.interop}) if entry is not None else InteropSpec(),
+                reload_mode=entry.reload_mode if entry is not None else "reinstall",
                 path=str(entry.path) if entry is not None else "",
             )
         )

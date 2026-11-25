@@ -29,6 +29,8 @@ API (前缀 /api/chat/):
 - POST /api/chat/plugins/{name}/capability  能力独立启停 {kind, cap, enabled}
 - GET  /api/chat/plugins/{name}/config      插件配置 (schema + 当前值)
 - PUT  /api/chat/plugins/{name}/config      保存插件配置 {config}
+- GET  /api/chat/plugins/frontend           声明式前端挂载点渲染数据
+- POST /api/chat/plugins/{name}/frontend/action 触发插件声明式前端动作
 - GET  /api/chat/memories?scope=xxx         列出记忆
 - POST /api/chat/memories                   添加记忆 {title, content, tags, importance, scope}
 - PUT  /api/chat/memories/{id}              更新记忆 {title, content, tags, importance}
@@ -440,6 +442,126 @@ class ChatHTTPServer(MiniHTTPServer):
                 status = 409 if result.get("code") in {"config_in_use", "config_reference_scan_failed"} else 200
                 return status, result
             return 405, {"error": f"method not allowed: {method}"}
+        return None
+
+    async def _route_plugins(
+        self,
+        method: str,
+        path: str,
+        clean: str,
+        body: bytes,
+    ) -> tuple[int, dict[str, Any]] | None:
+        """分发 Chat 插件管理, 配置及声明式前端路由"""
+        svc = self.service
+        if method == "GET" and clean == "/api/chat/plugins":
+            return 200, {"plugins": svc.list_plugins()}
+
+        if method == "POST" and clean == "/api/chat/plugins/reconcile":
+            try:
+                payload = json.loads(body or b"{}")
+                if not isinstance(payload, dict) or ("plugin_name" in payload and (not isinstance(payload["plugin_name"], str) or not payload["plugin_name"].strip())):
+                    raise ValueError("plugin_name 必须是非空字符串")
+                plugin_scope: dict[str, str] = {"plugin_name": payload["plugin_name"].strip()} if "plugin_name" in payload else {}
+                if "operation_id" in payload:
+                    return 202, self.applications.submit(payload["operation_id"], {"route": clean, **plugin_scope}, lambda: svc.reconcile_plugins(**plugin_scope))
+                return 200, await svc.reconcile_plugins(**plugin_scope)
+            except ApplicationProgressError as error:
+                return error.status, {"error": str(error)}
+            except (TypeError, ValueError) as error:
+                return 400, {"error": str(error)}
+
+        if method == "GET" and clean == "/api/chat/plugins/runtime":
+            return 200, svc.plugin_runtime_snapshot()
+
+        if method == "GET" and clean == "/api/chat/plugins/frontend":
+            slot = self._query_param(path, "slot").strip() or "chat-bar"
+            conversation_id = self._query_param(path, "conversation").strip()
+            model_name = self._query_param(path, "model").strip()
+            plugin_name = self._query_param(path, "plugin").strip()
+            try:
+                return 200, await svc.get_plugin_frontend_slot(
+                    slot,
+                    conversation_id=conversation_id,
+                    model_config=model_name,
+                    plugin_name=plugin_name,
+                )
+            except (TypeError, ValueError) as error:
+                return 400, {"error": str(error)}
+
+        if method == "POST" and clean.startswith("/api/chat/plugins/") and clean.endswith("/frontend/action"):
+            rest = clean[len("/api/chat/plugins/"):-len("/frontend/action")]
+            name = unquote(rest)
+            if not name or "/" in name:
+                return 404, {"error": f"unknown route: {method} {path}"}
+            try:
+                payload = json.loads(body or b"{}")
+                if not isinstance(payload, dict):
+                    return 400, {"error": "请求体必须是对象"}
+                action_name = str(payload.get("action") or "").strip()
+                if not action_name:
+                    return 400, {"error": "缺少 action 参数"}
+                raw_params = payload.get("params")
+                if raw_params is None:
+                    params: dict[str, Any] = {}
+                elif isinstance(raw_params, dict):
+                    params = cast(dict[str, Any], raw_params)
+                else:
+                    return 400, {"error": "params 必须是对象"}
+                slot = str(payload.get("slot") or "chat-bar").strip() or "chat-bar"
+                conversation_id = str(payload.get("conversation") or "").strip()
+                model_name = str(payload.get("model") or "").strip()
+                result = await svc.invoke_plugin_frontend_action(
+                    name,
+                    action_name,
+                    params,
+                    slot=slot,
+                    conversation_id=conversation_id,
+                    model_config=model_name,
+                )
+                return 200, result
+            except KeyError as error:
+                return 404, {"error": str(error)}
+            except (json.JSONDecodeError, TypeError, ValueError) as error:
+                return 400, {"error": str(error)}
+            except (RuntimeError, TimeoutError) as error:
+                logger.error(f"[聊天服务] 触发插件前端动作失败 ({name}): {error}")
+                return 500, {"error": str(error)}
+
+        if clean.startswith("/api/chat/plugins/") and clean.endswith("/config"):
+            rest = clean[len("/api/chat/plugins/"):]
+            name = unquote(rest[:rest.index("/")])
+            if method == "GET":
+                return 200, svc.get_plugin_config(name)
+            if method == "PUT":
+                payload = json.loads(body or b"{}")
+                cfg = payload.get("config")
+                if not isinstance(cfg, dict):
+                    return 400, {"error": "缺少 config 对象"}
+                return 200, await svc.save_plugin_config(
+                    name,
+                    dict(cast(dict[str, Any], cfg)),
+                )
+            return 405, {"error": f"method not allowed: {method}"}
+
+        if method == "POST" and clean.startswith("/api/chat/plugins/"):
+            rest = clean[len("/api/chat/plugins/"):]
+            parts = rest.split("/")
+            name = unquote(parts[0])
+            action = parts[1] if len(parts) > 1 else ""
+            if action == "enable":
+                return 200, await svc.set_plugin_enabled(name, True)
+            if action == "disable":
+                return 200, await svc.set_plugin_enabled(name, False)
+            if action == "capability":
+                payload = json.loads(body or b"{}")
+                result = await svc.set_plugin_capability(
+                    name,
+                    str(payload.get("kind") or ""),
+                    str(payload.get("cap") or ""),
+                    bool(payload.get("enabled", True)),
+                )
+                return (200 if result.get("ok") else 400), result
+            return 404, {"error": f"unknown plugin action: {action}"}
         return None
 
     async def _route(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]]:
@@ -924,63 +1046,10 @@ class ChatHTTPServer(MiniHTTPServer):
             return (200 if result.get("ok") else 400), result
         # 取消生成
 
-        if method == "GET" and clean == "/api/chat/plugins":
-            return 200, {"plugins": svc.list_plugins()}
-
-        if method == "POST" and clean == "/api/chat/plugins/reconcile":
-            try:
-                payload = json.loads(body or b"{}")
-                if not isinstance(payload, dict) or ("plugin_name" in payload and (not isinstance(payload["plugin_name"], str) or not payload["plugin_name"].strip())):
-                    raise ValueError("plugin_name 必须是非空字符串")
-                plugin_scope: dict[str, str] = {"plugin_name": payload["plugin_name"].strip()} if "plugin_name" in payload else {}
-                if "operation_id" in payload:
-                    return 202, self.applications.submit(payload["operation_id"], {"route": clean, **plugin_scope}, lambda: svc.reconcile_plugins(**plugin_scope))
-                return 200, await svc.reconcile_plugins(**plugin_scope)
-            except ApplicationProgressError as error:
-                return error.status, {"error": str(error)}
-            except (TypeError, ValueError) as error:
-                return 400, {"error": str(error)}
-
-        if method == "GET" and clean == "/api/chat/plugins/runtime":
-            return 200, svc.plugin_runtime_snapshot()
-
-        if clean.startswith("/api/chat/plugins/") and clean.endswith("/config"):
-            rest = clean[len("/api/chat/plugins/"):]
-            name = unquote(rest[:rest.index("/")])
-            if method == "GET":
-                return 200, svc.get_plugin_config(name)
-            if method == "PUT":
-                payload = json.loads(body or b"{}")
-                cfg = payload.get("config")
-                if not isinstance(cfg, dict):
-                    return 400, {"error": "缺少 config 对象"}
-                return 200, await svc.save_plugin_config(
-                    name,
-                    dict(cast(dict[str, Any], cfg)),
-                )
-            return 405, {"error": f"method not allowed: {method}"}
-        # 接口: GET/PUT /api/chat/plugins/{name}/config (需在 POST 分支之前匹配)
-
-        if method == "POST" and clean.startswith("/api/chat/plugins/"):
-            rest = clean[len("/api/chat/plugins/"):]
-            parts = rest.split("/")
-            name = unquote(parts[0])
-            action = parts[1] if len(parts) > 1 else ""
-            if action == "enable":
-                return 200, await svc.set_plugin_enabled(name, True)
-            if action == "disable":
-                return 200, await svc.set_plugin_enabled(name, False)
-            if action == "capability":
-                payload = json.loads(body or b"{}")
-                result = await svc.set_plugin_capability(
-                    name,
-                    str(payload.get("kind") or ""),
-                    str(payload.get("cap") or ""),
-                    bool(payload.get("enabled", True)),
-                )
-                return (200 if result.get("ok") else 400), result
-            return 404, {"error": f"unknown plugin action: {action}"}
-        # 接口: POST /api/chat/plugins/{name}/enable|disable|capability
+        if clean.startswith("/api/chat/plugins"):
+            plugin_resp = await self._route_plugins(method, path, clean, body)
+            if plugin_resp is not None:
+                return plugin_resp
 
         if method == "GET" and clean == "/api/chat/memories":
             scope = self._query_param(path, "scope")

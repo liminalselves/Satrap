@@ -136,6 +136,26 @@ def current_writer() -> TelemetryWriter | None:
         return matches[0] if len(matches) == 1 else None
 
 
+def writer_for_service(service: Service, root: Path | None = None) -> TelemetryWriter | None:
+    """
+    按服务与可选数据根查找已启动的写入器, 不隐式创建线程或目录
+
+    参数:
+    - service: 当前服务
+    - root: 可选配置数据根路径
+
+    返回:
+    - 匹配的写入器, 未启动时返回 None
+    """
+    expected = (root.resolve() / "telemetry" / f"{service}.sqlite").resolve() if root is not None else None
+    with _LOCK:
+        matches = [
+            writer for (path, name), writer in _WRITERS.items()
+            if name == service and not writer.closed and (expected is None or path == expected)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+
 class TelemetryWriter:
     """单服务的有界写入器, 与平台业务库隔离"""
 
@@ -161,6 +181,7 @@ class TelemetryWriter:
         self._gaps: list[dict[str, JsonValue]] = []
         self._disabled: dict[str, float] = {}
         self._reported_failures: set[str] = set()
+        self._pending_calls: dict[str, ModelCall] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self.ready = threading.Event()
@@ -210,11 +231,27 @@ class TelemetryWriter:
         if isinstance(event, ActivityEvent) and not self.settings.activity_enabled:
             return False
         try:
+            if isinstance(event, ModelCall):
+                with self._lock:
+                    self._pending_calls[event.call_id] = event
             self.queue.put_nowait(event)
             return True
         except queue.Full:
+            if isinstance(event, ModelCall):
+                with self._lock:
+                    self._pending_calls.pop(event.call_id, None)
             self._gap("queue_full", count=1)
             return False
+
+    def pending_model_calls(self) -> tuple[ModelCall, ...]:
+        """
+        返回队列中尚未落盘的模型调用快照
+
+        返回:
+        - 待提交模型调用元组, 供实时用量查询合并
+        """
+        with self._lock:
+            return tuple(self._pending_calls.values())
 
     def _run(self) -> None:
         """在后台读配置, 批写和清理, 故障只损失观测并明确留下缺口"""
@@ -267,6 +304,10 @@ class TelemetryWriter:
                                     for reason, start in self._disabled.items())
                         dropped = self.dropped_events
                     self.store.append(self.runtime.runtime_id, pending, dropped=dropped, gaps=gaps)
+                    with self._lock:
+                        for item in pending:
+                            if isinstance(item, ModelCall):
+                                self._pending_calls.pop(item.call_id, None)
                     for _ in pending:
                         self.queue.task_done()
                     pending = []
@@ -284,6 +325,10 @@ class TelemetryWriter:
                         report_failure(f"统计写入失败: {type(error).__name__}")
                     self.last_error = type(error).__name__
                     self._gap("storage_unavailable", count=len(pending))
+                    with self._lock:
+                        for item in pending:
+                            if isinstance(item, ModelCall):
+                                self._pending_calls.pop(item.call_id, None)
                     for _ in pending:
                         self.queue.task_done()
                     pending = []
@@ -291,7 +336,10 @@ class TelemetryWriter:
                     if self._stop.is_set():
                         while True:
                             try:
-                                self.queue.get_nowait()
+                                dropped_item = self.queue.get_nowait()
+                                if isinstance(dropped_item, ModelCall):
+                                    with self._lock:
+                                        self._pending_calls.pop(dropped_item.call_id, None)
                                 self.queue.task_done()
                                 self._gap("shutdown_not_drained", count=1)
                             except queue.Empty:

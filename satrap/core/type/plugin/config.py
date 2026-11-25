@@ -6,6 +6,8 @@ import math
 import re
 
 _TIME_RE = re.compile(r"^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$")
+_MAX_LIST_ITEMS = 100
+_MODEL_FIELD_TYPES = frozenset({"llm", "embed", "rerank", "asr", "img"})
 
 class PluginHostState(TypedDict):
     """宿主管理状态, 与插件作者的参数结构分开保存"""
@@ -58,6 +60,53 @@ class ConfigField:
     """属性面板分组名, 空串表示不分组"""
     visible_when: dict[str, Any | list[Any]] | None = None
     """显示条件 {字段: 值 或 [值, ...]}: 全部满足才显示, 只影响前端展示, 后端照常校验"""
+    fields: dict[str, ConfigField] = field(default_factory=lambda: dict[str, ConfigField]())
+    """object 类型的子字段定义映射, 空映射表示非对象类型"""
+    item_schema: dict[str, ConfigField] = field(default_factory=lambda: dict[str, ConfigField]())
+    """list 类型的元素对象字段定义映射, 空映射表示非数组类型"""
+    display: str = ""
+    """list 类型的推荐前端展示样式, 支持 table, cards 或空串"""
+    unique_by: str = ""
+    """list 类型中用于校验元素唯一性的子字段名, 空串表示不限制唯一"""
+    min_items: int | None = None
+    """list 类型的最小元素数量, None 表示不限制"""
+    max_items: int | None = None
+    """list 类型的最大元素数量, None 表示使用系统硬上限"""
+    sync_from: str = ""
+    """list 类型可选的自动同步模型来源类型, 如 llm, 空串表示不支持同步"""
+    item_label: str = ""
+    """list 卡片展示时的标题模板, 空串时按默认序号展示"""
+
+    def default_value(self) -> Any:
+        """
+        返回字段生效默认值, 为容器类型补齐空容器而不是 None
+
+        返回:
+        - 归一化后的默认值
+        """
+        if self.default is not None:
+            return self.default
+        if self.nullable:
+            return None
+        if self.type == "object":
+            return {key: fld.default_value() for key, fld in self.fields.items()}
+        if self.type in {"list", "llms", "knowledge_bases"}:
+            return []
+        return None
+
+    def _check_unique_items(self, items: list[dict[str, Any]]) -> None:
+        """校验对象列表中声明了 unique_by 的字段值不重复"""
+        if not self.unique_by:
+            return
+        seen: set[Any] = set()
+        for item in items:
+            key_val = item.get(self.unique_by)
+            if key_val is None or key_val == "":
+                continue
+            marker = key_val if isinstance(key_val, (str, int, float, bool)) else str(key_val)
+            if marker in seen:
+                raise ValueError(f"{self.name}.{self.unique_by} 不能重复: {key_val}")
+            seen.add(marker)
 
     def validate_strict(self, value: Any) -> Any:
         """管理接口严格校验显式值, 不以默认值吞掉非法输入"""
@@ -79,10 +128,59 @@ class ConfigField:
                 raise ValueError(f"{self.name} 不能大于 {self.maximum}")
             if self.integer:
                 value = int(value)
-        elif self.type == "knowledge_bases":
+        elif self.type in {"knowledge_bases", "llms"}:
+            label = "知识库 ID 数组" if self.type == "knowledge_bases" else "模型名称数组"
             if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in cast(list[object], value)):
-                raise ValueError(f"{self.name} 必须是知识库 ID 数组")
+                raise ValueError(f"{self.name} 必须是{label}")
             value = list(dict.fromkeys(cast(list[str], value)))
+        elif self.type == "object":
+            if not isinstance(value, dict):
+                raise ValueError(f"{self.name} 必须是对象")
+            raw_obj = cast(dict[object, Any], value)
+            cleaned_obj: dict[str, Any] = {}
+            for key in raw_obj:
+                if not isinstance(key, str) or key not in self.fields:
+                    raise ValueError(f"{self.name} 包含未声明子字段: {key}")
+            for sub_key, sub_field in self.fields.items():
+                if sub_key in raw_obj:
+                    cleaned_obj[sub_key] = sub_field.validate_strict(raw_obj[sub_key])
+                else:
+                    default_val = sub_field.default_value()
+                    if sub_field.required and (default_val is None or default_val == "" or default_val == []):
+                        raise ValueError(f"{self.name}.{sub_key} 不能为空")
+                    if default_val is not None:
+                        cleaned_obj[sub_key] = default_val
+            return cleaned_obj
+        elif self.type == "list":
+            if not isinstance(value, list):
+                raise ValueError(f"{self.name} 必须是数组")
+            raw_items = cast(list[object], value)
+            limit = self.max_items if self.max_items is not None else _MAX_LIST_ITEMS
+            if len(raw_items) > limit:
+                raise ValueError(f"{self.name} 最多允许 {limit} 项")
+            if self.min_items is not None and len(raw_items) < self.min_items:
+                raise ValueError(f"{self.name} 至少需要 {self.min_items} 项")
+            cleaned_list: list[dict[str, Any]] = []
+            for idx, item in enumerate(raw_items):
+                if not isinstance(item, dict):
+                    raise ValueError(f"{self.name}[{idx}] 必须是对象")
+                item_map = cast(dict[object, Any], item)
+                for key in item_map:
+                    if not isinstance(key, str) or key not in self.item_schema:
+                        raise ValueError(f"{self.name}[{idx}] 包含未声明字段: {key}")
+                cleaned_item: dict[str, Any] = {}
+                for sub_key, sub_field in self.item_schema.items():
+                    if sub_key in item_map:
+                        cleaned_item[sub_key] = sub_field.validate_strict(item_map[sub_key])
+                    else:
+                        default_val = sub_field.default_value()
+                        if sub_field.required and (default_val is None or default_val == "" or default_val == []):
+                            raise ValueError(f"{self.name}[{idx}].{sub_key} 不能为空")
+                        if default_val is not None:
+                            cleaned_item[sub_key] = default_val
+                cleaned_list.append(cleaned_item)
+            self._check_unique_items(cleaned_list)
+            return cleaned_list
         else:
             if not isinstance(value, str):
                 raise ValueError(f"{self.name} 必须是字符串")
@@ -107,12 +205,41 @@ class ConfigField:
         if value is None:
             if self.nullable:
                 return None
-            return self.default
-        if self.type in {"llm", "embed", "rerank", "asr", "img", "knowledge_base", "knowledge_bases"}:
+            return self.default_value()
+        if self.type in {*_MODEL_FIELD_TYPES, "knowledge_base", "knowledge_bases"}:
             return self.validate_strict(value)
         from satrap.core.log import logger
 
         try:
+            if self.type == "llms":
+                if not isinstance(value, list):
+                    logger.warning(f"[插件配置] {self.name} 列表格式非法, 回退默认")
+                    return self.default_value()
+                return list(dict.fromkeys(str(item).strip() for item in cast(list[object], value) if isinstance(item, str) and item.strip()))
+            if self.type == "object":
+                if not isinstance(value, dict):
+                    logger.warning(f"[插件配置] {self.name} 对象格式非法, 回退默认")
+                    return self.default_value()
+                raw_obj = cast(dict[object, Any], value)
+                return {
+                    sub_key: sub_field.validate(raw_obj[sub_key]) if sub_key in raw_obj else sub_field.default_value()
+                    for sub_key, sub_field in self.fields.items()
+                }
+            if self.type == "list":
+                if not isinstance(value, list):
+                    logger.warning(f"[插件配置] {self.name} 数组格式非法, 回退默认")
+                    return self.default_value()
+                limit = self.max_items if self.max_items is not None else _MAX_LIST_ITEMS
+                cleaned_items: list[dict[str, Any]] = []
+                for item in cast(list[object], value)[:limit]:
+                    if not isinstance(item, dict):
+                        continue
+                    item_map = cast(dict[object, Any], item)
+                    cleaned_items.append({
+                        sub_key: sub_field.validate(item_map[sub_key]) if sub_key in item_map else sub_field.default_value()
+                        for sub_key, sub_field in self.item_schema.items()
+                    })
+                return cleaned_items
             if self.type == "bool":
                 # 显式映射, 避免 bool("false") == True 的 fail-open
                 if isinstance(value, bool):
@@ -164,7 +291,7 @@ def schema_to_payload(schema: dict[str, ConfigField]) -> dict[str, dict[str, Any
     return {
         key: {
             "type": fld.type,
-            "default": fld.default,
+            "default": fld.default_value() if fld.type in {"object", "list", "llms"} and fld.default is None else fld.default,
             "description": fld.description,
             "options": fld.options,
             "required": fld.required,
@@ -178,6 +305,14 @@ def schema_to_payload(schema: dict[str, ConfigField]) -> dict[str, dict[str, Any
             **({"option_labels": fld.option_labels} if fld.option_labels else {}),
             **({"group": fld.group} if fld.group else {}),
             **({"visible_when": dict(fld.visible_when)} if fld.visible_when else {}),
+            **({"fields": schema_to_payload(fld.fields)} if fld.fields else {}),
+            **({"item_schema": schema_to_payload(fld.item_schema)} if fld.item_schema else {}),
+            **({"display": fld.display} if fld.display else {}),
+            **({"unique_by": fld.unique_by} if fld.unique_by else {}),
+            **({"min_items": fld.min_items} if fld.min_items is not None else {}),
+            **({"max_items": fld.max_items} if fld.max_items is not None else {}),
+            **({"sync_from": fld.sync_from} if fld.sync_from else {}),
+            **({"item_label": fld.item_label} if fld.item_label else {}),
         }
         for key, fld in schema.items()
     }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EdictumPluginConfigField } from '@/api/types';
 import { effectiveValues, fieldVisible, groupFields, validTime } from './configFieldLayout';
+import { pluginOptionNeeds } from '@/hooks/usePluginConfigOptions';
 
 const field = (extra: Partial<EdictumPluginConfigField> = {}): EdictumPluginConfigField => ({
   type: 'string', default: '', description: '', ...extra,
@@ -45,5 +46,25 @@ describe('configFieldLayout', () => {
   it('time 与后端同口径: 00:00–23:59 以及 24:00', () => {
     for (const ok of ['00:00', '09:30', '23:59', '24:00']) expect(validTime(ok)).toBe(true);
     for (const bad of ['24:01', '9:30', '25:00', '12:60', '', '12-30', 930]) expect(validTime(bad)).toBe(false);
+  });
+
+  it('pluginOptionNeeds 递归识别嵌套 list/object 中的模型和同步需求', () => {
+    expect(pluginOptionNeeds({
+      rules: {
+        type: 'list',
+        default: [],
+        description: '',
+        sync_from: 'llm',
+        item_schema: { model: field({ type: 'llm' }) },
+      },
+    })).toEqual({ models: true, knowledge: false });
+    expect(pluginOptionNeeds({
+      groups: {
+        type: 'list',
+        default: [],
+        description: '',
+        item_schema: { models: field({ type: 'llms' }) },
+      },
+    })).toEqual({ models: true, knowledge: false });
   });
 });

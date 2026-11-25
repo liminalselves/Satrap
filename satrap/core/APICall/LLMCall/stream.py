@@ -210,7 +210,11 @@ class _StreamCallAccumulator:
                 "completion_tokens": self.usage.output_tokens,
                 "total_tokens": self.usage.total_tokens,
                 "cached_tokens": self.usage.cached_tokens,
+                "cache_write_tokens": self.usage.cache_write_tokens,
+                "uncached_input_tokens": self.usage.uncached_input_tokens,
             }
         parsed = parse_call_response(payload, suppress_error=suppress_error)
+        if self.usage is not None and parsed.usage is not None:
+            parsed.usage = self.usage
         parsed.finish_reason = self.finish_reason
         return parsed

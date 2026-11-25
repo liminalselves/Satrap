@@ -53,6 +53,8 @@ def _build_context_request_stats(
         api_output_tokens=usage.output_tokens if usage is not None else None,
         api_total_tokens=usage.total_tokens if usage is not None else None,
         api_cached_tokens=usage.cached_tokens if usage is not None else None,
+        api_cache_write_tokens=usage.cache_write_tokens if usage is not None else None,
+        api_uncached_input_tokens=usage.uncached_input_tokens if usage is not None else None,
     )
 
 

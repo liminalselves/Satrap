@@ -4,10 +4,29 @@ import type { ConfigOption, ModelOptions } from '@/components/common/PluginConfi
 import { pluginKnowledgeRead, pluginModelRead } from '@/api/pluginReads';
 import { errorText } from '@/utils/errorText';
 
+const MODEL_TYPES = new Set(['llm', 'embed', 'rerank', 'asr', 'img', 'llms']);
+const KNOWLEDGE_TYPES = new Set(['knowledge_base', 'knowledge_bases']);
+
+function scanOptionNeeds(
+  schema: Record<string, EdictumPluginConfigField> | undefined,
+  needs: { models: boolean; knowledge: boolean },
+) {
+  for (const field of Object.values(schema || {})) {
+    if (MODEL_TYPES.has(field.type) || (field.sync_from && MODEL_TYPES.has(field.sync_from))) {
+      needs.models = true;
+    }
+    if (KNOWLEDGE_TYPES.has(field.type)) {
+      needs.knowledge = true;
+    }
+    if (field.fields) scanOptionNeeds(field.fields, needs);
+    if (field.item_schema) scanOptionNeeds(field.item_schema, needs);
+  }
+}
+
 export function pluginOptionNeeds(schema: Record<string, EdictumPluginConfigField> | undefined) {
-  const fields = Object.values(schema || {});
-  return { models: fields.some((field) => ['llm', 'embed', 'rerank', 'asr', 'img'].includes(field.type)),
-    knowledge: fields.some((field) => ['knowledge_base', 'knowledge_bases'].includes(field.type)) };
+  const needs = { models: false, knowledge: false };
+  scanOptionNeeds(schema, needs);
+  return needs;
 }
 
 export function usePluginConfigOptions(schema: Record<string, EdictumPluginConfigField> | undefined, active: boolean) {

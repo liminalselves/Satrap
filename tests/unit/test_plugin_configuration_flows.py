@@ -1012,3 +1012,90 @@ def test_parse_config_schema_visible_when_errors():
         parse_config_schema({"config_schema": {"a": {"type": "string", "b": {"type": "string"}, "visible_when": {"b": {"x": 1}}}}})
     with pytest.raises(ValueError, match="标量数组"):
         parse_config_schema({"config_schema": {"a": {"type": "string", "b": {"type": "string"}, "visible_when": {"b": []}}}})
+
+
+def test_parse_and_validate_structured_schema_llms_object_list():
+    """结构化字段 llms / object / list 应支持嵌套解析, 深度限制, unique_by 校验和模型引用检查"""
+    from satrap.core.framework.BackGroundManager import ModelConfigManager
+    from satrap.core.type.model_config import LLMConfig
+    from satrap.edictum.plugin.settings import validate_plugin_settings
+
+    meta = {
+        "config_schema": {
+            "policy": {
+                "type": "object",
+                "fields": {
+                    "enforce": {"type": "bool", "default": True},
+                    "note": {"type": "string", "default": "", "visible_when": {"enforce": True}},
+                },
+            },
+            "rules": {
+                "type": "list",
+                "display": "cards",
+                "unique_by": "model",
+                "sync_from": "llm",
+                "item_label": "{model}",
+                "item_schema": {
+                    "model": {"type": "llm", "required": True},
+                    "price": {"type": "number", "default": 0, "minimum": 0},
+                    "windows": {
+                        "type": "list",
+                        "display": "table",
+                        "item_schema": {
+                            "window": {"type": "select", "default": "day", "options": ["hours", "day"]},
+                            "limit": {"type": "number", "default": 5, "minimum": 0},
+                        },
+                    },
+                },
+            },
+            "group_models": {"type": "llms"},
+        }
+    }
+    schema = parse_config_schema(meta)
+    assert schema["policy"].default == {"enforce": True, "note": ""}
+    assert schema["rules"].default == []
+    assert schema["group_models"].default == []
+    payload = schema_to_payload(schema)
+    assert payload["rules"]["item_schema"]["windows"]["display"] == "table"
+
+    cleaned = schema["rules"].validate_strict([
+        {"model": "deepseek", "price": 1.5, "windows": [{"window": "day", "limit": 10}]}
+    ])
+    assert cleaned[0]["windows"][0]["limit"] == 10
+
+    with pytest.raises(ValueError, match="不能重复"):
+        schema["rules"].validate_strict([
+            {"model": "deepseek"},
+            {"model": "deepseek"},
+        ])
+
+    # 嵌套超过 3 层时拒绝
+    too_deep = {
+        "config_schema": {
+            "l1": {"type": "list", "item_schema": {
+                "l2": {"type": "list", "item_schema": {
+                    "l3": {"type": "list", "item_schema": {"x": {"type": "string"}}}
+                }}
+            }}
+        }
+    }
+    with pytest.raises(ValueError, match="嵌套深度"):
+        parse_config_schema(too_deep)
+
+    # 嵌套模型引用校验
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        models = ModelConfigManager(storage_path=Path(tmp) / "models.json")
+        models.set_llm_config(LLMConfig(name="deepseek", model="deepseek-chat", api_key="k"))
+        validate_plugin_settings(
+            "demo",
+            schema,
+            {
+                "policy": {"enforce": True, "note": ""},
+                "rules": [{"model": "deepseek", "price": 1, "windows": []}],
+                "group_models": ["deepseek"],
+            },
+            models=models,
+        )
+        with pytest.raises(ValueError, match="模型配置不存在"):
+            validate_plugin_settings("demo", schema, {"group_models": ["missing"]}, models=models)

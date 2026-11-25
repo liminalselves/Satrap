@@ -35,8 +35,15 @@ from satrap.core.log import logger
 CONFIG_DIR = get_config_path("plugins", legacy_name="plugin_config")
 """插件全局配置目录, 与其它 JSON 配置共用项目 .satrap/config"""
 
-_FIELD_TYPES = ("string", "path", "textarea", "number", "bool", "select", "time", "llm", "embed", "rerank", "asr", "img", "knowledge_base", "knowledge_bases")
+_FIELD_TYPES = ("string", "path", "textarea", "number", "bool", "select", "time", "llm", "embed", "rerank", "asr", "img", "llms", "knowledge_base", "knowledge_bases", "object", "list")
 """支持的配置字段类型"""
+
+_MAX_SCHEMA_DEPTH = 3
+"""结构化配置字段的最大嵌套深度"""
+_MAX_CONFIG_BYTES = 262144
+"""单插件全局配置 JSON 的最大 UTF-8 字节数 (256 KiB)"""
+_SYNC_SOURCES = frozenset({"", "llm", "embed", "rerank", "asr", "img"})
+_LIST_DISPLAYS = frozenset({"", "table", "cards"})
 
 _PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 """插件配置文件使用的稳定名称格式"""
@@ -62,6 +69,114 @@ def _disabled_host_state() -> PluginHostState:
     return PluginHostState(execution_enabled=False, revision=0, updated_at=None, execution_updated_at=None)
 
 
+def _parse_schema_mapping(raw: object, *, depth: int, allow_shorthand: bool) -> dict[str, ConfigField]:
+    """
+    递归解析配置字段映射, 限制结构嵌套深度并校验同层 visible_when 与列表约束
+
+    参数:
+    - raw: meta.yaml 原始配置映射
+    - depth: 当前递归深度 (顶层为 1)
+    - allow_shorthand: 是否允许标量默认值简写
+
+    返回:
+    - dict[str, ConfigField]: 字段名到 ConfigField 的映射
+    """
+    if depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError(f"config_schema 嵌套深度不能超过 {_MAX_SCHEMA_DEPTH} 层")
+    if not isinstance(raw, dict):
+        return {}
+    fields: dict[str, ConfigField] = {}
+    for key, spec in cast(dict[Any, Any], raw).items():
+        name = str(key)
+        if isinstance(spec, dict):
+            spec_dict = cast(dict[str, Any], spec)
+            ftype = str(spec_dict.get("type") or "string")
+            if ftype == "boolean":
+                ftype = "bool"   # 兼容 JSON Schema 的类型名, 对外仍使用统一的 bool
+            if ftype not in _FIELD_TYPES:
+                logger.warning(f"[插件配置] {name} 类型 {ftype} 非法, 按 string 处理")
+                ftype = "string"
+            options_raw = spec_dict.get("options")
+            options = [str(o) for o in cast(list[Any], options_raw)] if isinstance(options_raw, list) else []
+            labels_raw: object = spec_dict.get("option_labels")
+            labels = {k: v for k, v in cast(dict[object, object], labels_raw).items()
+                      if isinstance(k, str) and isinstance(v, str)} if isinstance(labels_raw, dict) else {}
+            sub_fields: dict[str, ConfigField] = {}
+            item_schema: dict[str, ConfigField] = {}
+            display = str(spec_dict.get("display") or "")
+            unique_by = str(spec_dict.get("unique_by") or "")
+            sync_from = str(spec_dict.get("sync_from") or "")
+            item_label = str(spec_dict.get("item_label") or "")
+            min_items = spec_dict.get("min_items")
+            max_items = spec_dict.get("max_items")
+            if ftype == "object":
+                raw_sub = spec_dict.get("fields")
+                if not isinstance(raw_sub, dict) or not raw_sub:
+                    raise ValueError(f"配置字段 {name} (object) 必须声明非空 fields")
+                sub_fields = _parse_schema_mapping(raw_sub, depth=depth + 1, allow_shorthand=False)
+            elif ftype == "list":
+                raw_item = spec_dict.get("item_schema")
+                if not isinstance(raw_item, dict) or not raw_item:
+                    raise ValueError(f"配置字段 {name} (list) 必须声明非空 item_schema")
+                item_schema = _parse_schema_mapping(raw_item, depth=depth + 1, allow_shorthand=False)
+                if display not in _LIST_DISPLAYS:
+                    raise ValueError(f"配置字段 {name} 的 display 非法: {display}")
+                if sync_from not in _SYNC_SOURCES:
+                    raise ValueError(f"配置字段 {name} 的 sync_from 非法: {sync_from}")
+                if unique_by and unique_by not in item_schema:
+                    raise ValueError(f"配置字段 {name} 的 unique_by 引用了不存在的字段: {unique_by}")
+                if min_items is not None and (type(min_items) is not int or min_items < 0):
+                    raise ValueError(f"配置字段 {name} 的 min_items 必须是非负整数")
+                if max_items is not None and (type(max_items) is not int or max_items < 1 or max_items > 100):
+                    raise ValueError(f"配置字段 {name} 的 max_items 必须在 1-100 范围内")
+                if min_items is not None and max_items is not None and min_items > max_items:
+                    raise ValueError(f"配置字段 {name} 的 min_items 不能大于 max_items")
+            fld = ConfigField(
+                name=name,
+                type=ftype,
+                default=spec_dict.get("default"),
+                description=str(spec_dict.get("description") or ""),
+                options=options,
+                required=bool(spec_dict.get("required", False)),
+                nullable=bool(spec_dict.get("nullable", False)),
+                session_overridable=bool(spec_dict.get("session_overridable", True)),
+                minimum=spec_dict.get("minimum"),
+                maximum=spec_dict.get("maximum"),
+                integer=bool(spec_dict.get("integer", False)),
+                scope=str(spec_dict.get("scope") or ""),
+                label=str(spec_dict.get("label") or ""),
+                option_labels=labels,
+                strict=spec_dict.get("strict") is True,
+                group=str(spec_dict.get("group") or ""),
+                visible_when=parse_visible_when(name, spec_dict.get("visible_when")),
+                fields=sub_fields,
+                item_schema=item_schema,
+                display=display,
+                unique_by=unique_by,
+                min_items=min_items,
+                max_items=max_items,
+                sync_from=sync_from,
+                item_label=item_label,
+            )
+            if fld.default is not None and ftype in {"object", "list", "llms"}:
+                fld.default = fld.validate_strict(fld.default)
+            elif fld.default is None and ftype in {"object", "list", "llms"}:
+                fld.default = fld.default_value()
+            fields[name] = fld
+        elif allow_shorthand:
+            fields[name] = ConfigField(name=name, type="string", default=spec)
+            # 简写: key: 默认值 (类型按 string)
+        else:
+            raise ValueError(f"嵌套字段 {name} 必须是字典定义")
+    for fname, fld in fields.items():
+        if fld.visible_when is None:
+            continue
+        for ref in fld.visible_when:
+            if ref not in fields:
+                raise ValueError(f"配置字段 {fname} 的 visible_when 引用了不存在的字段 {ref}")
+    return fields
+
+
 def parse_config_schema(meta: dict[str, Any]) -> dict[str, ConfigField]:
     """
     从 meta.yaml 解析 config_schema (键 -> ConfigField)
@@ -80,51 +195,7 @@ def parse_config_schema(meta: dict[str, Any]) -> dict[str, ConfigField]:
     if not isinstance(raw, dict):
         logger.warning(f"[插件配置] config_schema 应为字典, 已跳过: {raw!r}")
         return {}
-    fields: dict[str, ConfigField] = {}
-    for key, spec in cast(dict[Any, Any], raw).items():
-        name = str(key)
-        if isinstance(spec, dict):
-            spec_dict = cast(dict[str, Any], spec)
-            ftype = str(spec_dict.get("type") or "string")
-            if ftype == "boolean":
-                ftype = "bool"   # 兼容 JSON Schema 的类型名, 对外仍使用统一的 bool
-            if ftype not in _FIELD_TYPES:
-                logger.warning(f"[插件配置] {name} 类型 {ftype} 非法, 按 string 处理")
-                ftype = "string"
-            options_raw = spec_dict.get("options")
-            options = [str(o) for o in cast(list[Any], options_raw)] if isinstance(options_raw, list) else []
-            labels_raw: object = spec_dict.get("option_labels")
-            labels = {key: value for key, value in cast(dict[object, object], labels_raw).items()
-                      if isinstance(key, str) and isinstance(value, str)} if isinstance(labels_raw, dict) else {}
-            fields[name] = ConfigField(
-                name=name,
-                type=ftype,
-                default=spec_dict.get("default"),
-                description=str(spec_dict.get("description") or ""),
-                options=options,
-                required=bool(spec_dict.get("required", False)),
-                nullable=bool(spec_dict.get("nullable", False)),
-                session_overridable=bool(spec_dict.get("session_overridable", True)),
-                minimum=spec_dict.get("minimum"),
-                maximum=spec_dict.get("maximum"),
-                integer=bool(spec_dict.get("integer", False)),
-                scope=str(spec_dict.get("scope") or ""),
-                label=str(spec_dict.get("label") or ""),
-                option_labels=labels,
-                strict=spec_dict.get("strict") is True,
-                group=str(spec_dict.get("group") or ""),
-                visible_when=parse_visible_when(name, spec_dict.get("visible_when")),
-            )
-        else:
-            fields[name] = ConfigField(name=name, type="string", default=spec)
-            # 简写: key: 默认值 (类型按 string)
-    for fname, fld in fields.items():
-        if fld.visible_when is None:
-            continue
-        for ref in fld.visible_when:
-            if ref not in fields:
-                raise ValueError(f"配置字段 {fname} 的 visible_when 引用了不存在的字段 {ref}")
-    return fields
+    return _parse_schema_mapping(raw, depth=1, allow_shorthand=True)
 
 
 def parse_visible_when(field_name: str, raw: object) -> dict[str, Any | list[Any]] | None:
@@ -438,6 +509,9 @@ class PluginConfigManager:
                 logger.warning(f"[插件配置] {name} 配置键 {key} 未在 schema 声明, 忽略")
                 continue
             cleaned[key] = fld.validate(value)
+        encoded = json.dumps(cleaned, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        if len(encoded) > _MAX_CONFIG_BYTES:
+            raise ValueError(f"插件配置超过大小限制 ({len(encoded)} > {_MAX_CONFIG_BYTES})")
         path = self.global_path(name)
         # 与 ASR 引用扫描共用同一把锁: 扫描判定无引用与删除配置之间不允许写入新引用
         from satrap.core.config.asr_references import REFERENCE_SCAN_LOCK
@@ -635,4 +709,7 @@ def validate_config_values(
         if session_override and not definition.session_overridable:
             raise ValueError(f"配置项不允许会话覆盖: {key}")
         cleaned[key] = definition.validate_strict(value)
+    encoded = json.dumps(cleaned, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(encoded) > _MAX_CONFIG_BYTES:
+        raise ValueError(f"插件配置超过大小限制 ({len(encoded)} > {_MAX_CONFIG_BYTES})")
     return cleaned

@@ -5,6 +5,7 @@ import { cn } from '@/utils/cn';
 import { Input, NumericInput, Textarea } from '@/components/kit';
 import { Select as KitSelect } from '@/components/kit/Select';
 import { effectiveValues, fieldVisible, groupFields, validTime } from './configFieldLayout';
+import { buildDefaultObject, ListConfigField, LlmsConfigField } from './StructuredConfigFields';
 
 export interface ConfigOption { value: string; label: string; scope?: string }
 export type ModelOptions = Record<string, ConfigOption[]>;
@@ -33,6 +34,7 @@ interface Props {
 
 const MODEL_TYPES = ['llm', 'embed', 'rerank', 'asr', 'img'];
 const KNOWLEDGE_TYPES = ['knowledge_base', 'knowledge_bases'];
+const WIDE_TYPES = ['textarea', 'knowledge_bases', 'llms', 'object', 'list', 'text'];
 
 function inheritedLabel(source?: string) {
   if (source === 'named') return '继承命名配置';
@@ -69,10 +71,12 @@ export function PluginConfigFields({ schema, values, inherited = {}, sources = {
           : (field.options || []).map((item) => ({ value: item, label: field.option_labels?.[item] || item }));
         const selections = Array.isArray(value) ? value.map(String) : value ? [String(value)] : [];
         const missing = selections.filter((item) => !options.some((option) => option.value === item));
-        const wide = ['textarea', 'knowledge_bases'].includes(field.type) || field.type === 'text';
+        const wide = WIDE_TYPES.includes(field.type);
         const fallbackValue = () => field.type === 'number'
           ? (typeof field.default === 'number' ? field.default : field.minimum ?? 0)
-          : field.type === 'knowledge_bases' ? [] : field.type === 'bool' ? false : field.default ?? '';
+          : field.type === 'object' && field.fields ? buildDefaultObject(field.fields)
+            : ['knowledge_bases', 'llms', 'list'].includes(field.type) ? []
+              : field.type === 'bool' ? false : field.default ?? '';
 
         const labelRow = (
           <div className="flex items-start justify-between gap-3">
@@ -163,6 +167,54 @@ export function PluginConfigFields({ schema, values, inherited = {}, sources = {
                   </label>
                 ))}
               </div>
+            ) : field.type === 'llms' ? (
+              <LlmsConfigField
+                options={modelOptions.llm || []}
+                selections={selections}
+                optionState={modelState}
+                disabled={locked || nullSelected || modelState !== 'ready'}
+                onChange={(next) => onChange(key, next)}
+              />
+            ) : field.type === 'object' && field.fields ? (
+              <div className={cn('rounded-xl border border-line bg-glass p-3', nullSelected && 'opacity-50')}>
+                <PluginConfigFields
+                  schema={field.fields}
+                  values={(typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>}
+                  modelOptions={modelOptions}
+                  knowledgeBases={knowledgeBases}
+                  modelState={modelState}
+                  knowledgeState={knowledgeState}
+                  disabled={locked || nullSelected}
+                  singleColumn={singleColumn}
+                  onChange={(subKey, subVal) => {
+                    const currentObj = (typeof value === 'object' && value !== null && !Array.isArray(value)
+                      ? value : buildDefaultObject(field.fields || {})) as Record<string, unknown>;
+                    onChange(key, { ...currentObj, [subKey]: subVal });
+                  }}
+                />
+              </div>
+            ) : field.type === 'list' && field.item_schema ? (
+              <ListConfigField
+                field={field}
+                items={Array.isArray(value) ? (value.filter((entry): entry is Record<string, unknown> => typeof entry === 'object' && entry !== null && !Array.isArray(entry))) : []}
+                modelOptions={modelOptions}
+                modelState={modelState}
+                disabled={locked || nullSelected}
+                onChange={(next) => onChange(key, next)}
+                renderNestedForm={(nestedSchema, nestedValue, onUpdate) => (
+                  <PluginConfigFields
+                    schema={nestedSchema}
+                    values={nestedValue}
+                    modelOptions={modelOptions}
+                    knowledgeBases={knowledgeBases}
+                    modelState={modelState}
+                    knowledgeState={knowledgeState}
+                    disabled={locked || nullSelected}
+                    singleColumn={singleColumn}
+                    onChange={(subKey, subVal) => onUpdate({ ...nestedValue, [subKey]: subVal })}
+                  />
+                )}
+              />
             ) : modelField || knowledgeField || field.type === 'select' ? (
               <>
                 <KitSelect

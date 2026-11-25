@@ -298,6 +298,10 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
                 self._active_runs += 1
                 handlers = self._enabled_handlers()
             try:
+                from satrap.core.telemetry.capture import current_scope
+
+                model_config = getattr(self, "model_config", "") or getattr(self._init_llm, "model_config", "") or current_scope().model_config
+                model_id = str(getattr(self.llm, "model", "") or "")
                 ctx = HandlerContext(
                     config=HandlerConfig(
                         original_input=user_input,
@@ -305,6 +309,8 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
                         thinking=thinking,
                         max_iterations=max_iterations, video_urls=video_urls,
                         call_id=uuid4().hex,
+                        model_config=str(model_config or ""),
+                        model_id=model_id,
                     ),
                     text=user_input,
                     request_blocks=list(freeze_request_blocks(request_blocks)),

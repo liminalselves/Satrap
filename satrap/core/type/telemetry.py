@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 import math
 import time
 
@@ -93,6 +93,10 @@ class UsageTotals(TypedDict):
     """已报告的输出 Token 之和; 有调用但无人报告时为 None, 无调用时为 0"""
     cached_tokens: int | None
     """已报告的缓存命中 Token 之和; 有调用但无人报告时为 None, 无调用时为 0"""
+    cache_write_tokens: NotRequired[int | None]
+    """已报告的缓存写入 Token 之和; 有调用但无人报告时为 None, 无调用时为 0"""
+    uncached_input_tokens: NotRequired[int | None]
+    """归一化后的普通输入 Token 之和; 有调用但无人报告时为 None, 无调用时为 0"""
     total_tokens: int | None
     """已报告的总 Token 之和, 不从其他字段推算; 有调用但无人报告时为 None"""
     token_reported_calls: dict[str, int]
@@ -213,6 +217,10 @@ class ModelCall:
     """响应报告的总 Token 数, 未报告时默认 None, 不从分项推算"""
     context_window: int | None = None
     """调用配置声明的上下文窗口 Token 上限, 未配置时默认 None"""
+    cache_write_tokens: int | None = None
+    """响应报告的缓存写入 Token 数, 未报告时默认 None"""
+    uncached_input_tokens: int | None = None
+    """扣除缓存读与缓存写后的普通输入 Token 数, 未报告时默认 None"""
 
 
 @dataclass(frozen=True)

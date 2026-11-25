@@ -375,6 +375,22 @@ export interface EdictumPluginConfigField {
   group?: string;
   /** 显示条件: 其他字段等于该值 (或命中列表中任意值) 时才显示; 只影响显示, 隐藏字段的值仍保留并由后端校验 */
   visible_when?: Record<string, unknown>;
+  /** object 类型的子字段定义 */
+  fields?: Record<string, EdictumPluginConfigField>;
+  /** list 类型的元素字段定义 */
+  item_schema?: Record<string, EdictumPluginConfigField>;
+  /** list 类型的展示形式 */
+  display?: string;
+  /** list 类型的唯一性键名 */
+  unique_by?: string;
+  /** list 类型的最小长度 */
+  min_items?: number | null;
+  /** list 类型的最大长度 */
+  max_items?: number | null;
+  /** list 类型自动同步的模型类别 */
+  sync_from?: string;
+  /** list 卡片展示时的标题模板 */
+  item_label?: string;
 }
 
 export type PluginCapabilityKind = 'tools' | 'services' | 'handlers' | 'mcp' | 'skills' | 'commands';
@@ -412,6 +428,96 @@ export interface EdictumAvailablePlugin {
   flow_workflow?: { foreground_only: boolean; provides: string[] };
   /** 插件提供的流程节点类型; 没有时为空数组 */
   flow_nodes?: FlowNodeTypePayload[];
+  /** 配置变更时的重载策略 */
+  reload_mode?: string;
+  /** 声明式受控前端扩展规格 */
+  frontend?: PluginFrontendSpec | null;
+}
+
+export type PluginFrontendSlotName = 'chat-bar' | 'chat-setting' | 'plugin-detail';
+
+export interface PluginFrontendColumn {
+  key: string;
+  label: string;
+  kind: 'text' | 'number' | 'percent' | 'badge' | 'progress';
+}
+
+export interface PluginFrontendActionDecl {
+  name: string;
+  label: string;
+  description?: string;
+  confirm?: string;
+  params: Record<string, EdictumPluginConfigField>;
+}
+
+export type PluginFrontendComponentType =
+  | 'ring'
+  | 'badge'
+  | 'line-item'
+  | 'progress'
+  | 'table'
+  | 'button'
+  | 'toggle'
+  | 'select';
+
+export interface PluginFrontendComponentDecl {
+  type: PluginFrontendComponentType;
+  id?: string;
+  display?: 'inline' | 'collapsed';
+  label?: string;
+  value?: string;
+  sublabel?: string;
+  now?: string;
+  full?: string;
+  unit?: string;
+  warn_at?: number;
+  danger_at?: number;
+  detail?: string;
+  tone?: string;
+  from?: string;
+  empty_text?: string;
+  title?: string;
+  columns?: PluginFrontendColumn[];
+  options?: string[];
+  option_labels?: Record<string, string>;
+  options_from?: string;
+  action?: string;
+  payload?: Record<string, unknown>;
+  confirm?: string;
+  visible_when?: Record<string, unknown>;
+  popover?: PluginFrontendComponentDecl[];
+}
+
+export interface PluginFrontendSpec {
+  slots: Partial<Record<PluginFrontendSlotName, PluginFrontendComponentDecl[]>>;
+  actions: Record<string, PluginFrontendActionDecl>;
+}
+
+export interface PluginFrontendPluginItem {
+  plugin: string;
+  version: string;
+  description: string;
+  components: PluginFrontendComponentDecl[];
+  actions: Record<string, PluginFrontendActionDecl>;
+  data: Record<string, unknown>;
+  error?: string;
+}
+
+export interface PluginFrontendSlotResponse {
+  ok: boolean;
+  slot: PluginFrontendSlotName;
+  model_config?: string;
+  items: PluginFrontendPluginItem[];
+}
+
+export interface PluginFrontendActionResponse {
+  ok: boolean;
+  plugin: string;
+  message?: string;
+  config_updated?: boolean;
+  data: Record<string, unknown>;
+  data_error?: string;
+  runtime?: unknown;
 }
 
 export interface ManagedPlugin extends EdictumAvailablePlugin {

@@ -353,15 +353,30 @@ def _extract_token_usage(response: Any) -> Optional[TokenUsage]:
         usage,
         ("cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"),
     )
-    if cached_tokens is None:
-        for details_name in ("prompt_tokens_details", "input_tokens_details"):
-            details = safe_getattr(usage, details_name)
-            if details is None and isinstance(usage, dict):
-                details = cast(dict[str, Any], usage).get(details_name)
-            if details is not None:
-                cached_tokens = _usage_int(details, ("cached_tokens",))
-            if cached_tokens is not None:
-                break
+    cache_write_tokens = _usage_int(
+        usage,
+        ("cache_creation_input_tokens", "cache_write_input_tokens", "cache_write_tokens", "prompt_cache_write_tokens"),
+    )
+    for details_name in ("prompt_tokens_details", "input_tokens_details"):
+        details = safe_getattr(usage, details_name)
+        if details is None and isinstance(usage, dict):
+            details = cast(dict[str, Any], usage).get(details_name)
+        if details is None:
+            continue
+        if cached_tokens is None:
+            cached_tokens = _usage_int(details, ("cached_tokens",))
+        if cache_write_tokens is None:
+            cache_write_tokens = _usage_int(details, ("cache_creation_tokens", "cache_write_tokens"))
+    uncached_input_tokens = _usage_int(usage, ("uncached_input_tokens",))
+    if uncached_input_tokens is None and input_tokens is not None:
+        has_prompt_tokens = _usage_int(usage, ("prompt_tokens",)) is not None
+        has_anthropic_cache = _usage_int(usage, ("cache_read_input_tokens", "cache_creation_input_tokens")) is not None
+        anthropic_sum = input_tokens + (cached_tokens or 0) + (cache_write_tokens or 0) + (output_tokens or 0)
+        if not has_prompt_tokens and has_anthropic_cache and (total_tokens is None or total_tokens >= anthropic_sum):
+            # Anthropic 原生口径中 input_tokens 仅包含未命中和未写入缓存的普通输入
+            uncached_input_tokens = input_tokens
+        else:
+            uncached_input_tokens = max(0, input_tokens - (cached_tokens or 0) - (cache_write_tokens or 0))
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
     if (
@@ -369,6 +384,8 @@ def _extract_token_usage(response: Any) -> Optional[TokenUsage]:
         and output_tokens is None
         and total_tokens is None
         and cached_tokens is None
+        and cache_write_tokens is None
+        and uncached_input_tokens is None
     ):
         return None
     return TokenUsage(
@@ -376,4 +393,6 @@ def _extract_token_usage(response: Any) -> Optional[TokenUsage]:
         output_tokens=output_tokens,
         total_tokens=total_tokens,
         cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
+        uncached_input_tokens=uncached_input_tokens,
     )

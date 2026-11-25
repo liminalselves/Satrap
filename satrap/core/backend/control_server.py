@@ -116,6 +116,9 @@ from satrap.edictum.config import EdictumConfigManager
 from satrap.edictum.plugin.archive import PluginAlreadyInstalled, PluginArchiveInstaller, MAX_ARCHIVE_BYTES
 from satrap.edictum.plugin.catalog import PluginCatalog
 from satrap.edictum.plugin.config import PluginConfigManager
+from satrap.edictum.plugin.frontend import PluginFrontendRuntime
+from satrap.core.plugin_interop.capabilities import StandalonePluginHost
+from satrap.core.type.plugin.frontend import FRONTEND_SLOTS, FrontendViewContext
 from satrap.core.config.plugin_service import PluginHealth, PluginHealthCoverage, PluginHealthSource, PluginManagementService
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.core.storage import CHAT_PLATFORM_ID, LOCAL_PLATFORM_ID, StorageLayout, StorageMaintenanceService
@@ -3558,6 +3561,121 @@ async def _route_plugin_config(ctx: _RouteContext) -> ControlResponse | None:
             return 503, {"error": str(error)}
         except (OSError, TypeError, ValueError) as error:
             return 400, {"error": str(error)}
+
+    if ctx.path.startswith("/config/plugins/") and ctx.path.endswith("/frontend") and ctx.method == "GET":
+        name = urllib.parse.unquote(ctx.path[len("/config/plugins/"):-len("/frontend")])
+        if not name or "/" in name:
+            return None
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
+        slot = str((query.get("slot") or ["plugin-detail"])[0] or "plugin-detail").strip()
+        conversation_id = str((query.get("conversation") or [""])[0] or "").strip()
+        model_name = str((query.get("model") or [""])[0] or "").strip()
+        if slot not in FRONTEND_SLOTS:
+            return 400, {"error": f"不支持的前端挂载点: {slot}"}
+        catalog = await PluginCatalog().snapshot_async()
+        entry = catalog.get(name)
+        if entry is None:
+            return 404, {"error": f"插件不存在: {name}"}
+        if entry.frontend is None or slot not in entry.frontend.slots:
+            return 200, {"ok": True, "slot": slot, "items": []}
+        mgr = PluginConfigManager()
+        host = StandalonePluginHost(
+            name,
+            _storage_layout=_configured_storage_layout(),
+            _model_reader=ModelConfigManager(),
+            _config_manager=mgr,
+            _catalog=catalog,
+        )
+        config = await RAG_WORKERS.run(mgr.load_global, name, entry.config_schema)
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=model_name,
+            session_type="control",
+        )
+        state_result = await asyncio.to_thread(
+            PluginFrontendRuntime.read_slot_state,
+            entry,
+            context,
+            config=config,
+            plugin_host=host,
+        )
+        return 200, {
+            "ok": True,
+            "slot": slot,
+            "items": [{
+                "plugin": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
+                "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
+                "data": state_result.get("data", {}),
+                **({"error": state_result["error"]} if "error" in state_result else {}),
+            }],
+        }
+
+    if ctx.path.startswith("/config/plugins/") and ctx.path.endswith("/frontend/action") and ctx.method == "POST":
+        name = urllib.parse.unquote(ctx.path[len("/config/plugins/"):-len("/frontend/action")])
+        if not name or "/" in name:
+            return None
+        try:
+            payload = await _read_json_body(ctx.reader, ctx.raw_request)
+            action_name = str(payload.get("action") or "").strip()
+            if not action_name:
+                raise ValueError("缺少 action 参数")
+            raw_params = payload.get("params")
+            if raw_params is None:
+                params: dict[str, Any] = {}
+            elif isinstance(raw_params, dict):
+                params = cast(dict[str, Any], raw_params)
+            else:
+                raise ValueError("params 必须是对象")
+            slot = str(payload.get("slot") or "plugin-detail").strip() or "plugin-detail"
+            if slot not in FRONTEND_SLOTS:
+                raise ValueError(f"不支持的前端挂载点: {slot}")
+            conversation_id = str(payload.get("conversation") or "").strip()
+            model_name = str(payload.get("model") or "").strip()
+            catalog = await PluginCatalog().snapshot_async()
+            entry = catalog.get(name)
+            if entry is None:
+                raise KeyError(f"插件不存在: {name}")
+            mgr = PluginConfigManager()
+            host = StandalonePluginHost(
+                name,
+                _storage_layout=_configured_storage_layout(),
+                _model_reader=ModelConfigManager(),
+                _config_manager=mgr,
+                _catalog=catalog,
+            )
+            config = await RAG_WORKERS.run(mgr.load_global, name, entry.config_schema)
+            context = FrontendViewContext(
+                slot=slot,
+                conversation_id=conversation_id,
+                model_config=model_name,
+                session_type="control",
+            )
+            result = await asyncio.to_thread(
+                PluginFrontendRuntime.invoke_action,
+                entry,
+                action_name,
+                params,
+                context,
+                config=config,
+                plugin_host=host,
+            )
+        except KeyError as error:
+            return 404, {"error": str(error)}
+        except WorkerBusyError as error:
+            return 503, {"error": str(error)}
+        except (OSError, TypeError, ValueError) as error:
+            return 400, {"error": str(error)}
+        except (RuntimeError, TimeoutError) as error:
+            logger.error(f"[控制服务] 触发插件前端动作失败 ({name}): {error}")
+            return 500, {"error": str(error)}
+        if result.get("config_updated"):
+            runtime = await _apply_plugin_runtime(plugin_name=name)
+            return 200, {"ok": bool(result.get("ok", True)), "plugin": name, **result, "runtime": runtime}
+        return 200, {"ok": bool(result.get("ok", True)), "plugin": name, **result}
 
     prefix = "/config/plugins/"
     if not ctx.path.startswith(prefix) or not ctx.path.endswith("/config") or ctx.method not in {"GET", "PUT"}:

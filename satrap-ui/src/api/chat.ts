@@ -1,4 +1,11 @@
-import type { LLMConfig, PluginCapabilityKind, PluginCapabilityState } from './types';
+import type {
+  LLMConfig,
+  PluginCapabilityKind,
+  PluginCapabilityState,
+  PluginFrontendActionResponse,
+  PluginFrontendSlotName,
+  PluginFrontendSlotResponse,
+} from './types';
 import { getChatApiUrl } from '@/utils/constants';
 import { ensureApiSession, establishApiSession } from './auth';
 import type { SessionPluginSettings } from './pluginSettings';
@@ -596,6 +603,34 @@ export const chatApi = {
       'PUT',
       `/api/chat/plugins/${encodeURIComponent(name)}/config`,
       { config }
+    ),
+
+  getPluginFrontendSlot: (
+    slot: PluginFrontendSlotName,
+    params?: { conversation?: string; model?: string; plugin?: string },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({ slot });
+    if (params?.conversation) query.set('conversation', params.conversation);
+    if (params?.model) query.set('model', params.model);
+    if (params?.plugin) query.set('plugin', params.plugin);
+    return request<PluginFrontendSlotResponse>('GET', `/api/chat/plugins/frontend?${query.toString()}`, undefined, signal);
+  },
+
+  invokePluginFrontendAction: (
+    name: string,
+    body: {
+      action: string;
+      params?: Record<string, unknown>;
+      slot?: PluginFrontendSlotName;
+      conversation?: string;
+      model?: string;
+    },
+  ) =>
+    request<PluginFrontendActionResponse>(
+      'POST',
+      `/api/chat/plugins/${encodeURIComponent(name)}/frontend/action`,
+      body,
     ),
 
   // 记忆管理

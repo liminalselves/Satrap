@@ -8,6 +8,7 @@ from satrap.core.type.flow.registry import FlowNodeType
 from satrap.core.type.flow.workflow import FlowWorkflowDecl
 from satrap.core.type.plugin.config import ConfigField, schema_to_payload
 from satrap.core.type.plugin.compatibility import PluginEnvironment
+from satrap.core.type.plugin.frontend import FrontendSpec
 from satrap.core.type.plugin.permissions import EMPTY_PERMISSIONS, PluginPermissions
 from satrap.core.type.plugin_interop import CAPABILITY_KINDS
 
@@ -58,6 +59,10 @@ class PluginCatalogEntry:
     """插件提供的流程节点契约, 解析失败即视为元数据损坏"""
     flow_workflow: FlowWorkflowDecl = field(default_factory=lambda: _empty_flow_workflow())
     """装到 WF 节点上时的限制与能力声明"""
+    reload_mode: str = "reinstall"
+    """全局或命名配置变化时的重载策略, 支持 reinstall 或 hot, 默认 reinstall"""
+    frontend: FrontendSpec | None = None
+    """插件声明式前端扩展规格, 未声明时为 None"""
 
     def check_environment(self, environment: PluginEnvironment):
         """根据指定环境计算适用性"""
@@ -72,6 +77,7 @@ class PluginCatalogEntry:
             "name": self.name,
             "interop": deepcopy(self.interop),
             "config_version": self.config_version,
+            "reload_mode": self.reload_mode,
             "version": self.version,
             "compatibility": dict(self.compatibility),
             "applicability": dict(self.applicability),
@@ -84,4 +90,5 @@ class PluginCatalogEntry:
             },
             "flow_nodes": [node.to_payload() for node in self.flow_nodes],
             "flow_workflow": self.flow_workflow.to_payload(),
+            **({"frontend": self.frontend.to_payload()} if self.frontend is not None else {}),
         }

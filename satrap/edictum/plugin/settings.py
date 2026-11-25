@@ -154,14 +154,38 @@ class PluginSettingsService:
                 "tool_descriptions": {tool: entry.capabilities.get("tools", {}).get(tool, tool) for tool in FRIEND_SWITCHES.values()}}
 
 
+def _validate_model_field_value(models: ModelConfigReader, definition: ConfigField, value: Any) -> None:
+    """递归校验单个字段及嵌套容器中的模型配置引用"""
+    if value is None:
+        return
+    if definition.type in MODEL_TYPES:
+        if value:
+            named_model_config(models, definition.type, str(value))
+    elif definition.type == "llms" and isinstance(value, list):
+        for item in value:
+            if item:
+                named_model_config(models, "llm", str(item))
+    elif definition.type == "object" and isinstance(value, dict):
+        for sub_key, sub_def in definition.fields.items():
+            if sub_key in value:
+                _validate_model_field_value(models, sub_def, value[sub_key])
+    elif definition.type == "list" and isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            for sub_key, sub_def in definition.item_schema.items():
+                if sub_key in item:
+                    _validate_model_field_value(models, sub_def, item[sub_key])
+
+
 def validate_model_values(models: ModelConfigReader, schema: dict[str, ConfigField], values: dict[str, Any]) -> None:
     """保存时校验显式模型引用, 允许未启用插件暂存空字段"""
     if not isinstance(values, dict):
         raise ValueError("插件配置必须是对象")
     for key, value in values.items():
         definition = schema.get(key)
-        if definition is not None and definition.type in MODEL_TYPES and value:
-            named_model_config(models, definition.type, value)
+        if definition is not None:
+            _validate_model_field_value(models, definition, value)
 
 
 def validate_plugin_settings(name: str, schema: dict[str, ConfigField], values: dict[str, Any], *,

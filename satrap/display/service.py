@@ -26,7 +26,7 @@ from functools import wraps
 import asyncio
 import hashlib
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Coroutine, TypeVar, cast, Iterable
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, TypeVar, cast, Iterable
 import copy
 import traceback
 import os
@@ -52,8 +52,12 @@ from satrap.edictum.plugin.settings import (
 )
 from satrap.edictum.plugin.runtime import PluginRuntimeState, reconcile_plugin_states_async
 from satrap.edictum.plugin.apply import PluginApplySnapshot, plugin_source_version
+from satrap.edictum.plugin.catalog import PluginCatalog
 from satrap.edictum.plugin.config import PluginConfigManager, parse_config_schema, validate_config_values
+from satrap.edictum.plugin.frontend import PluginFrontendRuntime
+from satrap.core.plugin_interop.capabilities import StandalonePluginHost
 from satrap.core.type.plugin.config import schema_to_payload
+from satrap.core.type.plugin.frontend import FRONTEND_SLOTS, FrontendViewContext
 from satrap.core.type.approval import ApprovalRequest, ApprovalResult
 from satrap.core.APICall.LLMCall import AsyncLLM, build_llm_from_config
 from satrap.core.APICall.LLMCall.errors import model_error_info
@@ -957,6 +961,7 @@ class ChatService:
                 try:
                     conv.session.reload_llm(llm)
                     conv.session.apply_context_config(config)
+                    conv.session.model_config = model
                     if conv.persisted:
                         conv.recorder.save_meta(model, conv.default_think)
                 except BaseException:
@@ -1329,6 +1334,7 @@ class ChatService:
         from satrap.core.log.debug.context import bind_debug_object
 
         bind_debug_object(session, DebugObject(self._platform_id, "local", "chat", conversation_id))
+        session.model_config = model
         session.apply_context_config(cfg)
         self._apply_project(session, project)
         # 会话存储与项目工作区绑定需在插件安装前完成
@@ -1942,6 +1948,7 @@ class ChatService:
         from satrap.core.log.debug.context import bind_debug_object
 
         bind_debug_object(session, DebugObject(self._platform_id, "local", "chat", conversation_id))
+        session.model_config = model
         session.apply_context_config(cfg)
         self._apply_project(session, project)
         conv = _Conversation(
@@ -3549,6 +3556,170 @@ class ChatService:
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         return self._plugin_update_result(await self._reconcile_chat_plugins())
+
+    def _plugin_frontend_host(
+        self,
+        name: str,
+        *,
+        catalog: PluginCatalog | None = None,
+        config_manager: PluginConfigManager | None = None,
+    ) -> StandalonePluginHost:
+        """
+        构造供插件前端只读与动作调用使用的独立宿主容器
+
+        参数:
+        - name: 目标插件名称
+        - catalog: 可选插件目录实例
+        - config_manager: 可选配置管理器
+
+        返回:
+        - 绑定当前 Chat 存储与模型配置的独立宿主对象
+        """
+        return StandalonePluginHost(
+            name,
+            _storage_layout=self._storage,
+            _model_reader=self._model_cfg,
+            _config_manager=config_manager or PluginConfigManager(),
+            _catalog=catalog or self._plugins.catalog,
+        )
+
+    def _resolve_frontend_model(self, model_config: str, conversation_id: str) -> str:
+        """解析前端上下文当前对应的逻辑模型配置名"""
+        explicit = model_config.strip()
+        if explicit:
+            return explicit
+        if conversation_id and conversation_id in self._conversations:
+            conv = self._conversations[conversation_id]
+            return str(getattr(conv.session, "model_config", "") or conv.model or "")
+        return str(self._settings.read()["default_model"] or "")
+
+    async def get_plugin_frontend_slot(
+        self,
+        slot: str,
+        *,
+        conversation_id: str = "",
+        model_config: str = "",
+        plugin_name: str = "",
+    ) -> dict[str, Any]:
+        """
+        读取所有已启用且声明了指定挂载点的 Chat 插件前端数据
+
+        参数:
+        - slot: 目标挂载点名称
+        - conversation_id: 可选当前对话 ID
+        - model_config: 可选当前模型配置名
+        - plugin_name: 可选限定查询的单个插件名
+
+        返回:
+        - 含挂载点名称, 模型名与插件渲染条目列表的字典
+        """
+        if slot not in FRONTEND_SLOTS:
+            raise ValueError(f"不支持的前端挂载点: {slot}")
+        resolved_model = self._resolve_frontend_model(model_config, conversation_id)
+        mgr = PluginConfigManager()
+        specs = {spec.name: spec for spec in self._plugins.resolve_specs(mgr)}
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=resolved_model,
+            session_type="chat",
+        )
+        items: list[dict[str, Any]] = []
+        for entry in self._plugins.catalog.scan():
+            if plugin_name and entry.name != plugin_name:
+                continue
+            if entry.frontend is None or slot not in entry.frontend.slots:
+                continue
+            spec = specs.get(entry.name)
+            if spec is None or not spec.enabled:
+                continue
+            config = mgr.load_global(entry.name, entry.config_schema)
+            host = self._plugin_frontend_host(entry.name, config_manager=mgr)
+            state_result = await asyncio.to_thread(
+                PluginFrontendRuntime.read_slot_state,
+                entry,
+                context,
+                config=config,
+                plugin_host=host,
+            )
+            items.append({
+                "plugin": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
+                "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
+                "data": state_result.get("data", {}),
+                **({"error": state_result["error"]} if "error" in state_result else {}),
+            })
+        return {
+            "ok": True,
+            "slot": slot,
+            "model_config": resolved_model,
+            "items": items,
+        }
+
+    async def invoke_plugin_frontend_action(
+        self,
+        name: str,
+        action: str,
+        params: Mapping[str, Any],
+        *,
+        slot: str = "chat-bar",
+        conversation_id: str = "",
+        model_config: str = "",
+    ) -> dict[str, Any]:
+        """
+        触发 Chat 已启用插件的声明式前端动作, 配置更新时热同步活动会话
+
+        参数:
+        - name: 插件名称
+        - action: 动作名称
+        - params: 前端提交的参数字典
+        - slot: 触发来源挂载点
+        - conversation_id: 可选当前对话 ID
+        - model_config: 可选当前模型配置名
+
+        返回:
+        - 含 ok, message, config_updated, 最新 data 及可选 runtime 的字典
+        """
+        if slot not in FRONTEND_SLOTS:
+            raise ValueError(f"不支持的前端挂载点: {slot}")
+        entry = self._plugins.catalog.get(name)
+        if entry is None:
+            raise KeyError(f"插件不存在: {name}")
+        mgr = PluginConfigManager()
+        specs = {spec.name: spec for spec in self._plugins.resolve_specs(mgr)}
+        spec = specs.get(name)
+        if spec is None or not spec.enabled:
+            raise ValueError(f"插件未启用: {name}")
+        resolved_model = self._resolve_frontend_model(model_config, conversation_id)
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=resolved_model,
+            session_type="chat",
+        )
+        config = mgr.load_global(name, entry.config_schema)
+        host = self._plugin_frontend_host(name, config_manager=mgr)
+        result = await asyncio.to_thread(
+            PluginFrontendRuntime.invoke_action,
+            entry,
+            action,
+            params,
+            context,
+            config=config,
+            plugin_host=host,
+        )
+        runtime_payload: dict[str, Any] | None = None
+        if result.get("config_updated"):
+            runtime = await self._reconcile_chat_plugins(plugin_name=name)
+            runtime_payload = self._plugin_update_result(runtime)
+        return {
+            "ok": bool(result.get("ok", True)),
+            "plugin": name,
+            **result,
+            **({"runtime": runtime_payload} if runtime_payload is not None else {}),
+        }
 
     # ---------- 记忆管理 ----------
 

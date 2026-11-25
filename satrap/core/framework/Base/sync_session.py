@@ -38,6 +38,7 @@ class Session(_SessionCore[ContextManager, CommandHandler]):
     plugin_model_manager: "ModelConfigReader | None" = None
     storage_layout: "StorageLayout | None" = None
     storage_platform_id: str | None = None
+    model_config: str = ""
 
     def __init__(
         self,

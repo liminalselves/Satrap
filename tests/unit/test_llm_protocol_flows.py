@@ -370,6 +370,37 @@ def test_parse_call_response_extracts_cache_hit_aliases(
     assert parsed.usage is not None
     assert parsed.usage.cached_tokens == expected
 
+
+def test_parse_call_response_normalizes_cache_write_and_uncached_input() -> None:
+    """OpenAI 包含式与 Anthropic 分离式缓存口径均应正确提取 cache_write 与 uncached_input"""
+    openai_like = parse_call_response({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_creation_tokens": 40},
+        },
+    })
+    assert openai_like.usage is not None
+    assert openai_like.usage.cached_tokens == 30
+    assert openai_like.usage.cache_write_tokens == 40
+    assert openai_like.usage.uncached_input_tokens == 30
+
+    anthropic_like = parse_call_response({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "input_tokens": 25,
+            "output_tokens": 15,
+            "cache_read_input_tokens": 50,
+            "cache_creation_input_tokens": 30,
+        },
+    })
+    assert anthropic_like.usage is not None
+    assert anthropic_like.usage.cached_tokens == 50
+    assert anthropic_like.usage.cache_write_tokens == 30
+    assert anthropic_like.usage.uncached_input_tokens == 25
+
 @pytest.mark.asyncio
 async def test_async_llm_api_error_honors_return_false() -> None:
     """APIError 被抑制时应遵守 return_false 返回契约"""

@@ -1,0 +1,404 @@
+name: chat_quota
+version: "1.0.0"
+author: "Satrap"
+description: "Chat 模型与分组额度控制: 支持四维 Token 单价、先独立后共享/纯独立/共享池及多分组与(AND)限额, 并提供对话栏状态展示与快捷操作"
+config_version: 1
+reload_mode: hot
+compatibility:
+  satrap: ">=0.1.0"
+applicability:
+  session_types:
+    - chat
+  platforms: "*"
+capabilities:
+  handlers:
+    chat_quota.guard: "发送消息前检查当前模型所属独立/共享池与所有分组的额度, 超限时阻止发送"
+config_schema:
+  enabled_enforce:
+    type: bool
+    label: "开启超限拦截"
+    description: "开启后任意适用限额用尽时阻止继续发送消息; 关闭后仅统计并展示额度"
+    default: true
+    group: "通用设置"
+    session_overridable: false
+  currency_symbol:
+    type: string
+    label: "货币符号"
+    description: "前端展示费用时使用的前缀符号"
+    default: "$"
+    group: "通用设置"
+    session_overridable: false
+  price_unit_tokens:
+    type: number
+    integer: true
+    label: "计价基准 Token 数"
+    description: "单价对应的 Token 基数, 默认每 1000000 (1M) Token"
+    default: 1000000
+    minimum: 1
+    group: "通用设置"
+    session_overridable: false
+  timezone:
+    type: string
+    label: "统计时区"
+    description: "自然日 / 周 / 月窗口使用的 IANA 时区名称 (如 Asia/Shanghai)"
+    default: "Asia/Shanghai"
+    group: "通用设置"
+    session_overridable: false
+  default_pricing:
+    type: object
+    label: "默认模型定价"
+    description: "当模型未出现在独立定价表时使用的四维兜底单价"
+    group: "定价配置"
+    session_overridable: false
+    fields:
+      input:
+        type: number
+        label: "非缓存输入单价 (Write/Input)"
+        default: 1.0
+        minimum: 0
+      cache_read:
+        type: number
+        label: "缓存命中单价 (Cache Read)"
+        default: 0.1
+        minimum: 0
+      cache_write:
+        type: number
+        label: "缓存写入单价 (Cache Write)"
+        default: 1.25
+        minimum: 0
+      output:
+        type: number
+        label: "输出单价 (Output)"
+        default: 3.0
+        minimum: 0
+  model_pricing:
+    type: list
+    label: "模型独立定价"
+    description: "按模型配置四维单价 (未缓存输入 / 缓存读取 / 缓存写入 / 输出)"
+    display: table
+    unique_by: model
+    sync_from: llm
+    item_label: model
+    group: "定价配置"
+    session_overridable: false
+    item_schema:
+      model:
+        type: llm
+        label: "模型"
+        required: true
+      input:
+        type: number
+        label: "输入"
+        default: 1.0
+        minimum: 0
+      cache_read:
+        type: number
+        label: "缓存读"
+        default: 0.1
+        minimum: 0
+      cache_write:
+        type: number
+        label: "缓存写"
+        default: 1.25
+        minimum: 0
+      output:
+        type: number
+        label: "输出"
+        default: 3.0
+        minimum: 0
+  shared_pool:
+    type: object
+    label: "全局共享池"
+    description: "所有 shared 模型以及 isolated_first 模型超出独立额度的部分共用同一窗口额度池"
+    group: "限额策略"
+    session_overridable: false
+    fields:
+      enabled:
+        type: bool
+        label: "启用共享池"
+        default: true
+      window_type:
+        type: select
+        label: "周期类型"
+        default: day
+        options:
+          - hours
+          - day
+          - week
+          - month
+        option_labels:
+          hours: "滚动小时"
+          day: "自然日"
+          week: "自然周"
+          month: "自然月"
+      window_value:
+        type: number
+        integer: true
+        label: "周期长度"
+        default: 1
+        minimum: 1
+      limit:
+        type: number
+        label: "额度上限"
+        default: 10.0
+        minimum: 0
+  model_policies:
+    type: list
+    label: "独立模型策略"
+    description: "配置模型归属模式: 先独立后共享 (独立池用尽后溢出至共享池)、仅独立池或仅共享池"
+    display: cards
+    unique_by: model
+    sync_from: llm
+    item_label: model
+    group: "限额策略"
+    session_overridable: false
+    item_schema:
+      model:
+        type: llm
+        label: "模型"
+        required: true
+      pool:
+        type: select
+        label: "归属策略"
+        default: isolated_first
+        options:
+          - isolated_first
+          - isolated
+          - shared
+        option_labels:
+          isolated_first: "先独立后共享"
+          isolated: "仅独立池"
+          shared: "仅共享池"
+      window_type:
+        type: select
+        label: "独立窗口类型"
+        default: day
+        options:
+          - hours
+          - day
+          - week
+          - month
+        option_labels:
+          hours: "滚动小时"
+          day: "自然日"
+          week: "自然周"
+          month: "自然月"
+      window_value:
+        type: number
+        integer: true
+        label: "独立周期长度"
+        default: 1
+        minimum: 1
+      limit:
+        type: number
+        label: "独立池上限"
+        default: 5.0
+        minimum: 0
+  groups:
+    type: list
+    label: "多分组限额"
+    description: "同一模型可同时属于多个分组; 发送前采用与(AND)语义, 任一所属分组超限即阻止"
+    display: cards
+    unique_by: id
+    item_label: name
+    group: "限额策略"
+    session_overridable: false
+    item_schema:
+      id:
+        type: string
+        label: "分组 ID"
+        required: true
+      name:
+        type: string
+        label: "分组名称"
+        required: true
+      models:
+        type: llms
+        label: "包含模型"
+        default: []
+      window_type:
+        type: select
+        label: "周期类型"
+        default: month
+        options:
+          - hours
+          - day
+          - week
+          - month
+        option_labels:
+          hours: "滚动小时"
+          day: "自然日"
+          week: "自然周"
+          month: "自然月"
+      window_value:
+        type: number
+        integer: true
+        label: "周期长度"
+        default: 1
+        minimum: 1
+      limit:
+        type: number
+        label: "分组上限"
+        default: 20.0
+        minimum: 0
+frontend:
+  enabled: true
+  actions:
+    set_model_pool:
+      label: "切换模型归属池"
+      description: "将当前模型切换为先独立后共享、仅独立池或仅共享池并即时热生效"
+      params:
+        model:
+          type: string
+          label: "模型名称"
+          required: true
+        pool:
+          type: select
+          label: "归属策略"
+          required: true
+          options:
+            - isolated_first
+            - isolated
+            - shared
+          option_labels:
+            isolated_first: "先独立后共享"
+            isolated: "仅独立池"
+            shared: "仅共享池"
+    adjust_quota:
+      label: "调整窗口额度"
+      description: "为指定范围在当前周期内增减临时额度偏移量 (正数增加, 负数收紧)"
+      params:
+        scope:
+          type: string
+          label: "目标范围 (shared / isolated:<模型> / group:<ID>)"
+          required: true
+        delta:
+          type: number
+          label: "增减额度"
+          default: 5.0
+          required: true
+        reason:
+          type: string
+          label: "备注原因"
+          default: ""
+    reset_window:
+      label: "重置当前窗口"
+      description: "将指定范围当前窗口已用额度重新起算 (不影响底层遥测日志)"
+      confirm: "确认将该范围当前窗口已用额度归零重新统计? 这不会删除历史遥测数据。"
+      params:
+        scope:
+          type: string
+          label: "目标范围"
+          required: true
+  slots:
+    chat-bar:
+      - type: ring
+        id: quota-ring
+        display: inline
+        label: "{ring_label}"
+        now: primary_used
+        full: primary_limit
+        unit: "{currency}"
+        warn_at: 0.75
+        danger_at: 0.9
+        detail: "{primary_detail}"
+        popover:
+          - type: line-item
+            label: "遥测状态"
+            value: "未启用使用量统计, 额度统计为 0"
+            tone: orange
+            visible_when:
+              telemetry_disabled: true
+          - type: progress
+            from: all_scopes
+            label: "{label}"
+            now: used
+            full: effective_limit
+            unit: "{currency}"
+            detail: "{window_desc} · 剩余 {remaining_text}"
+            empty_text: "暂无已配置的额度池"
+    chat-setting:
+      - type: line-item
+        label: "遥测提醒"
+        value: "使用量统计已关闭, 当前按 0 消耗计算"
+        tone: orange
+        visible_when:
+          telemetry_disabled: true
+      - type: line-item
+        label: "当前会话模型"
+        sublabel: "{current_pool_label}"
+        value: "{current_model}"
+      - type: progress
+        from: all_scopes
+        label: "{label}"
+        now: used
+        full: effective_limit
+        unit: "{currency}"
+        detail: "{window_desc} · 剩余 {remaining_text}"
+        empty_text: "暂无已配置的额度池或分组"
+      - type: button
+        label: "重置窗口"
+        action: reset_window
+        tone: red
+        visible_when:
+          has_primary_scope: true
+        payload:
+          scope: "{primary_scope}"
+    plugin-detail:
+      - type: line-item
+        label: "拦截模式"
+        sublabel: "统计时区 {timezone}"
+        value: "{enforce_label}"
+      - type: line-item
+        label: "遥测状态"
+        value: "未启用使用量统计, 当前无法累积历史费用"
+        tone: orange
+        visible_when:
+          telemetry_disabled: true
+      - type: progress
+        from: all_scopes
+        label: "{label} ({scope})"
+        now: used
+        full: effective_limit
+        unit: "{currency}"
+        detail: "{window_desc} · 偏移 {delta_text}"
+        empty_text: "尚未配置任何限额池或分组"
+      - type: table
+        title: "模型用量与四维计费明细"
+        from: model_breakdown
+        empty_text: "当前尚未发现模型配置"
+        columns:
+          - key: model
+            label: "模型"
+            kind: text
+          - key: pool_label
+            label: "归属池"
+            kind: badge
+          - key: uncached_input_tokens
+            label: "输入"
+            kind: number
+          - key: cache_read_tokens
+            label: "缓存读"
+            kind: number
+          - key: cache_write_tokens
+            label: "缓存写"
+            kind: number
+          - key: output_tokens
+            label: "输出"
+            kind: number
+          - key: cost_text
+            label: "费用"
+            kind: text
+      - type: button
+        label: "调节指定范围额度"
+        action: adjust_quota
+        tone: accent
+        payload: {}
+      - type: button
+        label: "重置主范围窗口"
+        action: reset_window
+        tone: red
+        visible_when:
+          has_primary_scope: true
+        payload:
+          scope: "{primary_scope}"

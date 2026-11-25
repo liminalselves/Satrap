@@ -64,6 +64,10 @@ class TokenUsage:
     """总 token 数"""
     cached_tokens: Optional[int] = None
     """输入中命中供应商缓存的 token 数"""
+    cache_write_tokens: Optional[int] = None
+    """输入中写入供应商缓存的 token 数"""
+    uncached_input_tokens: Optional[int] = None
+    """扣除缓存读与缓存写后的普通输入 token 数"""
 
 
 @dataclass(frozen=True)
@@ -140,6 +144,10 @@ class ModelContextRequestStats:
     """供应商报告的总 token 数, 未提供时为 None"""
     api_cached_tokens: Optional[int] = None
     """供应商报告的缓存命中输入 token 数, 未提供时为 None"""
+    api_cache_write_tokens: Optional[int] = None
+    """供应商报告的缓存写入输入 token 数, 未提供时为 None"""
+    api_uncached_input_tokens: Optional[int] = None
+    """归一化后的普通输入 token 数, 未提供时为 None"""
 
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -165,6 +173,8 @@ class ModelContextRequestStats:
             "api_output_tokens": self.api_output_tokens,
             "api_total_tokens": self.api_total_tokens,
             "api_cached_tokens": self.api_cached_tokens,
+            "api_cache_write_tokens": self.api_cache_write_tokens,
+            "api_uncached_input_tokens": self.api_uncached_input_tokens,
         }
 
 
@@ -207,6 +217,8 @@ class ModelContextTurnStats:
             "total_api_output_tokens": sum_usage("api_output_tokens"),
             "total_api_tokens": sum_usage("api_total_tokens"),
             "total_api_cached_tokens": sum_usage("api_cached_tokens"),
+            "total_api_cache_write_tokens": sum_usage("api_cache_write_tokens"),
+            "total_api_uncached_input_tokens": sum_usage("api_uncached_input_tokens"),
         }
 
 

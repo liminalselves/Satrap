@@ -39,6 +39,8 @@ class PluginSpec:
     """配置迁移时保留的状态记录, 空映射表示没有迁移记录"""
     interop: InteropSpec | None = None
     """插件的交互能力声明, None 表示尚未附加声明"""
+    reload_mode: str = "reinstall"
+    """配置变更时的重载策略, 支持 reinstall 或 hot, 默认 reinstall"""
 
     def to_config(self) -> dict[str, Any]:
         """

@@ -11,12 +11,14 @@ import { useChatScroll } from './useChatScroll';
 import { ragApi } from '@/api/rag';
 import type { ConfigOption } from '@/components/common/PluginConfigFields';
 import { PluginConfigFields, type ModelOptions } from '@/components/common/PluginConfigFields';
+import { PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
 import { SessionPluginSettingsModal } from '@/components/common/SessionPluginSettingsModal';
+import { chatPluginFrontendApi } from '@/api/pluginFrontend';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { PluginCapabilities } from '@/components/common/PluginCapabilities';
 import { controlApi } from '@/api/control';
-import type { GlobalPluginConfig, PluginRuntimeResult } from '@/api/types';
+import type { GlobalPluginConfig, PluginFrontendPluginItem, PluginFrontendSlotName, PluginRuntimeResult } from '@/api/types';
 import { PluginRuntimeStatus } from '@/pages/Plugins/GlobalPluginSettings';
 import { pluginError } from '@/pages/Plugins/InstallPluginModal';
 import { Button } from '@/components/ui/Button';
@@ -271,6 +273,9 @@ export function Chat() {
   const [plugins, setPlugins] = useState<ChatPlugin[]>([]);
   // 插件配置保存后递增, 用于主动刷新空的预加载会话
   const [pluginConfigRevision, setPluginConfigRevision] = useState(0);
+  // 插件声明式 chat-bar 渲染项
+  const [chatBarItems, setChatBarItems] = useState<PluginFrontendPluginItem[]>([]);
+  const refreshChatBarRef = useRef<() => void>(() => {});
   // 能力弹窗当前查看的插件名 (null = 关闭)
   const [capabilityPlugin, setCapabilityPlugin] = useState<string | null>(null);
   // 配置弹窗当前查看的插件名 (null = 关闭)
@@ -821,6 +826,7 @@ export function Chat() {
           streamingMsgIdRef.current = null;
           generatingRef.current = false;
           setGenerating(false);
+          refreshChatBarRef.current();
           break;
         }
         case 'error': {
@@ -842,6 +848,7 @@ export function Chat() {
           streamingMsgIdRef.current = null;
           generatingRef.current = false;
           setGenerating(false);
+          refreshChatBarRef.current();
           break;
         }
         case 'variant_selected':
@@ -2024,6 +2031,60 @@ export function Chat() {
     setPluginConfigRevision((revision) => revision + 1);
   }, []);
 
+  const refreshChatBar = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const conversation = activeId && activeId !== '__draft__' ? activeId : '';
+      const res = await chatPluginFrontendApi.getSlot(
+        'chat-bar',
+        { conversation, model: settings.model },
+        signal,
+      );
+      if (!signal?.aborted) setChatBarItems(res.items || []);
+    } catch (error) {
+      if (!signal?.aborted) console.error('[Chat] 读取插件前端状态失败:', error);
+    }
+  }, [activeId, settings.model]);
+
+  refreshChatBarRef.current = () => {
+    void refreshChatBar();
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshChatBar(controller.signal);
+    return () => controller.abort();
+  }, [refreshChatBar, plugins, pluginConfigRevision]);
+
+  const handlePluginFrontendAction = useCallback(
+    async (
+      pluginName: string,
+      action: string,
+      params: Record<string, unknown>,
+      slot: PluginFrontendSlotName = 'chat-bar',
+    ) => {
+      try {
+        const conversation = activeId && activeId !== '__draft__' ? activeId : '';
+        const res = await chatPluginFrontendApi.invokeAction(pluginName, {
+          action,
+          params,
+          slot,
+          conversation,
+          model: settings.model,
+        });
+        if (slot === 'chat-bar') {
+          setChatBarItems((prev) =>
+            prev.map((item) => (item.plugin === pluginName ? { ...item, data: res.data, error: res.data_error } : item)),
+          );
+        }
+        if (res.message) toast('success', res.message);
+        void refreshChatBar();
+      } catch (err) {
+        toast('error', `执行插件操作失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [activeId, settings.model, refreshChatBar],
+  );
+
   // 能力弹窗当前插件对象
   const activeCapabilityPlugin = plugins.find((p) => p.name === capabilityPlugin) ?? null;
 
@@ -2239,6 +2300,10 @@ export function Chat() {
                     thinkingOptions={thinkingOptions}
                     onToggleThink={(v) => updateSettings('think', v)}
                     onModelChange={(v) => updateSettings('model', v)}
+                    pluginSlotItems={chatBarItems}
+                    onInvokePluginAction={(pluginName, action, params) =>
+                      handlePluginFrontendAction(pluginName, action, params, 'chat-bar')
+                    }
                   />
                 </div>
               )}
@@ -2310,6 +2375,14 @@ export function Chat() {
                     <Cpu className="h-3 w-3 shrink-0" />
                     <span className="truncate">{settings.model}</span>
                   </span>
+                  <PluginFrontendSlot
+                    items={chatBarItems}
+                    displayFilter="inline"
+                    compact
+                    onInvokeAction={(pluginName, action, params) =>
+                      handlePluginFrontendAction(pluginName, action, params, 'chat-bar')
+                    }
+                  />
                   <div className="ml-auto flex items-center gap-1.5">
                     <button
                       type="button"
@@ -2385,6 +2458,9 @@ export function Chat() {
         onAddModel={() => setEditingModel('')}
         onEditModel={(name) => setEditingModel(name)}
         onDeleteModel={handleDeleteModel}
+        conversationId={activeId && activeId !== '__draft__' ? activeId : ''}
+        pluginConfigRevision={pluginConfigRevision}
+        onPluginActionCompleted={() => void refreshChatBar()}
       />
 
       {/* 模型编辑弹窗 */}
@@ -2717,6 +2793,8 @@ function OptionsPanel({
   thinkingOptions,
   onToggleThink,
   onModelChange,
+  pluginSlotItems,
+  onInvokePluginAction,
 }: {
   modelDisabled: boolean;
   approval: ApprovalControl;
@@ -2726,9 +2804,18 @@ function OptionsPanel({
   thinkingOptions: { value: string; label: string }[];
   onToggleThink: (v: string) => void;
   onModelChange: (v: string) => void;
+  pluginSlotItems: PluginFrontendPluginItem[];
+  onInvokePluginAction: (pluginName: string, action: string, params: Record<string, unknown>) => Promise<void>;
 }) {
+  const collapsedOnlyItems = pluginSlotItems.filter(
+    (item) => !item.components.some((comp) => comp.display === 'inline'),
+  );
+  const hasCollapsedPlugins = collapsedOnlyItems.some((item) =>
+    item.components.some((comp) => (comp.display || 'collapsed') === 'collapsed') || Boolean(item.error),
+  );
   return (
-    <div className="surface surface-strong tint-accent flex w-fit max-w-full flex-wrap items-center gap-3 !rounded-2xl px-3 py-2 animate-pop">
+    <div className="surface surface-strong tint-accent flex w-fit max-w-full flex-col gap-2.5 !rounded-2xl px-3 py-2 animate-pop">
+      <div className="flex flex-wrap items-center gap-3">
       {/* think 选择 */}
       <div className="flex items-center gap-2">
         <Brain className={cn('h-4 w-4', think !== 'off' && think !== 'default' ? 'text-accent' : 'text-fg-4')} />
@@ -2758,6 +2845,17 @@ function OptionsPanel({
       </div>
       <div className="hidden h-5 w-px bg-[var(--glass-border-strong)] sm:block" />
       <ApprovalSettings approval={approval} compact />
+      </div>
+      {hasCollapsedPlugins && (
+        <div className="border-t border-[var(--glass-border-strong)] pt-2">
+          <PluginFrontendSlot
+            items={collapsedOnlyItems}
+            displayFilter="collapsed"
+            compact
+            onInvokeAction={onInvokePluginAction}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -2797,6 +2895,9 @@ function ChatSettingsModal({
   onAddModel,
   onEditModel,
   onDeleteModel,
+  conversationId,
+  pluginConfigRevision,
+  onPluginActionCompleted,
 }: {
   defaults: ChatDefaults | null;
   defaultSaving: boolean;
@@ -2821,13 +2922,51 @@ function ChatSettingsModal({
   onAddModel: () => void;
   onEditModel: (name: string) => void;
   onDeleteModel: (name: string) => void;
+  conversationId: string;
+  pluginConfigRevision: number;
+  onPluginActionCompleted: () => void;
 }) {
   const [category, setCategory] = useState<ChatSettingsCategory>('chat');
+  const [settingSlotItems, setSettingSlotItems] = useState<PluginFrontendPluginItem[]>([]);
 
   // 每次打开重置到第一个分类
   useEffect(() => {
     if (open) setCategory('chat');
   }, [open]);
+
+  // 弹窗打开或插件配置变化时刷新 chat-setting 扩展视图
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    void chatPluginFrontendApi
+      .getSlot('chat-setting', { conversation: conversationId, model: settings.model }, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setSettingSlotItems(res.items || []);
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) console.error('[Chat] 读取设置挂载点失败:', error);
+      });
+    return () => controller.abort();
+  }, [open, conversationId, settings.model, plugins, pluginConfigRevision]);
+
+  const handleSettingPluginAction = async (pluginName: string, action: string, params: Record<string, unknown>) => {
+    try {
+      const res = await chatPluginFrontendApi.invokeAction(pluginName, {
+        action,
+        params,
+        slot: 'chat-setting',
+        conversation: conversationId,
+        model: settings.model,
+      });
+      setSettingSlotItems((prev) =>
+        prev.map((item) => (item.plugin === pluginName ? { ...item, data: res.data, error: res.data_error } : item)),
+      );
+      if (res.message) toast('success', res.message);
+      onPluginActionCompleted();
+    } catch (err) {
+      toast('error', `执行插件操作失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   return (
     <Modal open={open} onClose={onClose} title="对话设置" size="3xl"
@@ -2998,6 +3137,17 @@ function ChatSettingsModal({
                     <p className="text-xs text-fg-3">系统提示词仅在新建对话发送首条消息前可修改。</p>
                   )}
                 </div>
+
+                {settingSlotItems.length > 0 && (
+                  <div className="space-y-3 border-t border-line pt-4">
+                    <label className="block text-sm font-medium text-fg">插件状态与快捷调节</label>
+                    <PluginFrontendSlot
+                      items={settingSlotItems}
+                      compact
+                      onInvokeAction={handleSettingPluginAction}
+                    />
+                  </div>
+                )}
               </>
             )}
 

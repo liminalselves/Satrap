@@ -97,6 +97,25 @@ class ModelConfigSnapshot:
         }
         return cls(path, values)
 
+    def list_configs(self, target: ConfigTarget, *, mask_api_key: bool = True) -> dict[str, dict[str, Any]]:
+        """
+        返回捕获快照中指定类型的全部模型配置副本, 默认脱敏凭据
+
+        参数:
+        - target: 模型类型
+        - mask_api_key: 是否隐藏 api_key, 默认 True
+
+        返回:
+        - 命名配置字典
+        """
+        result: dict[str, dict[str, Any]] = {}
+        for name, cfg in self._values.get(target, {}).items():
+            item = asdict(cfg)
+            if mask_api_key and "api_key" in item:
+                item["api_key"] = "***" if item["api_key"] else ""
+            result[name] = item
+        return result
+
     def has_config(self, target: ConfigTarget, name: str) -> bool:
         """
         检查捕获来源中是否包含指定名称

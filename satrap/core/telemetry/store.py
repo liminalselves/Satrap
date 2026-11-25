@@ -21,8 +21,10 @@ from satrap.core.type.telemetry import ActivityEvent, JsonValue, MessageMetric, 
 
 
 COUNTERS = ("inbound", "outbound", "commands", "calls", "succeeded", "failed", "cancelled", "usage_reported_calls",
-            "usage_missing_calls", "input_tokens", "output_tokens", "cached_tokens", "total_tokens",
-            "input_tokens_reported", "output_tokens_reported", "cached_tokens_reported", "total_tokens_reported")
+            "usage_missing_calls", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
+            "uncached_input_tokens", "total_tokens", "input_tokens_reported", "output_tokens_reported",
+            "cached_tokens_reported", "cache_write_tokens_reported", "uncached_input_tokens_reported",
+            "total_tokens_reported")
 HISTOGRAM_MS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000)
 HISTOGRAM_KEYS = tuple(f"h{index}" for index in range(len(HISTOGRAM_MS) + 1))
 
@@ -259,7 +261,8 @@ class TelemetryStore:
         with self.connect(write=True) as db:
             for event in events:
                 if isinstance(event, ModelCall):
-                    usage = {name: getattr(event, name) for name in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens")}
+                    usage = {name: getattr(event, name) for name in ("input_tokens", "output_tokens", "cached_tokens",
+                                                                     "cache_write_tokens", "uncached_input_tokens", "total_tokens")}
                     changed = db.execute("INSERT OR IGNORE INTO model_calls VALUES(?,?,?,?,?,?,?,?,?,?)",
                                          (event.call_id, runtime_id, event.started_at, event.finished_at, event.duration_ms, event.status,
                                           json_text(asdict(event.scope)), event.model, event.provider, json_text(usage))).rowcount

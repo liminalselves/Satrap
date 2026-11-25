@@ -191,12 +191,17 @@ class PluginCatalog:
                 descriptions.setdefault(kind, {}).setdefault(capability_name, "")
         config_schema = parse_config_schema(meta)
         permissions = parse_plugin_permissions(meta, config_schema)
+        from satrap.edictum.plugin.frontend import parse_frontend_spec
+        frontend = parse_frontend_spec(meta)
         from satrap.edictum.flow.plugin_nodes import parse_flow_nodes, parse_flow_workflow
         flow_nodes = tuple(parse_flow_nodes(meta, name))
         flow_workflow = parse_flow_workflow(meta, name)
         config_version = meta.get("config_version", 0)
         if type(config_version) is not int or config_version < 0:
             raise ValueError("插件配置版本必须为非负整数")
+        reload_mode = meta.get("reload_mode", "reinstall")
+        if not isinstance(reload_mode, str) or reload_mode not in {"reinstall", "hot"}:
+            raise ValueError(f"插件 reload_mode 非法: {reload_mode!r}")
         presentation: dict[str, str] = {}
         for key in ("display_name", "icon", "license", "homepage", "repository"):
             value = meta.get(key, "")
@@ -208,6 +213,8 @@ class PluginCatalog:
             **presentation,
             name=name,
             config_version=config_version,
+            reload_mode=reload_mode,
+            frontend=frontend,
             path=plugin_dir,
             compatibility=compatibility,
             applicability=applicability,
