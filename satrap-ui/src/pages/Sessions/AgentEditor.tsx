@@ -9,6 +9,7 @@ import { Drawer } from '@/components/kit/Drawer';
 import { Field, Input, Textarea } from '@/components/kit/Field';
 import { Switch } from '@/components/kit/Switch';
 import { toast } from '@/components/kit/Toast';
+import { confirmDiscard, useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { cn } from '@/utils/cn';
 import { getThinkingOptions } from '@/utils/constants';
 import { readEdictumParams, writeEdictumParams } from '@/utils/edictumParams';
@@ -138,6 +139,12 @@ export function AgentEditor({
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
+  useDirtyGuard(open && dirty);
+  const guardedClose = () => {
+    if (saving) return;
+    if (dirty && !confirmDiscard()) return;
+    onClose();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -262,7 +269,7 @@ export function AgentEditor({
   };
 
   return (
-    <Drawer open={open} onClose={() => { if (!saving) onClose(); }} label={mode === 'edit' ? `编辑 ${draft.name || 'Agent 配置'}` : '新建 Agent 配置'} width={820} className="tint-teal">
+    <Drawer open={open} onClose={guardedClose} label={mode === 'edit' ? `编辑 ${draft.name || 'Agent 配置'}` : '新建 Agent 配置'} width={820} className="tint-teal">
       <div className="flex items-start gap-3 border-b border-line px-5 py-4">
         <div className="grid h-10 w-10 flex-none place-items-center rounded-xl bg-[rgb(var(--tint)/0.16)] text-tint shadow-[inset_0_1px_0_var(--glass-highlight)]">
           {isEdictum ? <Bot className="h-5 w-5" /> : <Code2 className="h-5 w-5" />}
@@ -285,7 +292,7 @@ export function AgentEditor({
             <Switch label="启用配置" size="sm" checked={draft.enabled} onChange={(value) => set('enabled', value)} disabled={saving} />
             {draft.enabled ? '启用' : '停用'}
           </label>
-          <IconButton label="关闭编辑抽屉" shortcut="Esc" size="sm" onClick={onClose} disabled={saving}><X className="h-4 w-4" /></IconButton>
+          <IconButton label="关闭编辑抽屉" shortcut="Esc" size="sm" onClick={guardedClose} disabled={saving}><X className="h-4 w-4" /></IconButton>
         </div>
       </div>
 
@@ -358,7 +365,7 @@ export function AgentEditor({
               {llmNames.map((name) => <option key={name} value={name}>{name}</option>)}
             </KitSelect>
           </Field>
-          {isEdictum && !flow && (
+          {isEdictum && managePrompt && (
             <Field label="默认思考强度" hint={draft.model_name ? '可选值取决于绑定模型的思考能力' : '绑定模型后可选择思考强度'}>
               <KitSelect className="field w-full" value={draft.thinking} onChange={(value) => set('thinking', value)} disabled={saving}>
                 <option value="">默认 (不发送思考参数)</option>
@@ -527,7 +534,7 @@ export function AgentEditor({
             {saving && <span className="text-fg-3">正在保存并协调运行时…</span>}
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
+            <Button variant="ghost" onClick={guardedClose} disabled={saving}>取消</Button>
             {flow ? (
               <>
                 {mode === 'edit' && (

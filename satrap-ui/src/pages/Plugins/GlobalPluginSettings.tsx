@@ -150,6 +150,14 @@ export function GlobalPluginSettings({ name, onDirty }: { name: string; onDirty:
               knowledgeState={options.knowledgeState}
               disabled={locked}
               onChange={(key, value) => { setSaved(false); setDraft((previous) => ({ ...previous, [key]: value })); }}
+              onReset={(key) => {
+                setSaved(false);
+                setDraft((previous) => {
+                  const next = { ...previous };
+                  delete next[key];
+                  return next;
+                });
+              }}
             />
           ) : (
             <div className="rounded-xl border border-dashed border-line px-4 py-10 text-center">

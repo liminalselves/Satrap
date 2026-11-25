@@ -11,6 +11,7 @@ import { toast } from '@/components/ui/Toast';
 import { useBackendStore } from '@/stores/useBackendStore';
 import { usePrefsStore } from '@/stores/usePrefsStore';
 import { controlApi } from '@/api/control';
+import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { errorText } from '@/utils/errorText';
 import type { AdministratorGroup, AdministratorOverride } from '@/api/administrators';
 import {
@@ -28,7 +29,7 @@ import { RawConfigSection } from './RawConfigSection';
 import { AboutSection } from './AboutSection';
 
 type SectionId = 'appearance' | 'common' | 'backend' | 'password' | 'admins' | 'logs' | 'data' | 'raw' | 'about';
-type DirtyId = 'common' | 'admins' | 'logs' | 'raw';
+type DirtyId = 'common' | 'admins' | 'logs' | 'data' | 'raw';
 type SectionActions = { save: () => Promise<boolean>; undo: () => void };
 
 /** 判定线附近的迟滞距离: 小于该距离的回滚不切换当前分节 */
@@ -46,9 +47,9 @@ const sections: { id: SectionId; label: string; icon: LucideIcon; tint: Tint; de
   { id: 'about', label: '关于', icon: Info, tint: 'orange', description: '版本 · 环境 · 技术栈' },
 ];
 
-const dirtyOrder: DirtyId[] = ['common', 'admins', 'logs', 'raw'];
-const saveOrder: DirtyId[] = ['admins', 'logs', 'common', 'raw'];
-const dirtyLabels: Record<DirtyId, string> = { common: '常用配置', admins: '管理员', logs: '日志保留', raw: '原始配置' };
+const dirtyOrder: DirtyId[] = ['common', 'admins', 'logs', 'data', 'raw'];
+const saveOrder: DirtyId[] = ['admins', 'logs', 'data', 'common', 'raw'];
+const dirtyLabels: Record<DirtyId, string> = { common: '常用配置', admins: '管理员', logs: '日志保留', data: '数据维护', raw: '原始配置' };
 
 function dumpConfig(value: Record<string, unknown>): string {
   return yaml.dump(value, { indent: 2, lineWidth: -1 });
@@ -73,7 +74,7 @@ export function Settings() {
   const [saving, setSaving] = useState(false);
   const [savingAll, setSavingAll] = useState(false);
   const [active, setActive] = useState<SectionId>('appearance');
-  const [dirty, setDirty] = useState<Record<DirtyId, boolean>>({ common: false, admins: false, logs: false, raw: false });
+  const [dirty, setDirty] = useState<Record<DirtyId, boolean>>({ common: false, admins: false, logs: false, data: false, raw: false });
   const actionsRef = useRef<Partial<Record<DirtyId, SectionActions>>>({});
   const navTargetRef = useRef<SectionId | null>(null);
   const scrollTimerRef = useRef<number | undefined>(undefined);
@@ -96,6 +97,8 @@ export function Settings() {
   const controlOnline = controlAvailable;
   const dirtyCount = dirtyOrder.filter((id) => dirty[id]).length;
   const commonDirty = JSON.stringify(commonDraft) !== JSON.stringify(commonSaved);
+
+  useDirtyGuard(dirtyCount > 0);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -127,6 +130,40 @@ export function Settings() {
       setControlAvailable(false);
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  /** 常用配置的“重新读取”: 重置常用配置草稿, 但保留有未保存修改的原始 YAML 草稿 */
+  const reloadCommon = useCallback(async (): Promise<boolean> => {
+    try {
+      const result = await controlApi.getConfig();
+      if (!result.ok || !result.config) {
+        setControlAvailable(false);
+        return false;
+      }
+      const loaded = { ...result.config } as Record<string, unknown>;
+      if (!('session_timeout' in loaded) && 'llm_timeout' in loaded) {
+        loaded.session_timeout = loaded.llm_timeout as number | null;
+      }
+      delete loaded.llm_timeout;
+      const text = dumpConfig(loaded);
+      const rawClean = rawDraftRef.current === rawSavedRef.current;
+      configRef.current = loaded;
+      configRevisionRef.current = result.revision;
+      setConfig(loaded);
+      setConfigRevision(result.revision);
+      setConfigPath(result.path || '');
+      setConfigExists(result.exists !== false);
+      setControlAvailable(true);
+      setRawSaved(text);
+      if (rawClean) setRawDraft(text);
+      const extracted = extractCommonConfig(loaded);
+      setCommonSaved(extracted);
+      setCommonDraft(extracted);
+      return true;
+    } catch {
+      setControlAvailable(false);
+      return false;
     }
   }, []);
 
@@ -174,6 +211,7 @@ export function Settings() {
     common: (value: boolean) => reportDirty('common', value),
     admins: (value: boolean) => reportDirty('admins', value),
     logs: (value: boolean) => reportDirty('logs', value),
+    data: (value: boolean) => reportDirty('data', value),
     raw: (value: boolean) => reportDirty('raw', value),
   }), [reportDirty]);
 
@@ -181,6 +219,7 @@ export function Settings() {
     common: (value: SectionActions) => { actionsRef.current.common = value; },
     admins: (value: SectionActions) => { actionsRef.current.admins = value; },
     logs: (value: SectionActions) => { actionsRef.current.logs = value; },
+    data: (value: SectionActions) => { actionsRef.current.data = value; },
     raw: (value: SectionActions) => { actionsRef.current.raw = value; },
   }), []);
 
@@ -288,18 +327,7 @@ export function Settings() {
     setRawDraft((current) => (rawClean ? text : current));
   }, []);
 
-  const undoCommon = useCallback(() => {
-    setCommonDraft(commonSaved);
-    toast('success', '已撤销常用配置的修改');
-  }, [commonSaved]);
-
-  const undoRaw = useCallback(() => {
-    setRawDraft(rawSaved);
-    toast('success', '已恢复到已保存的配置');
-  }, [rawSaved]);
-
-  useEffect(() => { registerers.common({ save: saveCommon, undo: undoCommon }); }, [registerers, saveCommon, undoCommon]);
-  useEffect(() => { registerers.raw({ save: saveRaw, undo: undoRaw }); }, [registerers, saveRaw, undoRaw]);
+  // 常用配置与原始配置的保存/撤销均由各自子组件通过 registerers 注册 (保留前端校验与 409 冲突检测)
 
   const saveAll = async () => {
     if (savingAll) return;
@@ -464,7 +492,7 @@ export function Settings() {
             saving={saving}
             onChange={setCommonDraft}
             onSave={saveCommon}
-            onReload={loadConfig}
+            onReload={reloadCommon}
             onCreateDefault={createDefault}
             onDirty={dirtyReporters.common}
             register={registerers.common}
@@ -500,6 +528,8 @@ export function Settings() {
             active={active === 'data'}
             backendRunning={backendRunning}
             controlAvailable={controlOnline}
+            onDirty={dirtyReporters.data}
+            register={registerers.data}
           />
 
           <RawConfigSection
@@ -531,8 +561,10 @@ export function Settings() {
       </div>
 
       <div className={cn('pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2 transition-all duration-500 [transition-timing-function:var(--ease-spring)] md:left-[calc(50%+124px)]',
-        dirtyCount > 0 ? 'translate-y-0 opacity-100' : 'translate-y-24 opacity-0')}>
-        <div className="surface surface-strong pointer-events-auto flex max-w-[calc(100vw-24px)] flex-wrap items-center gap-2 !rounded-2xl py-2.5 pl-5 pr-2.5 !shadow-[var(--shadow-3)] sm:gap-4" role="region" aria-label="未保存的修改">
+        dirtyCount > 0 ? 'visible translate-y-0 opacity-100' : 'invisible translate-y-24 opacity-0')}
+        aria-hidden={dirtyCount === 0}>
+        <div className={cn('surface surface-strong flex max-w-[calc(100vw-24px)] flex-wrap items-center gap-2 !rounded-2xl py-2.5 pl-5 pr-2.5 !shadow-[var(--shadow-3)] sm:gap-4',
+          dirtyCount > 0 ? 'pointer-events-auto' : 'pointer-events-none')} role="region" aria-label="未保存的修改">
           <span className="flex flex-none items-center gap-2 text-sm text-fg-2">
             <span className="dot tint-orange" data-live="1" />
             {dirtyCount} 个分节有未保存修改

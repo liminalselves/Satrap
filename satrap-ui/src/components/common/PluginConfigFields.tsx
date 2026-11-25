@@ -2,7 +2,7 @@ import type { EdictumPluginConfigField } from '@/api/types';
 import { useId } from 'react';
 import { AlertCircle, Link2Off, Lock, RotateCcw } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Input, Textarea } from '@/components/kit';
+import { Input, NumericInput, Textarea } from '@/components/kit';
 import { Select as KitSelect } from '@/components/kit/Select';
 import { effectiveValues, fieldVisible, groupFields, validTime } from './configFieldLayout';
 
@@ -210,20 +210,32 @@ export function PluginConfigFields({ schema, values, inherited = {}, sources = {
                   <p role="alert" className="flex items-center gap-1 text-[11.5px] text-red"><AlertCircle className="h-3 w-3" />时间格式应为 HH:MM, 范围 00:00–24:00</p>
                 )}
               </>
-            ) : (
-              <Input
+            ) : field.type === 'number' ? (
+              <NumericInput
                 id={fieldId}
                 aria-label={fieldLabel}
-                type={field.type === 'number' ? 'number' : 'text'}
                 min={field.minimum ?? undefined}
                 max={field.maximum ?? undefined}
                 step={field.integer ? 1 : 'any'}
                 disabled={locked || nullSelected}
-                value={String(value ?? '')}
-                onChange={(event) => {
-                  if (field.type === 'number') onChange(key, event.target.value === '' ? '' : Number(event.target.value));
-                  else onChange(key, event.target.value);
+                value={typeof value === 'number' ? value : ''}
+                onValueChange={(next) => {
+                  if (next !== undefined) onChange(key, next);
                 }}
+                onEmptyBlur={() => {
+                  if (overridden && onReset) onReset(key);
+                  else if (field.nullable) onChange(key, null);
+                  else if (!field.required && field.default === undefined) onChange(key, undefined);
+                }}
+              />
+            ) : (
+              <Input
+                id={fieldId}
+                aria-label={fieldLabel}
+                type="text"
+                disabled={locked || nullSelected}
+                value={String(value ?? '')}
+                onChange={(event) => onChange(key, event.target.value)}
               />
             )}
             {sessionMode && field.session_overridable === false && <p className="text-[11px] text-fg-4">此参数不允许会话覆盖</p>}

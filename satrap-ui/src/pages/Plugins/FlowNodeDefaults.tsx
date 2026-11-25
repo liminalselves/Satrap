@@ -13,8 +13,8 @@ const toDraft = (data: PluginFlowNodeDefaults): Draft =>
   Object.fromEntries(Object.entries(data.nodes).map(([node, entry]) => [node, { ...entry.config }]));
 
 /** 一个节点的默认编辑区; 拆开是为了每个节点按自己的 schema 读取模型/知识库选项 */
-function NodeSection({ def, values, onChange, onReset }: {
-  def: FlowNodeTypePayload; values: Record<string, unknown>;
+function NodeSection({ def, values, disabled, onChange, onReset }: {
+  def: FlowNodeTypePayload; values: Record<string, unknown>; disabled?: boolean;
   onChange: (key: string, value: unknown) => void; onReset: (key: string) => void;
 }) {
   const options = usePluginConfigOptions(def.schema, true);
@@ -27,7 +27,7 @@ function NodeSection({ def, values, onChange, onReset }: {
       </div>
       {def.description && <p className="text-[12px] text-fg-3">{def.description}</p>}
       <PluginConfigFields
-        schema={def.schema} values={values} namedMode
+        schema={def.schema} values={values} namedMode disabled={disabled}
         modelOptions={options.models} knowledgeBases={options.bases} modelState={options.modelState} knowledgeState={options.knowledgeState}
         emptyText="这个节点没有可配置项"
         onChange={onChange} onReset={onReset}
@@ -112,12 +112,17 @@ export function FlowNodeDefaults({ name, nodes, onDirty }: { name: string; nodes
         icon={<Workflow className="h-4 w-4" />} title="流程节点默认"
         description="这个插件提供的流程节点在所有流程里的默认值。合并顺序: 类型默认 < 插件全局 < 流程默认 < 节点"
       />
-      {error && <p role="alert" className="text-[12.5px] text-red">{error}</p>}
+      {error && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-[12.5px] text-red">
+          <span>{error}</span>
+          {!data && <Button size="sm" variant="ghost" onClick={() => void load()}>重试</Button>}
+        </div>
+      )}
       {!data && !error ? <Skeleton className="h-32 w-full" /> : data && (
         <>
           <div className="space-y-3">
             {nodes.map((def) => (
-              <NodeSection key={def.type} def={def} values={draft[local(def.type)] ?? {}}
+              <NodeSection key={def.type} def={def} values={draft[local(def.type)] ?? {}} disabled={busy}
                 onChange={(key, value) => setField(local(def.type), key, value)} onReset={(key) => resetField(local(def.type), key)} />
             ))}
           </div>
@@ -129,10 +134,10 @@ export function FlowNodeDefaults({ name, nodes, onDirty }: { name: string; nodes
         </>
       )}
       <Modal
-        open={conflict} onClose={() => setConflict(false)} title="节点默认已被别处修改" size="sm" className="tint-orange"
+        open={conflict} onClose={() => { if (!busy) setConflict(false); }} title="节点默认已被别处修改" size="sm" className="tint-orange"
         footer={<>
-          <Button variant="ghost" onClick={() => { setConflict(false); void load(); }}>重新加载</Button>
-          <Button variant="danger" onClick={() => void overwrite()}>覆盖</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => { setConflict(false); void load(); }}>重新加载</Button>
+          <Button variant="danger" loading={busy} onClick={() => void overwrite()}>覆盖</Button>
         </>}
       >
         <p className="text-[13px] leading-6 text-fg-2">重新加载会丢弃本页修改; 覆盖会用本页内容替换别处保存的版本。</p>

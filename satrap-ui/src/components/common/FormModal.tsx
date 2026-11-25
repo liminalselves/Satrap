@@ -178,7 +178,7 @@ export const FormModal = memo(function FormModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={title} size={size}>
+    <Modal open={open} onClose={() => { if (!loading) onClose(); }} title={title} size={size}>
       {/* 校验提示: 默认交给浏览器原生气泡, noValidate 的表单由调用方的校验器负责 */}
       <form onSubmit={handleSubmit} noValidate={noValidate} className="space-y-4">
         {fields.map((field) => (
@@ -196,7 +196,7 @@ export const FormModal = memo(function FormModal({
           <Button type="submit" variant="primary" className="flex-1" disabled={loading}>
             {loading ? '处理中...' : submitText}
           </Button>
-          <Button type="button" variant="default" onClick={onClose}>
+          <Button type="button" variant="default" onClick={onClose} disabled={loading}>
             取消
           </Button>
         </div>

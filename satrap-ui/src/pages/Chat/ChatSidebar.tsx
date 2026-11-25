@@ -59,7 +59,7 @@ function ConversationRow({
         <div className="min-w-0 flex-1 truncate text-sm !text-[13px]">{conversation.title}</div>
         <span className="num flex-none text-[11px] text-fg-4 group-hover:hidden group-focus-within:hidden">{formatShortTime(conversation.updatedAt)}</span>
       </div>
-      <span className="absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+      <span className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
         {onMove && (
           <button
             type="button"
@@ -128,7 +128,7 @@ function ProjectGroup({
           onClick={(event) => { event.stopPropagation(); onNewConversation(); }}
           title="在此项目下新建对话"
           aria-label="在此项目下新建对话"
-          className="rounded-md p-1 text-fg-4 opacity-0 transition-all hover:bg-glass-hover hover:text-accent group-hover:opacity-100 focus-visible:opacity-100"
+          className="pointer-events-none rounded-md p-1 text-fg-4 opacity-0 transition-all hover:bg-glass-hover hover:text-accent group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto focus-visible:pointer-events-auto focus-visible:opacity-100"
         >
           <Plus className="h-3.5 w-3.5" />
         </button>
@@ -137,15 +137,16 @@ function ProjectGroup({
           onClick={(event) => { event.stopPropagation(); onDeleteProject(); }}
           title="删除项目 (仅解绑会话, 磁盘文件不动)"
           aria-label="删除项目 (仅解绑会话, 磁盘文件不动)"
-          className="rounded-md p-1 text-fg-4 opacity-0 transition-all hover:bg-glass-hover hover:text-red group-hover:opacity-100 focus-visible:opacity-100"
+          className="pointer-events-none rounded-md p-1 text-fg-4 opacity-0 transition-all hover:bg-glass-hover hover:text-red group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto focus-visible:pointer-events-auto focus-visible:opacity-100"
         >
           <Trash2 className="h-3.5 w-3.5" />
         </button>
       </div>
       <div
+        aria-hidden={collapsed}
         className={cn(
           'grid transition-all duration-400 [transition-timing-function:var(--ease-out)]',
-          collapsed ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100',
+          collapsed ? 'invisible pointer-events-none grid-rows-[0fr] opacity-0' : 'visible grid-rows-[1fr] opacity-100',
         )}
       >
         <div className="overflow-hidden">

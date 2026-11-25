@@ -6,6 +6,7 @@ import { Card } from '@/components/kit/Card';
 import { Badge } from '@/components/kit/Badge';
 import { Button } from '@/components/kit/Button';
 import { Textarea } from '@/components/kit/Field';
+import { toast } from '@/components/kit/Toast';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { errorText } from '@/utils/errorText';
 import { GROUP_OVERRIDE_FIELDS, type OverrideFieldDef } from '@/utils/wakeOverrides';
@@ -147,8 +148,13 @@ export function GroupPolicy() {
         action={<div className="flex flex-wrap gap-1.5">
           <Button size="sm" onClick={serverLatest}>查看服务器最新值</Button>
           <Button size="sm" variant="ghost" onClick={() => {
-            try { void navigator.clipboard.writeText(JSON.stringify(parseDraft(draft, fields), null, 2)); }
-            catch (caught) { setError(errorText(caught)); }
+            if (!navigator.clipboard?.writeText) {
+              setError('当前浏览器环境不支持自动复制剪贴板');
+              return;
+            }
+            void navigator.clipboard.writeText(JSON.stringify(parseDraft(draft, fields), null, 2))
+              .then(() => toast.success('草稿已复制'))
+              .catch((caught) => setError(errorText(caught)));
           }}>复制我的草稿</Button>
           <Button size="sm" variant="ghost" onClick={discardDraft}>放弃草稿并重新加载</Button>
         </div>}>

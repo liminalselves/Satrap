@@ -3,7 +3,7 @@ export { Button, IconButton, type ButtonProps, type IconButtonProps } from './Bu
 export { Card, CardHeader, type CardProps } from './Card';
 export { Drawer } from './Drawer';
 export { CountUp, EmptyState, PageHeader, Skeleton, Sparkline } from './Feedback';
-export { Field, Input, Textarea } from './Field';
+export { Field, Input, NumericInput, Textarea, type NumericInputProps } from './Field';
 export { Modal } from './Modal';
 export { Select, type SelectOption } from './Select';
 export { Switch } from './Switch';

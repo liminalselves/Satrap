@@ -145,4 +145,9 @@ describe('图片模型管理契约', () => {
     expect(markup).toContain('在负向提示词开头注入默认负向提示词');
     expect(markup).not.toContain('默认绘图参数 (JSON)');
   });
+
+  it('ImgConfigModal 关闭原生拦截校验, 避免折叠区隐藏字段静默阻止保存', () => {
+    const markup = renderToStaticMarkup(<ImgConfigModal name="paint" initialConfig={config} onClose={() => {}} onSave={async () => true} />);
+    expect(markup).toContain('novalidate=""');
+  });
 });

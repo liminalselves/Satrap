@@ -76,7 +76,7 @@ function CardMenu({ kb, onAction }: { kb: Kb; onAction: (action: KbAction) => vo
           {item('导入文档', <Upload className="h-3.5 w-3.5" />, 'import')}
           {item('编辑配置', <Settings2 className="h-3.5 w-3.5" />, 'edit')}
           <div className="divider my-1" />
-          {item('重建索引', <RotateCw className="h-3.5 w-3.5" />, 'rebuild', false, kb.documentCount === 0 || kb.status === 'indexing')}
+          {item('重建索引', <RotateCw className="h-3.5 w-3.5" />, 'rebuild', false, kb.status === 'indexing')}
           {item('删除知识库', <Trash2 className="h-3.5 w-3.5" />, 'delete', true)}
         </div>
       )}

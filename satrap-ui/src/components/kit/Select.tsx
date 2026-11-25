@@ -5,6 +5,7 @@ import {
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isImeComposing, isTriggerClippedByScrollParent, registerEscapeLayer } from '@/utils/overlayStack';
 
 export interface SelectOption {
   value: string;
@@ -64,6 +65,8 @@ export function Select({
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const typeahead = useRef({ text: '', at: 0 });
+  // 可编辑下拉框按 Esc 收起后, 继续键入自定义文本时不再反复弹出盖住下方表单
+  const editableDismissedRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -87,36 +90,38 @@ export function Select({
 
   useEffect(() => {
     if (!open) return;
-    const inside = (target: EventTarget | null) => target instanceof Node
-      && (btnRef.current?.contains(target) || listRef.current?.contains(target));
+    const controlId = id ?? triggerId;
+    const inside = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      if (btnRef.current?.contains(target) || listRef.current?.contains(target)) return true;
+      // 点击关联的 <label> 时由 click 转发给触发器来切换开关, 避免先在 pointerdown 关闭又被 click 立刻重新弹开
+      const label = target instanceof Element ? target.closest('label') : null;
+      return Boolean(label && btnRef.current && ((label.htmlFor && label.htmlFor === controlId) || label.contains(btnRef.current)));
+    };
     const onPointer = (event: PointerEvent) => { if (!inside(event.target)) setOpen(false); };
-    // 外层滚动时列表跟随触发器; 触发器滚出可视区才关闭
+    // 外层滚动时列表跟随触发器; 触发器滚出视口或可滚动祖先裁剪范围时关闭
     const onScroll = (event: Event) => {
       if (inside(event.target) || !btnRef.current) return;
-      const next = btnRef.current.getBoundingClientRect();
-      if (next.bottom < 0 || next.top > window.innerHeight) setOpen(false);
-      else setRect(next);
+      if (isTriggerClippedByScrollParent(btnRef.current)) setOpen(false);
+      else setRect(btnRef.current.getBoundingClientRect());
     };
-    // 先于弹窗/抽屉在 document 捕获阶段的 Escape 处理, 只关闭列表
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
+    // 通过统一 Escape 栈仅关闭当前下拉列表, 忽略 IME 组合态且不串关外层弹窗/抽屉
+    const unregisterEscape = registerEscapeLayer(() => {
+      if (editable) editableDismissedRef.current = true;
       setOpen(false);
       (editable ? inputRef.current : btnRef.current)?.focus();
-    };
+    });
     const close = () => setOpen(false);
     window.addEventListener('pointerdown', onPointer, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', close);
-    window.addEventListener('keydown', onKey, true);
     return () => {
+      unregisterEscape();
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
-      window.removeEventListener('keydown', onKey, true);
     };
-  }, [open, editable]);
+  }, [open, editable, id, triggerId]);
 
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
 
@@ -129,6 +134,7 @@ export function Select({
   };
   const openList = () => {
     if (disabled || !options.length) return;
+    editableDismissedRef.current = false;
     const selected = options.findIndex((o) => o.value === value);
     setActive(selected >= 0 ? selected : editable ? -1 : enabledIndex(-1, 1));
     setOpen(true);
@@ -150,7 +156,7 @@ export function Select({
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (editable && event.nativeEvent.isComposing) return;
+    if (editable && isImeComposing(event)) return;
     if (!editable && event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
       jumpTo(event.key);
       return;
@@ -186,7 +192,12 @@ export function Select({
           aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined} data-value={value}
           disabled={disabled} title={title} value={value} placeholder={placeholder} autoComplete="off"
           onClick={(event) => { event.stopPropagation(); if (!open) openList(); }}
-          onChange={(event) => { onChange(event.target.value); setActive(-1); setOpen(true); }}
+          onChange={(event) => {
+            onChange(event.target.value);
+            setActive(-1);
+            if (!editableDismissedRef.current) setOpen(true);
+          }}
+          onBlur={() => { editableDismissedRef.current = false; }}
           onKeyDown={onKeyDown} {...aria} />
         <button type="button" tabIndex={-1} className="select-chevron" aria-label="展开选项" disabled={disabled}
           onMouseDown={(event) => event.preventDefault()}

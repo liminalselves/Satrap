@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { cn } from '@/utils/cn';
+import { registerEscapeLayer } from '@/utils/overlayStack';
 
 export interface ThinkOption {
   value: string;
@@ -29,26 +30,38 @@ function Gauge({ ratio }: { ratio: number }) {
   );
 }
 
+/** 将目标档位下标安全钳制到 [0, count - 1], 单档位时恒返回 0 */
+export function clampLevelIndex(next: number, count: number): number {
+  const maxIndex = Math.max(0, count - 1);
+  return Math.min(maxIndex, Math.max(0, next));
+}
+
 /** 分档滑条: 胶囊轨道 + 档位圆点 + 白色旋钮, 可拖动, 可点击, 可键盘调节 */
 function LevelSlider({ index, count, label, onChange }: { index: number | null; count: number; label: string; onChange: (index: number) => void }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
-  const steps = Math.max(1, count - 1);
-  const ratio = index === null ? DEFAULT_RATIO : index / steps;
+  const maxIndex = Math.max(0, count - 1);
+  const ratio = index === null ? DEFAULT_RATIO : maxIndex === 0 ? 1 : index / maxIndex;
 
   const pick = (clientX: number) => {
+    if (maxIndex === 0) {
+      if (index !== 0) onChange(0);
+      return;
+    }
     const rect = trackRef.current?.getBoundingClientRect();
-    if (!rect) return;
+    if (!rect || rect.width <= 36) return;
     const position = Math.min(1, Math.max(0, (clientX - rect.left - 18) / (rect.width - 36)));
-    onChange(Math.round(position * steps));
+    const next = clampLevelIndex(Math.round(position * maxIndex), count);
+    if (next !== index) onChange(next);
   };
   const onKey = (event: KeyboardEvent) => {
     const next = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? (index === null ? 0 : index + 1)
-      : event.key === 'ArrowLeft' || event.key === 'ArrowDown' ? (index === null ? 0 : index - 1)
-        : event.key === 'Home' ? 0 : event.key === 'End' ? steps : null;
+      : event.key === 'ArrowLeft' || event.key === 'ArrowDown' ? (index === null ? maxIndex : index - 1)
+        : event.key === 'Home' ? 0 : event.key === 'End' ? maxIndex : null;
     if (next === null) return;
     event.preventDefault();
-    onChange(Math.min(steps, Math.max(0, next)));
+    const clamped = clampLevelIndex(next, count);
+    if (clamped !== index) onChange(clamped);
   };
 
   return (
@@ -58,12 +71,14 @@ function LevelSlider({ index, count, label, onChange }: { index: number | null; 
       tabIndex={0}
       aria-label="思考强度"
       aria-valuemin={0}
-      aria-valuemax={steps}
+      aria-valuemax={maxIndex}
       aria-valuenow={index ?? undefined}
       aria-valuetext={label}
       onPointerDown={(event: PointerEvent) => { event.currentTarget.setPointerCapture(event.pointerId); setDragging(true); pick(event.clientX); }}
       onPointerMove={(event: PointerEvent) => { if (dragging) pick(event.clientX); }}
       onPointerUp={() => setDragging(false)}
+      onPointerCancel={() => setDragging(false)}
+      onLostPointerCapture={() => setDragging(false)}
       onKeyDown={onKey}
       className="relative h-11 cursor-pointer touch-none select-none rounded-full border border-line bg-glass p-[3px] shadow-[inset_0_1px_3px_rgba(0,0,0,0.12)]"
     >
@@ -77,7 +92,7 @@ function LevelSlider({ index, count, label, onChange }: { index: number | null; 
           key={step}
           aria-hidden
           className={cn('absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors duration-300', index !== null && step <= index ? 'bg-white/45' : 'bg-[var(--glass-border-strong)]')}
-          style={{ left: `calc(${step / steps} * (100% - 42px) + 21px)` }}
+          style={{ left: `calc(${maxIndex === 0 ? 1 : step / maxIndex} * (100% - 42px) + 21px)` }}
         />
       ))}
       <span
@@ -104,16 +119,19 @@ export function ThinkDial({ value, options, onChange, disabled }: {
   const found = levels.findIndex((option) => option.value === value);
   const index = found < 0 ? null : found;
   const current = index === null ? (defaultOption ?? levels[0]) : levels[index];
-  const ratio = index === null ? DEFAULT_RATIO : levels.length > 1 ? index / (levels.length - 1) : 0;
+  const ratio = index === null ? DEFAULT_RATIO : levels.length > 1 ? index / (levels.length - 1) : (value === 'off' ? 0 : 1);
   const off = index === null || value === 'off';
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
 
   useEffect(() => {
     if (!open) return;
     const close = (event: globalThis.PointerEvent) => { if (!ref.current?.contains(event.target as Node)) setOpen(false); };
-    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
+    const unregisterEscape = registerEscapeLayer(() => setOpen(false));
     window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', escape);
-    return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', escape); };
+    return () => { unregisterEscape(); window.removeEventListener('pointerdown', close); };
   }, [open]);
 
   if (options.length < 2 || !current || levels.length === 0) return null;
@@ -165,7 +183,10 @@ export function ThinkDial({ value, options, onChange, disabled }: {
               );
             })}
           </div>
-          <LevelSlider index={index} count={levels.length} label={current.label} onChange={(step) => onChange(levels[step].value)} />
+          <LevelSlider index={index} count={levels.length} label={current.label} onChange={(step) => {
+            const target = levels[step];
+            if (target) onChange(target.value);
+          }} />
           <div className="mt-2 flex justify-between px-1 text-[11px] text-fg-4">
             {levels.map((option, step) => (
               <button key={option.value} type="button" onClick={() => onChange(option.value)}

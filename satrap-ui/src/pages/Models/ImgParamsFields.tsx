@@ -1,4 +1,5 @@
-import { useId, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
+import { NumericInput } from '@/components/kit/Field';
 import { Select } from '@/components/kit/Select';
 import type { ImgConfig } from '@/api/types';
 import { incompatibleImgFields, readImgParams, type ImgParamsDraft } from './imgModel';
@@ -14,6 +15,9 @@ export function ImgParamsFields({ apiType, value, onChange }: Props) {
   const nai = apiType === 'novelai';
   const values = value.values;
   const resolution = value.resolution;
+  // 本地记住“固定种子”开关状态, 避免退格清空默认 0 时输入框立刻卸载并切回随机模式
+  const [fixedSeedOpen, setFixedSeedOpen] = useState(values.seed != null);
+  const seedMode = values.seed != null || fixedSeedOpen ? 'fixed' : 'random';
   const set = (key: string, next: unknown) => {
     const updated = { ...values };
     if (next === undefined) delete updated[key];
@@ -26,9 +30,9 @@ export function ImgParamsFields({ apiType, value, onChange }: Props) {
     <label className="block text-sm text-text-secondary" htmlFor={`${id}-${key}`}>{label}</label>{control}
   </div>;
   const number = (key: string, label: string, options: { min?: number; max?: number; step?: number | 'any'; placeholder?: string } = {}) =>
-    field(key, label, <input id={`${id}-${key}`} type="number" className="glass-input w-full" step="any" {...options}
+    field(key, label, <NumericInput unstyled allowEmpty id={`${id}-${key}`} className="glass-input w-full" step="any" {...options}
       value={typeof values[key] === 'number' ? values[key] as number : ''}
-      onChange={(event) => set(key, event.target.value === '' ? undefined : Number(event.target.value))} />);
+      onValueChange={(next) => set(key, next)} />);
   const text = (key: string, label: string, suggestions: string[] = []) => field(key, label,
     <Select id={`${id}-${key}`} className="field w-full" editable placeholder="使用默认值"
       value={typeof values[key] === 'string' ? values[key] as string : ''} onChange={(next) => set(key, next || undefined)}
@@ -46,13 +50,14 @@ export function ImgParamsFields({ apiType, value, onChange }: Props) {
   return <div className="space-y-5">
     <div className="flex items-center justify-between gap-3">
       <p className="text-xs text-text-tertiary">留空使用模型默认值，可用尺寸与参数取决于所选模型。</p>
-      <button type="button" className="shrink-0 text-xs text-teal hover:underline" onClick={() => onChange(readImgParams())}>清空绘图默认值</button>
+      <button type="button" className="shrink-0 text-xs text-teal hover:underline" onClick={() => { setFixedSeedOpen(false); onChange(readImgParams()); }}>清空绘图默认值</button>
     </div>
     {incompatible.length > 0 && <div className="rounded-lg border border-line p-3 text-sm">
       <p>已有参数与当前协议不兼容: {incompatible.join(', ')}。切回原协议仍会保留。</p>
       <button type="button" className="mt-2 text-teal hover:underline" onClick={() => {
         const next = { ...values };
         for (const key of incompatible) delete next[key];
+        if (incompatible.includes('seed')) setFixedSeedOpen(false);
         onChange({ ...value, values: next });
       }}>清除不兼容参数</button>
     </div>}
@@ -84,9 +89,17 @@ export function ImgParamsFields({ apiType, value, onChange }: Props) {
             .map((item) => ({ value: item, label: item }))} />)}
       {apiType !== 'seedream' && number('n', '生成数量', { min: 1, max: 32, step: 1, placeholder: '默认 1 张' })}
       {apiType !== 'openai_images' && field('seed-mode', '随机种子模式', <Select id={`${id}-seed-mode`} className="field w-full"
-        value={values.seed == null ? 'random' : 'fixed'} onChange={(next) => set('seed', next === 'random' ? undefined : values.seed ?? 0)}
+        value={seedMode} onChange={(next) => {
+          if (next === 'random') {
+            setFixedSeedOpen(false);
+            set('seed', undefined);
+          } else {
+            setFixedSeedOpen(true);
+            if (values.seed == null) set('seed', 0);
+          }
+        }}
         options={[{ value: 'random', label: '随机 / 不指定' }, { value: 'fixed', label: '固定种子' }]} />)}
-      {apiType !== 'openai_images' && values.seed != null && number('seed', '固定随机种子', { min: 0, max: 4294967295, step: 1 })}
+      {apiType !== 'openai_images' && seedMode === 'fixed' && number('seed', '固定随机种子', { min: 0, max: 4294967295, step: 1, placeholder: '留空则随机，输入 0–4294967295' })}
       {apiType !== 'seedream' && field('output_format', '输出格式', <Select id={`${id}-output_format`} className="field w-full"
         value={typeof values.output_format === 'string' ? values.output_format : ''} onChange={(next) => set('output_format', next || undefined)}
         options={[{ value: '', label: '使用默认格式' }, { value: 'png', label: 'PNG' }, { value: 'webp', label: 'WebP' },
@@ -145,9 +158,9 @@ export function ImgParamsFields({ apiType, value, onChange }: Props) {
             {centers.map((center, position) => <div key={position} className="flex items-end gap-2">
               {[0, 1].map((axis) => <label key={axis} className="min-w-0 flex-1 space-y-1 text-xs">
                 <span>角色 {index + 1} 位置 {position + 1} {axis === 0 ? 'X' : 'Y'}</span>
-                <input type="number" min={0} max={1} step="any" className="glass-input w-full" value={center[axis] ?? ''}
-                  onChange={(event) => updateCharacter(index, { centers: centers.map((pair, current) => current !== position ? pair
-                    : pair.map((coordinate, currentAxis) => currentAxis !== axis ? coordinate : event.target.value === '' ? null : Number(event.target.value))) })} />
+                <NumericInput unstyled allowEmpty min={0} max={1} step="any" className="glass-input w-full" value={center[axis] ?? ''}
+                  onValueChange={(next) => updateCharacter(index, { centers: centers.map((pair, current) => current !== position ? pair
+                    : pair.map((coordinate, currentAxis) => currentAxis !== axis ? coordinate : next === undefined ? null : next)) })} />
               </label>)}
               <button type="button" className="py-2 text-xs text-red" aria-label={`移除角色 ${index + 1} 位置 ${position + 1}`}
                 onClick={() => updateCharacter(index, { centers: centers.filter((_, current) => current !== position) })}>移除</button>

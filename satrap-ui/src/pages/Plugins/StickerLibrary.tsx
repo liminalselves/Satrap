@@ -13,6 +13,16 @@ import { Select as KitSelect } from '@/components/kit/Select';
 
 type Draft = { original?: GroupChatSticker; mode: 'image' | 'native'; name: string; tags: string; collection: string; enabled: boolean; platform: string; nativeKey: string; file?: File };
 const emptyDraft = (): Draft => ({ mode: 'image', name: '', tags: '', collection: '常用', enabled: true, platform: '', nativeKey: '' });
+const stickerDraftSnapshot = (draft: Draft) => JSON.stringify({
+  mode: draft.mode,
+  name: draft.name,
+  tags: draft.tags,
+  collection: draft.collection,
+  enabled: draft.enabled,
+  platform: draft.platform,
+  nativeKey: draft.nativeKey,
+  hasFile: Boolean(draft.file),
+});
 
 /** 缩略图按 sticker_id 缓存, 翻页或重渲染不重复请求 */
 const previewCache = new Map<string, string | null>();
@@ -53,6 +63,7 @@ export function StickerLibrary({ onDirty }: { onDirty: (dirty: boolean) => void 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [draft, setDraft] = useState<Draft>();
+  const [draftBaseline, setDraftBaseline] = useState('');
   const [formError, setFormError] = useState('');
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
   const [native, setNative] = useState<Array<{ key: string; name: string }>>([]);
@@ -64,8 +75,10 @@ export function StickerLibrary({ onDirty }: { onDirty: (dirty: boolean) => void 
   const intent = useRef('');
   const deleteKey = useRef('');
   const cursor = cursors[cursors.length - 1];
+  const draftDirty = !!draft && stickerDraftSnapshot(draft) !== draftBaseline;
+  const openDraft = (next: Draft) => { intent.current = ''; setFormError(''); setDraft(next); setDraftBaseline(stickerDraftSnapshot(next)); };
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; previewRequest.current += 1; }; }, []);
-  useEffect(() => { onDirty(!!draft); return () => onDirty(false); }, [draft, onDirty]);
+  useEffect(() => { onDirty(draftDirty); return () => onDirty(false); }, [draftDirty, onDirty]);
   useEffect(() => {
     let disposed = false;
     setLoading(true); setError('');
@@ -83,14 +96,19 @@ export function StickerLibrary({ onDirty }: { onDirty: (dirty: boolean) => void 
   useEffect(() => {
     let disposed = false;
     setNative([]);
-    if (!draft?.platform || draft.mode !== 'native') return;
+    if (!draft?.platform || draft.mode !== 'native') { setNativeLoading(false); return; }
     setNativeLoading(true); setFormError('');
     controlApi.nativeStickerCatalog(draft.platform).then((result) => { if (!disposed) setNative(result.items); })
       .catch((error) => { if (!disposed) setFormError(errorText(error)); }).finally(() => { if (!disposed) setNativeLoading(false); });
     return () => { disposed = true; };
   }, [draft?.platform, draft?.mode]);
   const change = (values: Partial<Draft>) => { intent.current = ''; setFormError(''); setDraft((current) => current ? { ...current, ...values } : current); };
-  const closeDraft = () => { if (!busy && confirmDiscard()) setDraft(undefined); };
+  const closeDraft = () => {
+    if (busy) return;
+    if (draftDirty && !confirmDiscard()) return;
+    setDraft(undefined);
+    setFormError('');
+  };
   const save = async () => {
     if (!draft || busy) return;
     setBusy(true); setFormError('');
@@ -139,8 +157,8 @@ export function StickerLibrary({ onDirty }: { onDirty: (dirty: boolean) => void 
           title="表情库"
           description="上传图片并填写名称和标签。每个群单独启用集合，默认没有可用的用户表情。原生表情由所选平台的已确认目录提供。"
           actions={<>
-            <Button size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => { intent.current = ''; setFormError(''); setDraft(emptyDraft()); }}>添加图片表情</Button>
-            <Button size="sm" variant="ghost" onClick={() => { intent.current = ''; setFormError(''); setDraft({ ...emptyDraft(), mode: 'native' }); }}>添加平台表情</Button>
+            <Button size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => openDraft(emptyDraft())}>添加图片表情</Button>
+            <Button size="sm" variant="ghost" onClick={() => openDraft({ ...emptyDraft(), mode: 'native' })}>添加平台表情</Button>
           </>}
         />
         <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(keyword); setCursors([]); setRefresh((value) => value + 1); }}>
@@ -176,7 +194,7 @@ export function StickerLibrary({ onDirty }: { onDirty: (dirty: boolean) => void 
               </div>
               <div className="flex flex-wrap gap-2 border-t border-line pt-2.5">
                 <Button size="sm" onClick={() => inspect(item)}>预览</Button>
-                <Button size="sm" onClick={() => { intent.current = ''; setFormError(''); setDraft({ ...emptyDraft(), original: item, mode: item.kind, name: item.name, tags: item.tags.join(', '), collection: item.collection, enabled: item.enabled }); }}>编辑</Button>
+                <Button size="sm" onClick={() => openDraft({ ...emptyDraft(), original: item, mode: item.kind, name: item.name, tags: item.tags.join(', '), collection: item.collection, enabled: item.enabled })}>编辑</Button>
                 <Button size="sm" variant="danger" onClick={() => { deleteKey.current = createUuid(); setFormError(''); setDeleting(item); }}>删除</Button>
               </div>
             </Card>

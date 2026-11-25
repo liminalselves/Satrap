@@ -1,6 +1,6 @@
 import { errorText } from '@/utils/errorText';
 import { useConfirm } from '@/hooks/useConfirm';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowUpRight, GitBranch, GitCommitHorizontal, History, Plus, RefreshCw, RotateCcw, ScrollText, Search,
@@ -30,8 +30,13 @@ export function Checkpoints() {
   const confirm = useConfirm();
   const [search] = useSearchParams();
   const health = useBackendStore((state) => state.health);
-  const [platformId, setPlatformId] = useState(search.get('platform') || 'local');
-  const [conversationId, setConversationId] = useState(search.get('conversation') || '');
+  const urlPlatform = search.get('platform') || 'local';
+  const urlConversation = (search.get('conversation') || '').trim();
+  // 查询输入草稿与已查询生效的目标会话分离, 防止改了输入框未点查询就拿旧列表去操作新目标
+  const [inputPlatformId, setInputPlatformId] = useState(urlPlatform);
+  const [inputConversationId, setInputConversationId] = useState(urlConversation);
+  const [activeTarget, setActiveTarget] = useState<{ platformId: string; conversationId: string } | null>(null);
+  const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(false);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [branches, setBranches] = useState<Checkpoint[]>([]);
@@ -48,100 +53,150 @@ export function Checkpoints() {
   const [lineage, setLineage] = useState<Checkpoint[]>([]);
   const [lineageLoading, setLineageLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const fetchSeqRef = useRef(0);
+  const lineageSeqRef = useRef(0);
+  const activeTargetRef = useRef(activeTarget);
+  activeTargetRef.current = activeTarget;
 
-  const fetchData = useCallback(async () => {
-    if (!conversationId.trim()) {
+  const fetchData = useCallback(async (targetPlatform: string, rawConversationId: string) => {
+    const targetConversation = rawConversationId.trim();
+    if (!targetConversation) {
       toast('warning', '请输入对话 ID');
       return;
     }
+    const seq = ++fetchSeqRef.current;
+    const prev = activeTargetRef.current;
+    if (!prev || prev.platformId !== targetPlatform || prev.conversationId !== targetConversation) {
+      setActiveTarget(null);
+      setCheckpoints([]);
+      setBranches([]);
+      setMutations([]);
+      setSelectedCheckpoint('');
+      setShowCreateModal(false);
+      setShowForkModal(false);
+      setShowRevertModal(false);
+      setShowLineageModal(false);
+    }
     setLoading(true);
+    setLoadError('');
     try {
       const [cpData, mutationData] = await Promise.all([
-        checkpointApi.list(platformId, conversationId),
-        checkpointApi.listMutations(platformId, conversationId),
+        checkpointApi.list(targetPlatform, targetConversation),
+        checkpointApi.listMutations(targetPlatform, targetConversation),
       ]);
+      if (fetchSeqRef.current !== seq) return;
+      setActiveTarget({ platformId: targetPlatform, conversationId: targetConversation });
       setCheckpoints(cpData.checkpoints);
       setBranches(cpData.branches);
       setMutations(mutationData.mutations);
     } catch (e) {
-      toast('error', '获取数据失败: ' + (e instanceof Error ? e.message : '未知错误'));
+      if (fetchSeqRef.current !== seq) return;
+      const message = errorText(e, '未知错误');
+      setActiveTarget(null);
+      setCheckpoints([]);
+      setBranches([]);
+      setMutations([]);
+      setLoadError(message);
+      toast('error', '获取数据失败: ' + message);
     } finally {
-      setLoading(false);
+      if (fetchSeqRef.current === seq) setLoading(false);
     }
-  }, [conversationId, platformId]);
+  }, []);
 
   useEffect(() => {
-    if (search.get('conversation') === conversationId && conversationId && (search.get('platform') || 'local') === platformId) void fetchData();
-  }, [conversationId, fetchData, platformId, search]);
+    setInputPlatformId(urlPlatform);
+    setInputConversationId(urlConversation);
+    if (urlConversation) {
+      void fetchData(urlPlatform, urlConversation);
+    } else {
+      fetchSeqRef.current += 1;
+      setActiveTarget(null);
+      setCheckpoints([]);
+      setBranches([]);
+      setMutations([]);
+      setLoadError('');
+      setLoading(false);
+    }
+  }, [urlPlatform, urlConversation, fetchData]);
 
   const platformIds = useMemo(
-    () => Array.from(new Set(['local', 'chat', platformId, ...Object.keys(health?.adapters || {})])),
-    [health?.adapters, platformId],
+    () => Array.from(new Set(['local', 'chat', inputPlatformId, ...(activeTarget ? [activeTarget.platformId] : []), ...Object.keys(health?.adapters || {})])),
+    [health?.adapters, inputPlatformId, activeTarget],
+  );
+
+  const queryPendingSwitch = Boolean(
+    activeTarget && (inputPlatformId !== activeTarget.platformId || inputConversationId.trim() !== activeTarget.conversationId),
   );
 
   const handleCreate = useCallback(async () => {
+    if (!activeTarget) return;
     setBusy(true);
     try {
-      await checkpointApi.create(platformId, conversationId, newCheckpointName || undefined, newCheckpointDescription || undefined);
+      await checkpointApi.create(activeTarget.platformId, activeTarget.conversationId, newCheckpointName || undefined, newCheckpointDescription || undefined);
       toast('success', '检查点已创建');
       setShowCreateModal(false);
       setNewCheckpointName('');
       setNewCheckpointDescription('');
-      fetchData();
+      void fetchData(activeTarget.platformId, activeTarget.conversationId);
     } catch (e) {
-      toast('error', '创建失败: ' + (e instanceof Error ? e.message : '未知错误'));
+      toast('error', '创建失败: ' + errorText(e, '未知错误'));
     } finally {
       setBusy(false);
     }
-  }, [conversationId, fetchData, newCheckpointDescription, newCheckpointName, platformId]);
+  }, [activeTarget, fetchData, newCheckpointDescription, newCheckpointName]);
 
   const handleFork = useCallback(async () => {
+    if (!activeTarget) return;
     if (!newBranchName.trim()) { setForkError('请输入分支名'); return; }
     setBusy(true);
     try {
-      const result = await checkpointApi.fork(platformId, conversationId, newBranchName, selectedCheckpoint || undefined);
+      const result = await checkpointApi.fork(activeTarget.platformId, activeTarget.conversationId, newBranchName, selectedCheckpoint || undefined);
       toast('success', `已分支: ${result.conversation_id}`);
       setShowForkModal(false);
       setNewBranchName('');
-      fetchData();
+      void fetchData(activeTarget.platformId, activeTarget.conversationId);
     } catch (e) {
-      toast('error', 'Fork 失败: ' + (e instanceof Error ? e.message : '未知错误'));
+      toast('error', 'Fork 失败: ' + errorText(e, '未知错误'));
     } finally {
       setBusy(false);
     }
-  }, [conversationId, fetchData, newBranchName, platformId, selectedCheckpoint]);
+  }, [activeTarget, fetchData, newBranchName, selectedCheckpoint]);
 
   const handleRevert = useCallback(async () => {
-    if (!selectedCheckpoint) return;
+    if (!activeTarget || !selectedCheckpoint) return;
     if (!(await confirm('确定从此检查点恢复消息上下文吗？当前上下文会先备份，展示历史不会改变。'))) return;
     setBusy(true);
     try {
-      const current = await controlApi.conversationData(platformId, conversationId, 'context');
-      await controlApi.conversationData(platformId, conversationId, 'context', { action: 'checkpoint', checkpoint_id: selectedCheckpoint, expected_revision: current.revision });
+      const current = await controlApi.conversationData(activeTarget.platformId, activeTarget.conversationId, 'context');
+      await controlApi.conversationData(activeTarget.platformId, activeTarget.conversationId, 'context', { action: 'checkpoint', checkpoint_id: selectedCheckpoint, expected_revision: current.revision });
       toast('success', '消息上下文已恢复，恢复前的数据已备份');
       setShowRevertModal(false);
-      fetchData();
+      void fetchData(activeTarget.platformId, activeTarget.conversationId);
     } catch (e) {
       toast('error', '操作失败: ' + errorText(e, '未知错误'));
     } finally {
       setBusy(false);
     }
-  }, [conversationId, fetchData, platformId, selectedCheckpoint, confirm]);
+  }, [activeTarget, fetchData, selectedCheckpoint, confirm]);
 
   const handleTraceLineage = useCallback(async (checkpointId: string) => {
+    if (!activeTarget) return;
+    const seq = ++lineageSeqRef.current;
     setShowLineageModal(true);
     setLineage([]);
     setLineageLoading(true);
     try {
-      const result = await checkpointApi.traceLineage(platformId, checkpointId);
+      const result = await checkpointApi.traceLineage(activeTarget.platformId, checkpointId);
+      if (lineageSeqRef.current !== seq) return;
       setLineage(result.lineage);
     } catch (e) {
-      toast('error', '获取血缘失败: ' + (e instanceof Error ? e.message : '未知错误'));
+      if (lineageSeqRef.current !== seq) return;
+      toast('error', '获取血缘失败: ' + errorText(e, '未知错误'));
       setShowLineageModal(false);
     } finally {
-      setLineageLoading(false);
+      if (lineageSeqRef.current === seq) setLineageLoading(false);
     }
-  }, [platformId]);
+  }, [activeTarget]);
 
   const kindBadge = (kind: string) => {
     const meta = kindMeta[kind] ?? { label: kind, tone: 'neutral' as const };
@@ -161,7 +216,10 @@ export function Checkpoints() {
         actions={
           <>
             <Badge tone="green" dot live>检查点已启用</Badge>
-            <Link to={`/conversations?${new URLSearchParams({ platform: platformId, conversation: conversationId })}`} className="inline-flex">
+            <Link to={`/conversations?${new URLSearchParams({
+              platform: activeTarget?.platformId ?? inputPlatformId,
+              conversation: activeTarget?.conversationId ?? inputConversationId.trim(),
+            })}`} className="inline-flex">
               <Button variant="ghost" icon={<ArrowUpRight className="h-4 w-4" />}>返回对话记录</Button>
             </Link>
           </>
@@ -169,26 +227,38 @@ export function Checkpoints() {
       />
 
       <div className="surface tint-green animate-rise !rounded-[16px] p-3">
-        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); void fetchData(); }}>
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); void fetchData(inputPlatformId, inputConversationId); }}>
           <label className="min-w-[140px] flex-1 text-[10.5px] text-fg-4 sm:max-w-[180px]">平台实例
-            <KitSelect aria-label="平台实例" className="field mt-1 !h-9 w-full text-[12px]" value={platformId}
-              onChange={(value) => setPlatformId(value)}>
+            <KitSelect aria-label="平台实例" className="field mt-1 !h-9 w-full text-[12px]" value={inputPlatformId}
+              onChange={(value) => setInputPlatformId(value)}>
               {platformIds.map((item) => <option key={item} value={item}>{item}</option>)}
             </KitSelect>
           </label>
           <div className="min-w-[180px] flex-[2] text-[10.5px] text-fg-4">对话 ID
-            <Input aria-label="对话 ID" placeholder="输入对话 ID (如 conv-xxx)" value={conversationId}
-              onChange={(event) => setConversationId(event.target.value)} className="mt-1 !h-9 text-[13px]" />
+            <Input aria-label="对话 ID" placeholder="输入对话 ID (如 conv-xxx)" value={inputConversationId}
+              onChange={(event) => setInputConversationId(event.target.value)} className="mt-1 !h-9 text-[13px]" />
           </div>
           <Button type="submit" variant="tinted" tint="green" loading={loading} icon={<Search className="h-4 w-4" />}>查询</Button>
-          <IconButton label="刷新检查点数据" size="sm" disabled={loading || !conversationId.trim()} onClick={() => void fetchData()}>
+          <IconButton label="刷新检查点数据" size="sm" disabled={loading || (!activeTarget && !inputConversationId.trim())}
+            onClick={() => void (activeTarget ? fetchData(activeTarget.platformId, activeTarget.conversationId) : fetchData(inputPlatformId, inputConversationId))}>
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin-slow' : ''}`} />
           </IconButton>
         </form>
         <p className="mt-1.5 text-[11px] leading-5 text-fg-4">检查点保存的是消息上下文快照；展示历史、长期记忆与平台消息档案不受影响。</p>
+        {queryPendingSwitch && (
+          <p role="status" className="mt-1.5 text-[11.5px] text-orange">
+            查询条件已修改，点击「查询」后切换到新目标；下方操作仍作用于当前已加载会话 ({activeTarget?.platformId} · {activeTarget?.conversationId})。
+          </p>
+        )}
       </div>
 
-      {conversationId && (
+      {loadError && !loading && (
+        <p role="alert" className="rounded-xl border border-[rgb(var(--rgb-red)/0.28)] bg-[rgb(var(--rgb-red)/0.08)] px-3.5 py-2.5 text-[12.5px] text-red">
+          获取检查点数据失败：{loadError}
+        </p>
+      )}
+
+      {activeTarget && (
         <>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button variant="tinted" tint="green" icon={<Plus className="h-4 w-4" />} disabled={busy}
@@ -197,7 +267,7 @@ export function Checkpoints() {
               onClick={() => { setSelectedCheckpoint(''); setShowRevertModal(true); }}>恢复消息上下文</Button>
             <Button variant="ghost" icon={<GitBranch className="h-4 w-4" />} disabled={busy || checkpoints.length === 0}
               onClick={() => { setSelectedCheckpoint(''); setNewBranchName(''); setForkError(''); setShowForkModal(true); }}>Fork 分支</Button>
-            <span className="num ml-auto text-[10.5px] text-fg-4">{platformId} · {conversationId}</span>
+            <span className="num ml-auto text-[10.5px] text-fg-4">{activeTarget.platformId} · {activeTarget.conversationId}</span>
           </div>
 
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -346,7 +416,7 @@ export function Checkpoints() {
         </div>
       </Modal>
 
-      <Modal open={showLineageModal} onClose={() => setShowLineageModal(false)} title="检查点血缘" size="lg"
+      <Modal open={showLineageModal} onClose={() => { lineageSeqRef.current += 1; setShowLineageModal(false); }} title="检查点血缘" size="lg"
         icon={<GitCommitHorizontal className="h-[18px] w-[18px]" />} className="tint-purple">
         {lineageLoading ? (
           <div className="space-y-2"><div className="skeleton h-16" /><div className="skeleton h-16" /></div>

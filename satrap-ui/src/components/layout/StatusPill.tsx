@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Play, RotateCw, Square, Wifi, WifiOff, Zap } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { establishApiSession } from '@/api/auth';
@@ -9,8 +9,10 @@ import { startServiceHealthPolling, useServiceHealthStore, type ServiceSample } 
 import { backendStateLabel } from '@/components/common/BackendControls';
 import { Button, StatusDot } from '@/components/kit';
 import { toast } from '@/components/ui/Toast';
+import { useConfirm } from '@/hooks/useConfirm';
 import { getApiBaseUrl, getChatApiUrl, getControlApiUrl } from '@/utils/constants';
 import { cn } from '@/utils/cn';
+import { registerEscapeLayer } from '@/utils/overlayStack';
 
 type Tone = 'green' | 'orange' | 'red' | 'neutral';
 
@@ -41,8 +43,11 @@ export function StatusPill() {
   const samples = useServiceHealthStore((state) => state.services);
   const probeMs = useServiceHealthStore((state) => state.backendProbeMs);
   const refresh = useServiceHealthStore((state) => state.refresh);
+  const confirm = useConfirm();
   const [open, setOpen] = useState(false);
+  const [panelPos, setPanelPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const services: { id: Service; name: string; url: string }[] = [
     { id: 'backend', name: '后端', url: getApiBaseUrl() },
     { id: 'control', name: '控制服务', url: getControlApiUrl() },
@@ -54,16 +59,41 @@ export function StatusPill() {
   useEffect(() => startServiceHealthPolling(), []);
   useEffect(() => { if (open) void refresh(); }, [open, refresh]);
 
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const updatePosition = () => {
+      if (!triggerRef.current) return;
+      const width = Math.min(360, window.innerWidth - 24);
+      const rect = triggerRef.current.getBoundingClientRect();
+      const left = Math.min(Math.max(12, rect.left), window.innerWidth - width - 12);
+      setPanelPos({ top: rect.bottom + 8, left, width });
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const close = (event: PointerEvent) => { if (!ref.current?.contains(event.target as Node)) setOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
+    const unregisterEscape = registerEscapeLayer(() => setOpen(false));
     window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', escape);
-    return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', escape); };
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      unregisterEscape();
+    };
   }, [open]);
 
   const control = async (operation: 'start' | 'stop') => {
+    if (operation === 'stop') {
+      setOpen(false);
+      const accepted = await confirm('停止后端会中断所有平台连接与进行中的会话，确定停止吗？', {
+        title: '停止后端',
+        confirmText: '确认停止',
+        variant: 'danger',
+      });
+      if (!accepted) return;
+    }
     const result = await backend.controlBackend(operation);
     toast(result.ok ? 'success' : 'error', result.ok ? (operation === 'start' ? '后端已启动' : '后端已停止') : result.error || '操作失败');
     void refresh('backend');
@@ -72,6 +102,7 @@ export function StatusPill() {
   return (
     <div ref={ref} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
@@ -86,8 +117,8 @@ export function StatusPill() {
         <span className="text-[13px] max-sm:sr-only">{backendStateLabel(backend)}</span>
       </button>
 
-      {open && (
-        <div role="dialog" aria-label="服务连接状态" className="surface surface-strong absolute left-0 top-[calc(100%+8px)] z-[130] w-[min(360px,calc(100vw-24px))] !rounded-2xl p-2 !shadow-[var(--shadow-3)] animate-pop" style={{ transformOrigin: 'top left' }}>
+      {open && panelPos && (
+        <div role="dialog" aria-label="服务连接状态" className="surface surface-strong fixed z-[130] !rounded-2xl p-2 !shadow-[var(--shadow-3)] animate-pop" style={{ top: panelPos.top, left: panelPos.left, width: panelPos.width, transformOrigin: 'top left' }}>
           <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1.5">
             <div>
               <div className="text-sm font-semibold text-fg">服务连接</div>

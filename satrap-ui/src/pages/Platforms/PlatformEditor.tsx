@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { AlertTriangle, CheckCircle2, Clock3, Copy, Save, X, Zap } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Drawer, Field, IconButton, Input, Switch, Textarea } from '@/components/kit';
+import { Badge, Button, Drawer, Field, IconButton, Input, NumericInput, Switch, Textarea } from '@/components/kit';
 import type { FormField } from '@/components/common';
 import { Note, PlatformIcon, SectionHead } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -103,15 +103,15 @@ function FieldControl({ field, value, onChange }: {
   if (field.type === 'number') {
     return (
       <Field label={field.label} required={field.required}>
-        <Input
-          type="number"
-          value={value === undefined || value === null ? '' : String(value)}
+        <NumericInput
+          allowEmpty
+          value={typeof value === 'number' ? value : value === '' || value === undefined || value === null ? '' : Number(value)}
           placeholder={field.placeholder}
           disabled={field.disabled}
           min={field.min}
           max={field.max}
           step={field.step ?? 'any'}
-          onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))}
+          onValueChange={(next) => onChange(next)}
         />
       </Field>
     );

@@ -596,10 +596,10 @@ export function AdministratorsPanel({ i, active, backendRunning, onSaved, onDirt
         </p>
       </div>
 
-      <Drawer open={editingGroup !== null} onClose={() => setOpenGroup(null)} label="编辑管理组" width={860}>
+      <Drawer open={editingGroup !== null} onClose={() => { if (!busy) setOpenGroup(null); }} label="编辑管理组" width={860}>
         {editingGroup && snapshot && (
           <GroupEditor group={editingGroup} snapshot={snapshot} rebind={currentRebind} rebindChats={currentRebindChats}
-            busy={busy} dirty={dirty}
+            busy={busy} dirty={dirty} error={error} conflict={conflict} onRebase={() => void run('rebase')}
             onChange={(update) => change(editingGroup.id, update)}
             onDelete={() => {
               setGroups((current) => current.filter((item) => item.id !== editingGroup.id));
@@ -622,15 +622,15 @@ export function AdministratorsPanel({ i, active, backendRunning, onSaved, onDirt
                 : [...current, { group_id: editingGroup.id, platform_id: chat.platform_id, chat_id: chat.chat_id }]);
               setPreview(null);
             }}
-            onClose={() => setOpenGroup(null)}
+            onClose={() => { if (!busy) setOpenGroup(null); }}
             onSave={() => void save()} />
         )}
       </Drawer>
 
-      <Drawer open={editingOverride !== null} onClose={() => setOpenOverride(null)} label="编辑成员例外" width={820}>
+      <Drawer open={editingOverride !== null} onClose={() => { if (!busy) setOpenOverride(null); }} label="编辑成员例外" width={820}>
         {editingOverride && snapshot && (
           <OverrideEditor entry={editingOverride} snapshot={snapshot} rebindOverrides={currentRebindOverrides}
-            busy={busy} dirty={dirty}
+            busy={busy} dirty={dirty} error={error} conflict={conflict} onRebase={() => void run('rebase')}
             onChange={(update) => changeOverride(editingOverride.id, update)}
             onDelete={() => {
               setOverrides((current) => current.filter((item) => item.id !== editingOverride.id));
@@ -645,7 +645,7 @@ export function AdministratorsPanel({ i, active, backendRunning, onSaved, onDirt
                 : [...current, { override_id: entry.id, platform_id: entry.platform_id, user_id: entry.user_id }]);
               setPreview(null);
             }}
-            onClose={() => setOpenOverride(null)}
+            onClose={() => { if (!busy) setOpenOverride(null); }}
             onSave={() => void save()} />
         )}
       </Drawer>
@@ -653,13 +653,16 @@ export function AdministratorsPanel({ i, active, backendRunning, onSaved, onDirt
   );
 }
 
-function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, onClose, onChange, onDelete, onRebindMember, onRebindChat, onSave }: {
+function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, error, conflict, onRebase, onClose, onChange, onDelete, onRebindMember, onRebindChat, onSave }: {
   group: AdministratorGroup;
   snapshot: AdministratorSnapshot;
   rebind: AdministratorRebind[];
   rebindChats: AdministratorChatRebind[];
   busy: boolean;
   dirty: boolean;
+  error: string;
+  conflict: boolean;
+  onRebase: () => void;
   onClose: () => void;
   onChange: (update: (group: AdministratorGroup) => AdministratorGroup) => void;
   onDelete: () => void;
@@ -677,10 +680,15 @@ function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, onClos
         <h2 className="text-base font-semibold text-fg">{group.name || '未命名管理组'}</h2>
         <p className="mt-0.5 text-[12px] text-fg-3">修改会保留在草稿中, 点击“保存并应用”后生效</p>
       </div>
-      <Button size="sm" variant="ghost" onClick={onClose}>完成</Button>
+      <Button size="sm" variant="ghost" onClick={onClose} disabled={busy}>完成</Button>
     </div>
 
     <div className="scroll min-h-0 flex-1 space-y-5 px-5 py-5">
+      {error && (
+        <Banner tone="error" actions={conflict ? <Button size="sm" variant="ghost" onClick={onRebase} disabled={busy}>重新读取最新版本</Button> : undefined}>
+          {error}
+        </Banner>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="管理组名称" className="sm:col-span-2" hint="用于在内置指令与日志中识别该组">
           <Input value={group.name} maxLength={128} placeholder="例如: 主要管理员"
@@ -858,12 +866,15 @@ function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, onClos
   </div>;
 }
 
-function OverrideEditor({ entry, snapshot, rebindOverrides, busy, dirty, onClose, onChange, onDelete, onRebind, onSave }: {
+function OverrideEditor({ entry, snapshot, rebindOverrides, busy, dirty, error, conflict, onRebase, onClose, onChange, onDelete, onRebind, onSave }: {
   entry: AdministratorOverride;
   snapshot: AdministratorSnapshot;
   rebindOverrides: AdministratorOverrideRebind[];
   busy: boolean;
   dirty: boolean;
+  error: string;
+  conflict: boolean;
+  onRebase: () => void;
   onClose: () => void;
   onChange: (update: (entry: AdministratorOverride) => AdministratorOverride) => void;
   onDelete: () => void;
@@ -882,10 +893,15 @@ function OverrideEditor({ entry, snapshot, rebindOverrides, busy, dirty, onClose
         <h2 className="text-base font-semibold text-fg">成员例外</h2>
         <p className="mt-0.5 font-mono text-[12px] text-fg-3">{entry.platform_id || '未选择平台'} / {entry.user_id || '未填写身份'}</p>
       </div>
-      <Button size="sm" variant="ghost" onClick={onClose}>完成</Button>
+      <Button size="sm" variant="ghost" onClick={onClose} disabled={busy}>完成</Button>
     </div>
 
     <div className="scroll min-h-0 flex-1 space-y-5 px-5 py-5">
+      {error && (
+        <Banner tone="error" actions={conflict ? <Button size="sm" variant="ghost" onClick={onRebase} disabled={busy}>重新读取最新版本</Button> : undefined}>
+          {error}
+        </Banner>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="rounded-xl border border-line bg-glass px-4">
           <div className="flex items-center justify-between gap-6 py-3">

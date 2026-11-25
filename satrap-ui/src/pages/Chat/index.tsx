@@ -21,10 +21,12 @@ import { PluginRuntimeStatus } from '@/pages/Plugins/GlobalPluginSettings';
 import { pluginError } from '@/pages/Plugins/InstallPluginModal';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
+import { NumericInput } from '@/components/kit/Field';
 import { Select } from './Select';
 import { Toggle } from '@/components/ui/Toggle';
 import { toast } from '@/components/ui/Toast';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/overlayStack';
 import {
   getThinkingOptions,
 } from '@/utils/constants';
@@ -93,6 +95,7 @@ import {
   Cpu,
   Database,
   SlidersHorizontal,
+  Loader2,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -300,8 +303,9 @@ export function Chat() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   // 正在改绑项目的会话 id (null = 关闭对话框)
   const [movingConvId, setMovingConvId] = useState<string | null>(null);
-  // 待发送附件
+  // 待发送附件 (记录所属会话 ID, 切换/新建/删除时自动隔离, 防止跨会话泄漏)
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
+  const pendingAttachmentsOwnerRef = useRef('');
   useConfigWatch(['llm']);
   const publishedModels = useConfigStore((state) => state.llmConfigs);
   const modelReadVersion = useRef(0);
@@ -318,6 +322,8 @@ export function Chat() {
   const conversationsRef = useRef<Conversation[]>([]);
   // 预加载请求序号与当前请求, 防止较慢的旧请求覆盖新设置
   const preloadVersionRef = useRef(0);
+  // 预加载前或预加载重建期间, 保留用户对「命令写入上下文 / 最大工具迭代」的自定义设置 (后端 preload 接口不接受这两项)
+  const draftRuntimeOverridesRef = useRef<{ commandHistoryEnabled?: boolean; maxIterations?: number | null }>({});
   const preloadRequestRef = useRef<{
     version: number;
     key: string;
@@ -336,7 +342,13 @@ export function Chat() {
   const activeIdRef = useRef('');
   const activeRef = useRef<Conversation | undefined>(undefined);
   const generatingRef = useRef(false);
-  const mutationPendingRef = useRef(false);
+  const mutationPendingRef = useRef<string | null>(null);
+  const stopRequestedRef = useRef(false);
+  const forkingRef = useRef(false);
+  const variantBusyRef = useRef(false);
+  const deletingIdsRef = useRef(new Set<string>());
+  const maxIterSeqRef = useRef(0);
+  const maxIterTimerRef = useRef<number | null>(null);
   const snapshotEpochRef = useRef<Record<string, number>>({});
   const currentHistoryError = historyError?.conversationId === activeId
     && historyError.epoch === (snapshotEpochRef.current[activeId] ?? 0) ? historyError.message : '';
@@ -630,7 +642,7 @@ export function Chat() {
           }
           flushStreamingDeltas();
           snapshotEpochRef.current[conversationId] = (snapshotEpochRef.current[conversationId] ?? 0) + 1;
-          const preservePending = mutationPendingRef.current && event.state === 'idle';
+          const preservePending = mutationPendingRef.current === conversationId && event.state === 'idle';
           updateConversation(conversationId, (conversation) => {
             let messages = keepRenderKeys(conversation.messages, turnsToMessages(event.turns));
             if (preservePending) {
@@ -902,8 +914,17 @@ export function Chat() {
     finally { pageBusy.current = false; }
   };
 
-  // 订阅当前会话 WS (草稿态不订阅)
+  // 订阅当前会话 WS (草稿态不订阅); 切换会话时重置不属于目标会话的生成态与待发送附件
   useEffect(() => {
+    if (pendingAttachmentsOwnerRef.current && pendingAttachmentsOwnerRef.current !== activeId) {
+      pendingAttachmentsOwnerRef.current = '';
+      setPendingAttachments([]);
+    }
+    if (mutationPendingRef.current !== activeId) {
+      streamingMsgIdRef.current = null;
+      generatingRef.current = false;
+      setGenerating(false);
+    }
     if (!activeId || activeId === '__draft__') return;
     unsubscribeRef.current?.();
     unsubscribeRef.current = subscribeChat(activeId, (event) => handleEvent(activeId, event));
@@ -1064,12 +1085,18 @@ export function Chat() {
       }).catch((error: unknown) => toast('error', String(error)));
       return;
     }
-    if (key === 'commandHistoryEnabled' && activeId && activeId !== '__draft__') {
-      void chatApi.setCommandHistory(activeId, value === true).then((result) => {
-        if (!result.ok) throw new Error(result.error || '保存失败');
-        if (activeIdRef.current === activeId) setSettings((prev) => ({ ...prev, commandHistoryEnabled: result.command_history_enabled }));
-      }).catch((error: unknown) => toast('error', String(error)));
-      return;
+    if (key === 'commandHistoryEnabled') {
+      const enabled = value === true;
+      if (activeId === '__draft__' || activeRef.current?.preloaded) {
+        draftRuntimeOverridesRef.current = { ...draftRuntimeOverridesRef.current, commandHistoryEnabled: enabled };
+      }
+      if (activeId && activeId !== '__draft__') {
+        void chatApi.setCommandHistory(activeId, enabled).then((result) => {
+          if (!result.ok) throw new Error(result.error || '保存失败');
+          if (activeIdRef.current === activeId) setSettings((prev) => ({ ...prev, commandHistoryEnabled: result.command_history_enabled }));
+        }).catch((error: unknown) => toast('error', String(error)));
+        return;
+      }
     }
     if (key === 'temperature' && activeId && activeId !== '__draft__') {
       setSettings((prev) => ({ ...prev, temperature: value as number | null }));
@@ -1083,11 +1110,26 @@ export function Chat() {
       );
       return;
     }
-    if (key === 'maxIterations' && activeId && activeId !== '__draft__') {
-      void chatApi.setMaxIterations(activeId, typeof value === 'number' ? value : null).then((result) => {
-        if (!result.ok) throw new Error(result.error || '保存失败');
-        if (activeIdRef.current === activeId) setSettings((prev) => ({ ...prev, maxIterations: result.max_iterations }));
-      }).catch((error: unknown) => toast('error', String(error)));
+    if (key === 'maxIterations') {
+      const nextMax = typeof value === 'number' ? value : null;
+      if (activeId === '__draft__' || activeRef.current?.preloaded) {
+        draftRuntimeOverridesRef.current = { ...draftRuntimeOverridesRef.current, maxIterations: nextMax };
+      }
+      setSettings((prev) => ({ ...prev, maxIterations: nextMax ?? undefined }));
+      if (activeId && activeId !== '__draft__') {
+        const targetId = activeId;
+        const seq = ++maxIterSeqRef.current;
+        if (maxIterTimerRef.current !== null) window.clearTimeout(maxIterTimerRef.current);
+        maxIterTimerRef.current = window.setTimeout(() => {
+          maxIterTimerRef.current = null;
+          void chatApi.setMaxIterations(targetId, nextMax).then((result) => {
+            if (!result.ok) throw new Error(result.error || '保存失败');
+            if (maxIterSeqRef.current === seq && activeIdRef.current === targetId) {
+              setSettings((prev) => ({ ...prev, maxIterations: result.max_iterations }));
+            }
+          }).catch((error: unknown) => toast('error', String(error)));
+        }, 250);
+      }
       return;
     }
     setSettings((prev) => ({ ...prev, [key]: value }));
@@ -1124,8 +1166,16 @@ export function Chat() {
   }, [settingsOpen]);
 
   useEffect(() => {
+    if (maxIterTimerRef.current !== null) {
+      window.clearTimeout(maxIterTimerRef.current);
+      maxIterTimerRef.current = null;
+    }
+    maxIterSeqRef.current += 1;
     if (activeId === '__draft__') setSettings((prev) => ({ ...prev, temperature: null, requestTemperature: undefined }));
     if (!activeId || activeId === '__draft__') return;
+    if (!conversationsRef.current.find((conv) => conv.id === activeId)?.preloaded) {
+      draftRuntimeOverridesRef.current = {};
+    }
     let cancelled = false;
     void chatApi.getDefaultAgentPrompt(activeId).then((result) => {
       if (!cancelled) setSettings((prev) => ({ ...prev, defaultAgentPromptEnabled: result.default_agent_prompt_enabled === true }));
@@ -1143,19 +1193,24 @@ export function Chat() {
         setSettings((prev) => ({ ...prev, temperature: result.temperature, requestTemperature: result.request_temperature }));
       }
     }).catch((error: unknown) => { if (!cancelled) toast('error', String(error)); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (maxIterTimerRef.current !== null) {
+        window.clearTimeout(maxIterTimerRef.current);
+        maxIterTimerRef.current = null;
+      }
+    };
   }, [activeId, temperatureSync]);
 
   // 生成会影响 Session, 模型或插件安装结果的前端设置键
+  // 注意: commandHistoryEnabled 与 maxIterations 通过独立接口原地更新, 不纳入预加载键, 避免 250ms 后重建会话导致回弹
   const preloadBaseKey = useMemo(() => JSON.stringify({
     temperature: settings.temperature,
-    commandHistoryEnabled: settings.commandHistoryEnabled,
     defaultAgentPromptEnabled: settings.defaultAgentPromptEnabled,
-    maxIterations: settings.maxIterations,
     systemPrompt: settings.systemPrompt,
     plugins,
     pluginConfigRevision,
-  }), [settings.temperature, settings.systemPrompt, settings.commandHistoryEnabled, settings.defaultAgentPromptEnabled, settings.maxIterations, plugins, pluginConfigRevision]);
+  }), [settings.temperature, settings.systemPrompt, settings.defaultAgentPromptEnabled, plugins, pluginConfigRevision]);
 
   const preloadKeyFor = useCallback(
     (projectId: string | null | undefined, model = settings.model) => `${preloadBaseKey}:${JSON.stringify({ model, config: modelsDetail[model] ?? null })}:${projectId ?? ''}`,
@@ -1201,6 +1256,18 @@ export function Chat() {
         }
         const latest = conversationsRef.current.find((conv) => conv.id === sourceId);
         if (!latest) {
+          await chatApi.deleteConversation(conversationId).catch(() => undefined);
+          return null;
+        }
+        // 同步草稿或预加载重建前用户已调整的运行时设置, 避免切到新会话 ID 后被服务端默认值覆盖
+        const runtimeOverrides = draftRuntimeOverridesRef.current;
+        if (runtimeOverrides.commandHistoryEnabled !== undefined) {
+          await chatApi.setCommandHistory(conversationId, runtimeOverrides.commandHistoryEnabled).catch(() => undefined);
+        }
+        if (runtimeOverrides.maxIterations !== undefined) {
+          await chatApi.setMaxIterations(conversationId, runtimeOverrides.maxIterations).catch(() => undefined);
+        }
+        if (preloadVersionRef.current !== version) {
           await chatApi.deleteConversation(conversationId).catch(() => undefined);
           return null;
         }
@@ -1270,7 +1337,11 @@ export function Chat() {
 
   // 创建本地草稿会话 (不切换选中, 供自动创建场景复用); projectId = 在项目下新建
   const createDraft = useCallback((projectId?: string): Conversation => {
-    const existing = conversationsRef.current.find((conversation) => conversation.id === '__draft__' && (conversation.projectId ?? null) === (projectId ?? null));
+    const existing = conversationsRef.current.find(
+      (conversation) => conversation.id === '__draft__'
+        && conversation.messages.length === 0
+        && (conversation.projectId ?? null) === (projectId ?? null),
+    );
     if (existing) return existing;
     const draft: Conversation = {
       id: '__draft__',
@@ -1282,9 +1353,9 @@ export function Chat() {
       projectId: projectId ?? null,
     };
     setConversations((prev) => {
-      const existing = prev.find((c) => c.id === '__draft__');
-      // 已有同项目空草稿则复用, 否则替换 (避免旧草稿的项目归属串味)
-      if (existing && (existing.projectId ?? null) === (projectId ?? null)) return prev;
+      const prevDraft = prev.find((c) => c.id === '__draft__');
+      // 仅复用同项目且不含报错消息的空草稿; 预加载失败残留消息时重新建立干净草稿
+      if (prevDraft && prevDraft.messages.length === 0 && (prevDraft.projectId ?? null) === (projectId ?? null)) return prev;
       return [draft, ...prev.filter((c) => c.id !== '__draft__')];
     });
     return draft;
@@ -1299,6 +1370,8 @@ export function Chat() {
       && (conv.projectId ?? null) === (projectId ?? null)
     ));
     if (existing) {
+      pendingAttachmentsOwnerRef.current = '';
+      setPendingAttachments([]);
       setActiveId(existing.id);
       setInput('');
       textareaRef.current?.focus();
@@ -1317,6 +1390,20 @@ export function Chat() {
       setConversations((prev) => prev.filter((conv) => !abandonedIds.has(conv.id)));
     }
     setDraftApprovalMode('user');
+    draftRuntimeOverridesRef.current = {};
+    pendingAttachmentsOwnerRef.current = '';
+    setPendingAttachments([]);
+    // 重置会话级草稿参数, 避免上一个会话的系统提示词或迭代设置串味带入新对话
+    setSettings((prev) => ({
+      ...prev,
+      model: defaults.default_model,
+      temperature: null,
+      requestTemperature: undefined,
+      commandHistoryEnabled: DEFAULT_SETTINGS.commandHistoryEnabled,
+      defaultAgentPromptEnabled: DEFAULT_SETTINGS.defaultAgentPromptEnabled,
+      maxIterations: DEFAULT_SETTINGS.maxIterations,
+      systemPrompt: '',
+    }));
     const draft = createDraft(projectId);
     setActiveId(draft.id);
     setInput('');
@@ -1342,31 +1429,45 @@ export function Chat() {
   // 删除会话 (调后端删除 + 本地移除)
   const handleDelete = useCallback(
     async (id: string) => {
+      if (deletingIdsRef.current.has(id)) return;
       const conv = conversations.find((c) => c.id === id);
       const title = conv?.title || id;
       if (!(await confirm(`确定删除会话 "${title}" 吗？`))) return;
-      if (id !== '__draft__') {
-        try {
-          await chatApi.deleteConversation(id);
-        } catch (err) {
-          alert(`删除会话失败: ${err instanceof Error ? err.message : String(err)}`);
-          return;
+      deletingIdsRef.current.add(id);
+      try {
+        if (id !== '__draft__') {
+          try {
+            await chatApi.deleteConversation(id);
+          } catch (err) {
+            toast('error', `删除会话失败: ${err instanceof Error ? err.message : String(err)}`);
+            return;
+          }
         }
+        if (id === activeIdRef.current) {
+          streamingMsgIdRef.current = null;
+          generatingRef.current = false;
+          setGenerating(false);
+          if (mutationPendingRef.current === id) mutationPendingRef.current = null;
+          pendingAttachmentsOwnerRef.current = '';
+          setPendingAttachments([]);
+        }
+        setConversations((prev) => {
+          const next = prev.filter((c) => c.id !== id);
+          if (id === activeIdRef.current) {
+            setActiveId(next[0]?.id ?? '');
+          }
+          return next;
+        });
+        setPendingUserInputs((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      } finally {
+        deletingIdsRef.current.delete(id);
       }
-      setConversations((prev) => {
-        const next = prev.filter((c) => c.id !== id);
-        if (id === activeId) {
-          setActiveId(next[0]?.id ?? '');
-        }
-        return next;
-      });
-      setPendingUserInputs((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
     },
-    [activeId, conversations, confirm]
+    [conversations, confirm]
   );
 
   // 新建项目 (绑定工作区文件夹, 后端校验路径存在且是目录)
@@ -1387,7 +1488,7 @@ export function Chat() {
       if (!result.ok) throw new Error(result.error || '服务拒绝删除项目');
     }
     catch (err) {
-      alert(`删除项目失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `删除项目失败: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
     setProjects((prev) => prev.filter((p) => p.project_id !== projectId));
@@ -1411,7 +1512,7 @@ export function Chat() {
       updateConversation(cid, (c) => ({ ...c, projectId }));
     } catch (err) {
       console.error('[Chat] 会话改绑项目失败:', err);
-      alert(`移动会话失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `移动会话失败: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
     try { await refreshHistorySidebar(); }
@@ -1423,7 +1524,7 @@ export function Chat() {
     const content = input.trim();
     if ((!content && pendingAttachments.length === 0) || generating || !modelReady || bindingMutations.current.has(activeIdRef.current)) return;
     if (pendingAttachments.some((attachment) => attachmentCapabilityBlocked(attachment.type, modelsDetail[settings.model]))) {
-      alert('当前模型未启用图像与视频输入, 请切换模型或移除媒体附件');
+      toast('warning', '当前模型未启用图像与视频输入, 请切换模型或移除媒体附件');
       return;
     }
 
@@ -1459,10 +1560,11 @@ export function Chat() {
       variantCount: 0,
     };
 
-    // 乐观更新: 先写入用户消息 + 占位 assistant 消息
-    mutationPendingRef.current = true;
+    // 乐观更新: 先写入用户消息 + 占位 assistant 消息, 并立即滚回底部跟随
     const isDraft = targetConv.id === '__draft__';
     const convId = isDraft ? '__draft__' : targetConv.id;
+    stopRequestedRef.current = false;
+    mutationPendingRef.current = convId;
     updateConversation(convId, (c) => ({
       ...c,
       title: c.messages.length === 0 ? deriveTitle(content) : c.title,
@@ -1470,10 +1572,12 @@ export function Chat() {
       updatedAt: Math.round(Date.now() / 1000),
     }));
     setInput('');
+    pendingAttachmentsOwnerRef.current = '';
     setPendingAttachments([]);
     generatingRef.current = true;
     setGenerating(true);
     streamingMsgIdRef.current = assistantId;
+    messageScroll.scrollToBottom();
 
     // 草稿或设置已变化的空会话: 等待对应预加载完成
     let realConvId = convId;
@@ -1488,6 +1592,7 @@ export function Chat() {
         const preloadedId = await startPreload(targetConv, preloadKey);
         if (!preloadedId) throw new Error('后端未能完成会话预加载');
         realConvId = preloadedId;
+        if (mutationPendingRef.current === convId) mutationPendingRef.current = realConvId;
       } catch (err) {
         console.error('[Chat] 预加载会话失败:', err);
         updateConversation(convId, (c) => ({
@@ -1498,12 +1603,21 @@ export function Chat() {
               : m
           ),
         }));
-        streamingMsgIdRef.current = null;
-        generatingRef.current = false;
-        setGenerating(false);
-        mutationPendingRef.current = false;
+        if (activeIdRef.current === convId) {
+          streamingMsgIdRef.current = null;
+          generatingRef.current = false;
+          setGenerating(false);
+        }
+        if (mutationPendingRef.current === convId) mutationPendingRef.current = null;
         return;
       }
+    }
+
+    if (stopRequestedRef.current) {
+      if (mutationPendingRef.current === realConvId || mutationPendingRef.current === convId) {
+        mutationPendingRef.current = null;
+      }
+      return;
     }
 
     try {
@@ -1544,19 +1658,29 @@ export function Chat() {
             : m
         ),
       }));
-      streamingMsgIdRef.current = null;
-      generatingRef.current = false;
-      setGenerating(false);
+      if (activeIdRef.current === realConvId) {
+        streamingMsgIdRef.current = null;
+        generatingRef.current = false;
+        setGenerating(false);
+      }
     } finally {
-      mutationPendingRef.current = false;
+      if (mutationPendingRef.current === realConvId || mutationPendingRef.current === convId) {
+        mutationPendingRef.current = null;
+      }
     }
-  }, [input, active, generating, modelReady, settings.think, settings.model, modelsDetail, pendingAttachments, updateConversation, createDraft, preloadKeyFor, preloadSettingsFor, startPreload, draftApprovalMode, plugins, applyModelBinding]);
+  }, [input, active, generating, modelReady, settings.think, settings.model, modelsDetail, pendingAttachments, updateConversation, createDraft, preloadKeyFor, preloadSettingsFor, startPreload, draftApprovalMode, plugins, applyModelBinding, messageScroll]);
 
   // 选择文件
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!modelReady || bindingMutations.current.has(activeIdRef.current)) return;
-    const files = e.target.files;
-    if (!files) return;
+    const inputEl = e.target;
+    const files = inputEl.files ? Array.from(inputEl.files) : [];
+    // 无论前置校验是否通过, 都立即清空 input.value, 避免无法重选同名文件
+    inputEl.value = '';
+    if (!files.length) return;
+    if (!modelReady || bindingMutations.current.has(activeIdRef.current)) {
+      toast('warning', '会话模型尚未就绪, 请稍后再上传附件');
+      return;
+    }
 
     // 上传需要预分配的真实 ID, 但此时仍不持久化正式会话
     let targetConv = active;
@@ -1582,20 +1706,21 @@ export function Chat() {
         };
       } catch (err) {
         console.error('[Chat] 预加载会话失败:', err);
-        alert('预加载会话失败, 无法上传文件');
-        e.target.value = '';
+        toast('error', '预加载会话失败, 无法上传文件');
         return;
       }
     }
 
-    for (const file of Array.from(files)) {
+    const uploadTargetId = targetConv.id;
+    for (const file of files) {
+      if (activeIdRef.current !== uploadTargetId) break;
       if (attachmentCapabilityBlocked(file.type, modelsDetail[settings.model])) {
-        alert('当前模型未启用图像与视频输入');
+        toast('warning', `当前模型未启用图像与视频输入 (${file.name})`);
         continue;
       }
       const limitMiB = /^(image|video)\//.test(file.type) ? 32 : 10;
       if (file.size > limitMiB * 1024 * 1024) {
-        alert(`文件 ${file.name} 超过 ${limitMiB} MiB 限制`);
+        toast('warning', `文件 ${file.name} 超过 ${limitMiB} MiB 限制`);
         continue;
       }
       try {
@@ -1606,22 +1731,20 @@ export function Chat() {
           reader.onabort = () => reject(new Error(`已取消读取 ${file.name}`));
           reader.readAsDataURL(file);
         });
-        const result = await chatApi.uploadFile(targetConv.id, file.name, base64);
+        const result = await chatApi.uploadFile(uploadTargetId, file.name, base64);
         if (!result.ok) throw new Error(result.error || '上传失败');
-        if (result.ok) {
-          setPendingAttachments((prev) => [...prev, {
-            name: result.file_name,
-            url: result.file_url,
-            type: result.file_type,
-          }]);
-        }
+        if (activeIdRef.current !== uploadTargetId) break;
+        pendingAttachmentsOwnerRef.current = uploadTargetId;
+        setPendingAttachments((prev) => [...prev, {
+          name: result.file_name,
+          url: result.file_url,
+          type: result.file_type,
+        }]);
       } catch (err) {
         console.error('[Chat] 上传失败:', err);
-        alert(`上传 ${file.name} 失败: ${err instanceof Error ? err.message : String(err)}`);
+        toast('error', `上传 ${file.name} 失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    // 清空 input 以便重复选择同一文件
-    e.target.value = '';
   }, [active, pendingAttachments.length, createDraft, preloadKeyFor, startPreload, modelsDetail, settings.model, modelReady]);
 
   // 移除待发送附件
@@ -1668,7 +1791,7 @@ export function Chat() {
     streamingMsgIdRef.current = assistantId;
     generatingRef.current = true;
     setGenerating(true);
-    mutationPendingRef.current = true;
+    mutationPendingRef.current = currentActive.id;
     try {
       const result = await chatApi.retry(currentActive.id, settingsThinkRef.current, currentActive.model);
       if (result.ok) {
@@ -1687,18 +1810,21 @@ export function Chat() {
         ...conversation,
         messages: [...conversation.messages.slice(0, -1), previousAssistant],
       }));
-      streamingMsgIdRef.current = null;
-      generatingRef.current = false;
-      setGenerating(false);
-      alert(`重试失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (activeIdRef.current === currentActive.id) {
+        streamingMsgIdRef.current = null;
+        generatingRef.current = false;
+        setGenerating(false);
+      }
+      toast('error', `重试失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      mutationPendingRef.current = false;
+      if (mutationPendingRef.current === currentActive.id) mutationPendingRef.current = null;
     }
   }, [flushStreamingDeltas, updateConversation, updateStreamingMessage, applyModelBinding, bindingPending, bindingProblem]);
 
   const handleSelectVariant = useCallback(async (turnIndex: number, variantIndex: number) => {
     const currentActive = activeRef.current;
-    if (!currentActive || currentActive.id === '__draft__' || currentActive.preloaded || generatingRef.current) return;
+    if (!currentActive || currentActive.id === '__draft__' || currentActive.preloaded || generatingRef.current || variantBusyRef.current) return;
+    variantBusyRef.current = true;
     try {
       const result = await chatApi.selectVariant(currentActive.id, turnIndex, variantIndex);
       const turn = result.turn;
@@ -1729,33 +1855,42 @@ export function Chat() {
       }));
     } catch (err) {
       console.error('[Chat] 切换回复版本失败:', err);
-      alert(`切换回复版本失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `切换回复版本失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      variantBusyRef.current = false;
     }
   }, [updateConversation]);
 
   // Fork: 从指定轮次创建新会话
   const handleFork = useCallback(async (turnIndex: number) => {
     const currentActive = activeRef.current;
-    if (!currentActive || currentActive.id === '__draft__' || currentActive.preloaded) return;
-    let result: Awaited<ReturnType<typeof chatApi.fork>>;
+    if (!currentActive || currentActive.id === '__draft__' || currentActive.preloaded || forkingRef.current) return;
+    forkingRef.current = true;
     try {
-      result = await chatApi.fork(currentActive.id, turnIndex);
-      if (!result.ok || !result.conversation_id) throw new Error('服务未返回新分支');
-    } catch (err) {
-      alert(`Fork 失败: ${err instanceof Error ? err.message : String(err)}`);
-      return;
+      let result: Awaited<ReturnType<typeof chatApi.fork>>;
+      try {
+        result = await chatApi.fork(currentActive.id, turnIndex);
+        if (!result.ok || !result.conversation_id) throw new Error('服务未返回新分支');
+      } catch (err) {
+        toast('error', `Fork 失败: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      const id = result.conversation_id;
+      pendingAttachmentsOwnerRef.current = '';
+      setPendingAttachments([]);
+      setConversations((current) => [{ ...currentActive, id, title: `${currentActive.title} (分支)`,
+        messages: [], loaded: false, locallyOpened: true, updatedAt: Date.now() / 1000 }, ...current.filter((item) => item.id !== id)]);
+      setActiveId(id);
+      try {
+        const { conversations: items } = await chatApi.getConversation(id);
+        if (!items.some((item) => item.conversation_id === id)) throw new Error('新分支暂时不可读取');
+        mergeHistoryItems(items);
+      } catch (error) { setPagingError(`分支已创建 (${id}), 读取失败: ${error instanceof Error ? error.message : String(error)}`); }
+      try { await refreshHistorySidebar(); }
+      catch (error) { setPagingError(`分支已创建 (${id}), 侧栏刷新失败: ${error instanceof Error ? error.message : String(error)}`); }
+    } finally {
+      forkingRef.current = false;
     }
-    const id = result.conversation_id;
-    setConversations((current) => [{ ...currentActive, id, title: `${currentActive.title} (分支)`,
-      messages: [], loaded: false, locallyOpened: true, updatedAt: Date.now() / 1000 }, ...current.filter((item) => item.id !== id)]);
-    setActiveId(id);
-    try {
-      const { conversations: items } = await chatApi.getConversation(id);
-      if (!items.some((item) => item.conversation_id === id)) throw new Error('新分支暂时不可读取');
-      mergeHistoryItems(items);
-    } catch (error) { setPagingError(`分支已创建 (${id}), 读取失败: ${error instanceof Error ? error.message : String(error)}`); }
-    try { await refreshHistorySidebar(); }
-    catch (error) { setPagingError(`分支已创建 (${id}), 侧栏刷新失败: ${error instanceof Error ? error.message : String(error)}`); }
   }, [refreshHistorySidebar, mergeHistoryItems]);
 
   // 删除模型配置
@@ -1766,11 +1901,11 @@ export function Chat() {
       if (result.ok) {
         await handleModelSaved();
       } else {
-        alert(result.error || '删除失败');
+        toast('error', result.error || '删除失败');
       }
     } catch (err) {
       console.error('[Chat] 删除模型失败:', err);
-      alert(`删除模型失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `删除模型失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, [handleModelSaved, confirm]);
 
@@ -1793,7 +1928,7 @@ export function Chat() {
       });
     } catch (err) {
       console.error('[Chat] 提交工具回答失败:', err);
-      alert(`提交回答失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `提交回答失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setAnsweringRequestId(null);
     }
@@ -1801,8 +1936,9 @@ export function Chat() {
 
   const handleStop = useCallback(async () => {
     const currentActive = activeRef.current;
+    stopRequestedRef.current = true;
     flushStreamingDeltas();
-    if (currentActive) {
+    if (currentActive && currentActive.id !== '__draft__') {
       try {
         await chatApi.cancel(currentActive.id);
       } catch (err) {
@@ -1829,9 +1965,10 @@ export function Chat() {
     }
   }, [flushStreamingDeltas, pendingUserInputs, updateConversation]);
 
-  // 键盘发送: Enter 发送, Shift+Enter 换行
+  // 键盘发送: Enter 发送, Shift+Enter 换行 (中文 IME 组合输入态下回车不误发送)
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         if (!activePendingUserInput) void handleSend();
@@ -1846,11 +1983,11 @@ export function Chat() {
       const result = await chatApi.setPluginEnabled(name, enabled);
       setPlugins((prev) => prev.map((p) => (p.name === name ? { ...p, enabled } : p)));
       if (result.applied === false) {
-        alert(`插件配置已保存, 但有 ${result.failed || 0} 个活跃会话应用失败`);
+        toast('warning', `插件配置已保存, 但有 ${result.failed || 0} 个活跃会话应用失败`);
       }
     } catch (err) {
       console.error('[Chat] 切换插件失败:', err);
-      alert(`切换插件失败: ${err instanceof Error ? err.message : String(err)}`);
+      toast('error', `切换插件失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, []);
 
@@ -1873,11 +2010,11 @@ export function Chat() {
           )
         );
         if (result.applied === false) {
-          alert(`能力配置已保存, 但有 ${result.failed || 0} 个活跃会话应用失败`);
+          toast('warning', `能力配置已保存, 但有 ${result.failed || 0} 个活跃会话应用失败`);
         }
       } catch (err) {
         console.error('[Chat] 切换能力失败:', err);
-        alert(`切换能力失败: ${err instanceof Error ? err.message : String(err)}`);
+        toast('error', `切换能力失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
     []
@@ -1926,11 +2063,6 @@ export function Chat() {
             <p className="mt-1 text-xs text-fg-3">Chat 服务停止时使用冷管理读取历史和回收站</p>
           </button>
         </Modal>
-        <SessionPluginSettingsModal
-          context={sessionConfigPlugin && activeId ? { platformId: 'chat', sessionId: activeId } : null}
-          plugins={sessionConfigPlugin ? [sessionConfigPlugin] : []}
-          onClose={() => setSessionConfigPlugin(null)}
-        />
         <ChatHistoryManager
           open={historyOpen}
           onClose={() => setHistoryOpen(false)}
@@ -1945,7 +2077,8 @@ export function Chat() {
     );
   }
 
-  const showWelcome = !active || active.messages.length === 0;
+  const showWelcome = !active || (active.loaded && active.messages.length === 0);
+  const loadingHistory = Boolean(active && !active.loaded && active.messages.length === 0);
   const rounds = active ? Math.ceil(active.messages.length / 2) : 0;
   const activeProject = projects.find((project) => project.project_id === active?.projectId);
   const headerTitle = !active
@@ -1999,7 +2132,7 @@ export function Chat() {
             'surface flex min-h-0 flex-none flex-col overflow-hidden !rounded-[20px] transition-all duration-500 [transition-timing-function:var(--ease-out)]',
             'fixed inset-y-2 left-2 z-40 w-[min(268px,calc(100vw-24px))] md:static md:inset-auto md:z-auto md:w-[268px]',
             mobileList ? 'flex opacity-100' : 'hidden md:flex',
-            listOpen ? 'md:opacity-100' : 'md:w-0 md:border-0 md:opacity-0',
+            listOpen ? 'md:visible md:opacity-100' : 'md:invisible md:pointer-events-none md:w-0 md:border-0 md:opacity-0',
           )}
         >
           <div className="h-full min-h-0 w-[268px] max-w-full">
@@ -2050,6 +2183,10 @@ export function Chat() {
             <div ref={messageScroll.contentRef} className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-3 py-5 md:px-6 md:py-7">
               {showWelcome ? (
                 <EmptyWelcome onPromptClick={(text) => setInput(text)} />
+              ) : loadingHistory ? (
+                <div className="flex flex-1 items-center justify-center py-12 text-sm text-fg-3">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />正在加载对话历史…
+                </div>
               ) : (
                 <div className="flex flex-col gap-6 md:gap-7">
                   {active.hasOlder && (
@@ -2155,9 +2292,9 @@ export function Chat() {
                 <div className="flex flex-wrap items-center gap-1.5 px-1 pt-1">
                   <button
                     type="button"
-                    title="附件"
+                    title={modelReady ? '附件' : '等待模型就绪后可添加附件'}
                     aria-label="附件"
-                    disabled={Boolean(activePendingUserInput)}
+                    disabled={Boolean(activePendingUserInput) || !modelReady || bindingMutations.current.has(activeId)}
                     onClick={() => fileInputRef.current?.click()}
                     className="ctl ctl-ghost ctl-icon ctl-sm"
                   >
@@ -2229,6 +2366,7 @@ export function Chat() {
         defaultSaving={defaultSaving}
         onDefaultModel={(model) => void saveDefaultModel(model)}
         modelDisabled={generating || modelBusy}
+        canEditSystemPrompt={!active || active.id === '__draft__' || Boolean(active.preloaded)}
         approval={approval}
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -2272,6 +2410,13 @@ export function Chat() {
         onSaved={handlePluginConfigSaved}
       />
 
+      {/* 会话插件参数弹窗 */}
+      <SessionPluginSettingsModal
+        context={sessionConfigPlugin && activeId && activeId !== '__draft__' ? { platformId: 'chat', sessionId: activeId } : null}
+        plugins={sessionConfigPlugin ? [sessionConfigPlugin] : []}
+        onClose={() => setSessionConfigPlugin(null)}
+      />
+
       <ChatHistoryManager
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
@@ -2280,15 +2425,10 @@ export function Chat() {
         activeConversationId={activeId}
         onOpenConversation={async (conversationId) => {
           if (!conversationsRef.current.some((item) => item.id === conversationId)) {
-            try {
-              const result = await chatApi.getConversation(conversationId);
-              const item = result.conversations.find((entry) => entry.conversation_id === conversationId);
-              if (!item) throw new Error('对话不存在或已移除');
-              setConversations((current) => current.some((entry) => entry.id === conversationId) ? current : [...current, { ...restoreConversation<ChatMessage>(item), locallyOpened: true }]);
-            } catch (error) {
-              setPagingError(error instanceof Error ? error.message : '对话读取失败');
-              return;
-            }
+            const result = await chatApi.getConversation(conversationId);
+            const item = result.conversations.find((entry) => entry.conversation_id === conversationId);
+            if (!item) throw new Error('对话不存在或已移除');
+            setConversations((current) => current.some((entry) => entry.id === conversationId) ? current : [...current, { ...restoreConversation<ChatMessage>(item), locallyOpened: true }]);
           }
           updateConversation(conversationId, (item) => ({ ...item, locallyOpened: true }));
           setActiveId(conversationId);
@@ -2524,7 +2664,7 @@ function DirectoryPicker({
             className="field min-w-0 flex-1"
             value={location}
             onChange={(event) => setLocation(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void load(location.trim()); } }}
+            onKeyDown={(event) => { if (!isImeComposing(event) && event.key === 'Enter') { event.preventDefault(); void load(location.trim()); } }}
             placeholder="选择磁盘或输入服务器目录路径"
           />
           <Button variant="ghost" size="sm" disabled={loading} onClick={() => void load(location.trim())}>前往</Button>
@@ -2634,6 +2774,7 @@ function ChatSettingsModal({
   defaultSaving,
   onDefaultModel,
   modelDisabled,
+  canEditSystemPrompt,
   approval,
   open,
   onClose,
@@ -2657,6 +2798,7 @@ function ChatSettingsModal({
   defaultSaving: boolean;
   onDefaultModel: (model: string) => void;
   modelDisabled: boolean;
+  canEditSystemPrompt: boolean;
   approval: ApprovalControl;
   open: boolean;
   onClose: () => void;
@@ -2788,16 +2930,20 @@ function ChatSettingsModal({
                     <div className="text-sm font-medium text-fg">最大工具迭代</div>
                     <div className="text-xs text-fg-3">单轮对话中模型最多调用工具的次数, 留空沿用会话配置默认</div>
                   </div>
-                  <input type="number" min={1} step={1} placeholder="默认"
+                  <NumericInput
+                    allowEmpty
+                    min={1}
+                    step={1}
+                    placeholder="默认"
                     aria-label="最大工具迭代"
                     value={settings.maxIterations ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      const parsed = raw === '' ? undefined : Number(raw);
-                      if (parsed !== undefined && (!Number.isInteger(parsed) || parsed < 1)) return;
-                      onChange('maxIterations', parsed);
+                    onValueChange={(next) => {
+                      if (next === undefined) { onChange('maxIterations', undefined); return; }
+                      if (!Number.isInteger(next) || next < 1) return;
+                      onChange('maxIterations', next);
                     }}
-                    className="field !h-8 w-20 flex-none text-right" />
+                    className="!h-8 w-20 flex-none text-right"
+                  />
                 </div>
 
                 {/* 温度 */}
@@ -2837,12 +2983,16 @@ function ChatSettingsModal({
                 <div className="space-y-1.5">
                   <label className="block text-sm font-medium text-fg">系统提示词</label>
                   <textarea
-                    value={settings.systemPrompt}
+                    value={canEditSystemPrompt ? settings.systemPrompt : ''}
+                    disabled={!canEditSystemPrompt}
                     onChange={(e) => onChange('systemPrompt', e.target.value)}
-                    placeholder="为当前对话设置系统级指令, 留空使用默认"
+                    placeholder={canEditSystemPrompt ? '为当前新对话设置系统级指令, 留空使用默认' : '已有会话的系统提示词在创建时固定, 新建对话后可重新设置'}
                     rows={4}
-                    className="field w-full resize-y"
+                    className="field w-full resize-y disabled:opacity-60"
                   />
+                  {!canEditSystemPrompt && (
+                    <p className="text-xs text-fg-3">系统提示词仅在新建对话发送首条消息前可修改。</p>
+                  )}
                 </div>
               </>
             )}
@@ -3073,36 +3223,41 @@ function PluginConfigModal({
     return () => { cancelled = true; };
   }, [pluginName]);
 
+  const activePluginRef = useRef(pluginName);
+  activePluginRef.current = pluginName;
+
   if (!pluginName) return null;
 
   const schema = data?.schema ?? {};
   const keys = Object.keys(schema);
 
   const handleSave = async () => {
+    if (!data || saving) return;
+    const savingPlugin = pluginName;
     setSaving(true);
     setError('');
     try {
-      if (!data) return;
-      const result = await controlApi.saveGlobalPluginConfig(pluginName, form, data.revision);
+      const result = await controlApi.saveGlobalPluginConfig(savingPlugin, form, data.revision);
+      if (activePluginRef.current !== savingPlugin) return;
       setData(result);
       setRuntime(result.runtime || []);
       onSaved();
       if (result.runtime?.some((item) => item.status === 'error')) setError('全局参数已保存，部分运行实例应用失败');
       else onClose();
     } catch (err) {
-      setError(pluginError(err));
+      if (activePluginRef.current === savingPlugin) setError(pluginError(err));
     } finally {
-      setSaving(false);
+      if (activePluginRef.current === savingPlugin) setSaving(false);
     }
   };
 
   return (
-    <Modal open={pluginName !== null} onClose={onClose} title={`${pluginName} 配置`} size="md">
+    <Modal open={pluginName !== null} onClose={() => { if (!saving) onClose(); }} title={`${pluginName} 配置`} size="md">
       <div className="space-y-4">
         {error && <p role="alert" className="rounded-lg border border-[rgb(var(--rgb-red)/0.3)] bg-[rgb(var(--rgb-red)/0.1)] px-3 py-2 text-sm text-red">{error}</p>}
-        {keys.length === 0 && !data && <p className="text-sm text-fg-3">加载中...</p>}
+        {keys.length === 0 && !data && !error && <p className="text-sm text-fg-3">加载中...</p>}
         {keys.length === 0 && data && <p className="text-sm text-fg-3">该插件无可配置项</p>}
-        {onSessionConfig && <Button variant="subtle" onClick={onSessionConfig}>配置当前会话参数</Button>}
+        {onSessionConfig && <Button variant="subtle" disabled={saving} onClick={onSessionConfig}>配置当前会话参数</Button>}
         <Link className="block text-sm text-accent hover:underline" target="_blank" rel="noopener noreferrer" to={`/plugins/${encodeURIComponent(pluginName)}?tab=config`}>打开全局参数管理</Link>
         <PluginConfigFields schema={schema} values={form} modelOptions={modelOptions} knowledgeBases={knowledgeBases} disabled={saving}
           onChange={(key, value) => setForm((prev) => ({ ...prev, [key]: value }))} />
@@ -3112,7 +3267,7 @@ function PluginConfigModal({
             .catch((err) => setError(pluginError(err))).finally(() => setSaving(false));
         }} />}
         <div className="flex justify-end gap-2 border-t border-line pt-3">
-          <Button variant="ghost" onClick={onClose}>取消</Button>
+          <Button variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
           <Button variant="primary" onClick={handleSave} disabled={saving || !data}>
             {saving ? '保存中...' : '保存'}
           </Button>

@@ -34,6 +34,7 @@ export function GroupMembers() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [selected, setSelected] = useState<{ member: GroupMember; action: string } | null>(null);
   const [types, setTypes] = useState<Awaited<ReturnType<typeof groupApi.actionTypes>>['items']>([]);
   const [duration, setDuration] = useState('1800');
@@ -53,11 +54,14 @@ export function GroupMembers() {
     let live = true;
     groupApi.actionTypes(adapterId, groupId, account).then((value) => {
       if (live) setTypes(value.items);
-    }).catch((caught) => { if (live) setError(errorText(caught, '成员读取失败')); });
+    }).catch((caught) => { if (live) setError(errorText(caught, '成员动作能力读取失败')); });
     return () => { live = false; };
   }, [adapterId, groupId, account, isRunning, historical, config.group.membership]);
   useEffect(() => {
-    if (!isRunning || historical || config.group.membership !== 'joined') return;
+    if (!isRunning || historical || config.group.membership !== 'joined') {
+      setLoading(false);
+      return;
+    }
     let live = true;
     setLoading(true);
     groupApi.members(adapterId, groupId, account, debounced, page).then((value) => {
@@ -67,43 +71,62 @@ export function GroupMembers() {
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [adapterId, groupId, account, isRunning, historical, config.group.membership, debounced, page, refreshKey]);
+  const resetAction = useCallback(() => {
+    setSelected(null);
+    setResult(null);
+    setSubmitted(null);
+    setOperationId('');
+    setActionError('');
+  }, []);
   const open = (member: GroupMember, action: string) => {
-    if (result?.state === 'unknown' || result?.state === 'executing') return;
+    if (result?.state === 'unknown') return;
     setSelected({ member, action }); setResult(null); setCard(member.card || ''); setDuration('1800');
-    setEnable('true'); setReject(false); setError(''); setOperationId(createUuid()); setSubmitted(null);
+    setEnable('true'); setReject(false); setActionError(''); setOperationId(createUuid()); setSubmitted(null);
   };
   const submit = async () => {
     if (!selected || busy) return;
     const params: Record<string, unknown> = { user_id: String(selected.member.user_id) };
     if (selected.action === 'set_group_card') params.card = card;
-    if (selected.action === 'ban_group_member') params.duration = Number(duration);
+    if (selected.action === 'ban_group_member') {
+      const trimmed = duration.trim();
+      const seconds = Number(trimmed);
+      if (!trimmed || !Number.isInteger(seconds) || seconds < 0 || seconds > 2592000) {
+        setActionError('请填写 0 到 2592000 之间的整数秒数（0 表示解除禁言）');
+        return;
+      }
+      params.duration = seconds;
+    }
     if (selected.action === 'set_group_admin') params.enable = enable === 'true';
     if (selected.action === 'kick_group_member') params.reject_add_request = reject;
     const payload = submitted || params;
     setSubmitted(payload);
+    setActionError('');
     setBusy(true);
     try {
       const saved = await groupApi.submitAction(adapterId, groupId, {
         expected_self_id: account, action_id: operationId, action_type: selected.action, params: payload,
       });
-      setResult(saved); setError('');
+      setResult(saved); setActionError('');
       if (saved.state === 'pending') toast.info('动作已提交审批', '等待人工批准后执行');
       else if (saved.state === 'succeeded') toast.success('成员操作已完成');
-    } catch (caught) { setError(errorText(caught, '成员读取失败')); }
+    } catch (caught) { setActionError(errorText(caught, '动作提交失败')); }
     finally { setBusy(false); }
   };
   const inspect = async () => {
-    if (!operationId) return;
+    if (!operationId || busy) return;
+    setBusy(true);
+    setActionError('');
     try {
       const saved = await groupApi.action(adapterId, groupId, account, operationId);
-      setResult(saved); setError('');
+      setResult(saved); setActionError('');
       if (saved.state === 'pending') toast.info('动作仍在等待人工批准', '请在审批中心处理后再次查询');
-    } catch (caught) { setError(errorText(caught, '成员读取失败')); }
+    } catch (caught) { setActionError(errorText(caught, '动作状态查询失败')); }
+    finally { setBusy(false); }
   };
   const closeAction = useCallback(() => {
-    if (result?.state === 'unknown' || result?.state === 'executing') return;
-    setSelected(null);
-  }, [result?.state]);
+    if (busy || result?.state === 'unknown') return;
+    resetAction();
+  }, [busy, result?.state, resetAction]);
   const available = isRunning && !historical && config.group.membership === 'joined';
   const totalPages = Math.max(1, Math.ceil(total / GROUP_PAGE_SIZE));
 
@@ -149,7 +172,7 @@ export function GroupMembers() {
               <div className="flex flex-wrap items-center gap-1">
                 {memberActions.map(([action, label]) => {
                   const meta = types.find((item) => item.action_type === action);
-                  return <Button key={action} size="sm" variant="ghost" disabled={!available || !meta?.available || result?.state === 'unknown' || result?.state === 'executing'}
+                  return <Button key={action} size="sm" variant="ghost" disabled={!available || !meta?.available || result?.state === 'unknown'}
                     onClick={() => open(member, action)}>{label}</Button>;
                 })}
               </div>
@@ -167,12 +190,15 @@ export function GroupMembers() {
       title={selected ? groupActionLabels[selected.action] ?? selected.action : ''} icon={<Wrench className="h-[18px] w-[18px]" />}
       description={selected ? `目标群 ${groupId} · 目标成员 ${selected.member.user_id}` : undefined}
       size="md" className="tint-pink" footer={<>
-        <Button variant="ghost" onClick={() => { setSelected(null); setResult(null); }} disabled={result?.state === 'unknown' || result?.state === 'executing'}>关闭</Button>
+        <Button variant="ghost" onClick={closeAction} disabled={busy || result?.state === 'unknown'}>
+          {result?.state === 'executing' ? '后台继续并关闭' : '关闭'}
+        </Button>
         <Button variant="ghost" onClick={inspect} disabled={!operationId || busy}>按操作 ID 查询</Button>
         {!result && <Button variant="primary" loading={busy} onClick={submit}>{submitted ? '按原 ID 重试提交' : '提交动作'}</Button>}
       </>}>
       {selected && (
         <div className="space-y-3">
+          {actionError && <Note tone="red" title="成员操作失败">{actionError}</Note>}
           <div className="flex items-center gap-3 rounded-xl border border-line bg-glass p-3">
             <Avatar name={selected.member.card || selected.member.nickname || String(selected.member.user_id)} hue={hueFor(String(selected.member.user_id))} size="lg" />
             <div className="min-w-0">
@@ -185,7 +211,7 @@ export function GroupMembers() {
           </div>
           {selected.action === 'ban_group_member' && (
             <FieldBlock label="时长, 秒" hint="0 为解除禁言; 最长 2592000 秒 (30 天)">
-              <Input type="number" min={0} max={2592000} value={duration} disabled={!!submitted} onChange={(event) => setDuration(event.target.value)} />
+              <Input type="number" min={0} max={2592000} step={1} value={duration} disabled={!!submitted} onChange={(event) => { setDuration(event.target.value); setActionError(''); }} />
             </FieldBlock>
           )}
           {selected.action === 'set_group_admin' && (
@@ -211,7 +237,7 @@ export function GroupMembers() {
                 <Badge tone={result.state === 'succeeded' ? 'green' : result.state === 'failed' || result.state === 'rejected' ? 'red' : 'orange'} dot>{actionStateLabels[result.state] || result.state}</Badge>
                 <span className="num font-mono text-[10.5px] text-fg-4">{result.action_id}</span>
               </div>
-              <p className="mt-1 text-fg-2">操作 {result.action_id}: {actionStateLabels[result.state] || result.state}{result.state === 'unknown' ? ', 结果未知, 请先核实平台状态' : ''}</p>
+              <p className="mt-1 text-fg-2">操作 {result.action_id}: {actionStateLabels[result.state] || result.state}{result.state === 'unknown' ? ', 结果未知, 请先核实平台状态' : result.state === 'executing' ? ', 动作正在后台执行, 可再次按操作 ID 查询或先关闭弹窗' : ''}</p>
               {result.result?.reason && <p className="mt-1 text-fg-3">{result.result.reason}</p>}
               {result.state === 'pending' && (
                 <Link className="mt-1 inline-flex text-[12px] text-accent hover:underline"
@@ -221,9 +247,7 @@ export function GroupMembers() {
               )}
             </div>
           )}
-          {result?.state === 'unknown' && <Button variant="ghost" onClick={() => {
-            setSelected(null); setResult(null); setSubmitted(null); setOperationId('');
-          }}>我已核实平台状态, 可以创建新操作</Button>}
+          {result?.state === 'unknown' && <Button variant="ghost" onClick={resetAction}>我已核实平台状态, 可以创建新操作</Button>}
           <p className="break-all text-[11px] text-fg-4">操作 ID: {operationId}</p>
         </div>
       )}

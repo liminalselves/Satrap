@@ -247,9 +247,16 @@ export function PluginDetail() {
 
   const tabParam = params.get('tab');
   useEffect(() => { setDirty(false); setFlowDirty(false); }, [name]);
-  // URL 中的 tab 变化时同步标签; 目录轮询刷新不会重置当前标签
+  // URL 中的 tab 变化时同步标签并清理前一个标签遗留的脏标记; 目录轮询刷新不会重置当前标签
   useEffect(() => {
-    setTab(normalizeTab(tabParam, plugin?.name));
+    const next = normalizeTab(tabParam, plugin?.name);
+    setTab((current) => {
+      if (current !== next) {
+        setDirty(false);
+        setFlowDirty(false);
+      }
+      return next;
+    });
   }, [tabParam, plugin?.name]);
 
   const pluginName = plugin?.name;

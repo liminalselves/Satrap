@@ -6,7 +6,7 @@ import { Card } from '@/components/kit/Card';
 import { Badge } from '@/components/kit/Badge';
 import { Button } from '@/components/kit/Button';
 import { Modal } from '@/components/kit/Modal';
-import { Textarea } from '@/components/kit/Field';
+import { NumericInput, Textarea } from '@/components/kit/Field';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { FlowRuntimePanel } from '@/components/common/FlowRuntimePanel';
 import { useConfigStore } from '@/stores/useConfigStore';
@@ -54,6 +54,52 @@ function fromConfig(explicit: Record<string, GroupPolicyValue>): Draft {
   };
 }
 
+function CommaListInput({
+  value,
+  disabled,
+  ariaLabel,
+  onChange,
+}: {
+  value: string[] | undefined;
+  disabled?: boolean;
+  ariaLabel: string;
+  onChange: (next: string[] | undefined) => void;
+}) {
+  const canonical = Array.isArray(value) ? value.join(', ') : '';
+  const [prevCanonical, setPrevCanonical] = useState(canonical);
+  const [edit, setEdit] = useState<{ text: string; committed: string } | null>(null);
+
+  if (canonical !== prevCanonical) {
+    setPrevCanonical(canonical);
+    if (edit && canonical !== edit.committed) {
+      setEdit(null);
+    }
+  }
+
+  return (
+    <input
+      className="field !h-8 !text-[12px]"
+      aria-label={ariaLabel}
+      type="text"
+      placeholder="多个知识库用英文逗号分隔"
+      value={edit ? edit.text : canonical}
+      disabled={disabled}
+      onChange={(event) => {
+        const raw = event.target.value;
+        if (raw.trim() === '') {
+          setEdit({ text: raw, committed: '' });
+          onChange(undefined);
+        } else {
+          const parsed = raw.split(',').map((part) => part.trim()).filter(Boolean);
+          setEdit({ text: raw, committed: parsed.join(', ') });
+          onChange(parsed);
+        }
+      }}
+      onBlur={() => setEdit(null)}
+    />
+  );
+}
+
 export function GroupSession() {
   const { adapterId, groupId, account, isRunning, historical, config, setConfig } = useGroupContext();
   const [draft, setDraft] = useState<Draft>(() => fromConfig(config.explicit.session || {}));
@@ -86,7 +132,7 @@ export function GroupSession() {
   }, [config.revision, config.account, dirty, explicit]);
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning) { setLoadingOptions(false); return; }
     let cancelled = false;
     setLoadingOptions(true);
     groupApi.bindingOptions(adapterId, account).then((result) => {
@@ -251,8 +297,9 @@ export function GroupSession() {
     <Card padding="lg">
       <SectionHead tint="pink" title="模型与提示词" icon={<Bot className="h-4 w-4" />}
         description={`命名配置 → 本群覆盖 → 会话实例覆盖。当前模型 ${String(config.effective.session.model || '未配置')} (${config.sources.session.model || '未知'})`} />
-      <label className="block text-[13px] font-medium text-fg-2">模型来源
-        <KitSelect className="field mt-1.5 block w-full max-w-md" value={draft.modelMode} disabled={historical || saving}
+      <div className="block text-[13px] font-medium text-fg-2">
+        <span>模型来源</span>
+        <KitSelect aria-label="模型来源" className="field mt-1.5 block w-full max-w-md" value={draft.modelMode} disabled={historical || saving}
           onChange={(value) => setDraft((old) => ({ ...old, modelMode: value as Draft['modelMode'] }))}>
           <option value="inherit">继承命名配置</option><option value="value">本群指定</option>
         </KitSelect>
@@ -261,19 +308,20 @@ export function GroupSession() {
           <option value="">选择模型配置</option>{models.map((name) => <option key={name} value={name}>{name}</option>)}
         </KitSelect>}
         {draft.modelMode === 'value' && !sessionFields.includes('model') && <span className="mt-1 block text-[11.5px] font-normal text-orange">当前流程不支持群级模型覆盖</span>}
-      </label>
-      <label className="mt-4 block text-[13px] font-medium text-fg-2">系统提示词 · 当前来源: {config.sources.session.prompt || '命名配置'}
-        <KitSelect className="field mt-1.5 block w-full max-w-md" value={draft.promptMode} disabled={historical || saving}
+      </div>
+      <div className="mt-4 block text-[13px] font-medium text-fg-2">
+        <span>系统提示词 · 当前来源: {config.sources.session.prompt || '命名配置'}</span>
+        <KitSelect aria-label="系统提示词来源" className="field mt-1.5 block w-full max-w-md" value={draft.promptMode} disabled={historical || saving}
           onChange={(value) => setDraft((old) => ({ ...old, promptMode: value as Draft['promptMode'] }))}>
           <option value="inherit">继承命名配置</option><option value="value">本群替换</option>
         </KitSelect>
         {draft.promptMode === 'value' && sessionFields.includes('prompt') && <>
-          <Textarea rows={4} className="mt-2 block w-full max-w-3xl !text-[12.5px]" value={draft.prompt} maxLength={20000}
+          <Textarea aria-label="本群系统提示词" rows={4} className="mt-2 block w-full max-w-3xl !text-[12.5px]" value={draft.prompt} maxLength={20000}
             onChange={(event) => setDraft((old) => ({ ...old, prompt: event.target.value }))} disabled={historical || saving} />
           <span className="mt-1 block text-[11.5px] font-normal text-fg-3">{draft.prompt ? `${draft.prompt.length} / 20000 字符` : '显式清空'}</span>
         </>}
         {draft.promptMode === 'value' && !sessionFields.includes('prompt') && <span className="mt-1 block text-[11.5px] font-normal text-orange">当前流程不支持群级提示词覆盖</span>}
-      </label>
+      </div>
     </Card>
 
     {unsupportedOverrides.length > 0 && (
@@ -312,8 +360,7 @@ export function GroupSession() {
                 const value = entry.config[key];
                 const update = (raw: string) => changePluginField(plugin.name, key,
                   raw === '' && field.type !== 'string' && field.type !== 'textarea' ? undefined
-                    : field.type === 'number' ? Number(raw) : field.type === 'bool' ? raw === 'true'
-                    : field.type === 'knowledge_bases' ? raw.split(',').map((part) => part.trim()).filter(Boolean) : raw);
+                    : field.type === 'bool' ? raw === 'true' : raw);
                 return <div key={key} className="mt-2 grid gap-1.5 border-t border-line pt-2 sm:grid-cols-[150px_1fr] sm:items-center">
                   <span className="text-[12px] text-fg-2">{key} <span className="text-[10.5px] text-fg-4">{field.description}</span></span>
                   <div className="flex items-center gap-1.5">
@@ -324,10 +371,28 @@ export function GroupSession() {
                         {(field.type === 'bool' ? ['true', 'false'] : (field.options || []).map(String)).map((option) =>
                           <option key={option} value={option}>{option}</option>)}
                       </KitSelect>
+                    ) : field.type === 'knowledge_bases' ? (
+                      <CommaListInput
+                        ariaLabel={key}
+                        value={Array.isArray(value) ? value.map(String) : undefined}
+                        disabled={historical || saving}
+                        onChange={(next) => changePluginField(plugin.name, key, next)}
+                      />
+                    ) : field.type === 'number' ? (
+                      <NumericInput
+                        allowEmpty
+                        className="!h-8 !text-[12px]"
+                        aria-label={key}
+                        min={field.minimum}
+                        max={field.maximum}
+                        step={field.integer ? 1 : 'any'}
+                        value={typeof value === 'number' ? value : ''}
+                        disabled={historical || saving}
+                        onValueChange={(next) => changePluginField(plugin.name, key, next)}
+                      />
                     ) : (
-                      <input className="field !h-8 !text-[12px]" aria-label={key} type={field.type === 'number' ? 'number' : 'text'}
-                        min={field.minimum} max={field.maximum} step={field.integer ? 1 : 'any'}
-                        value={Array.isArray(value) ? value.join(', ') : String(value ?? '')} disabled={historical || saving}
+                      <input className="field !h-8 !text-[12px]" aria-label={key} type="text"
+                        value={String(value ?? '')} disabled={historical || saving}
                         onChange={(event) => update(event.target.value)} />
                     )}
                     {value !== undefined && <Button size="sm" variant="ghost" onClick={() => changePluginField(plugin.name, key, undefined)}>恢复继承</Button>}
@@ -377,13 +442,14 @@ export function GroupSession() {
       </div>
     </Card>}
 
-    <Modal open={showImpact} onClose={() => setShowImpact(false)} title={routeChanged ? '切换会话绑定或范围' : '应用会话覆盖'}
+    <Modal open={showImpact} onClose={() => { if (!saving) setShowImpact(false); }} title={routeChanged ? '切换会话绑定或范围' : '应用会话覆盖'}
       icon={<Route className="h-[18px] w-[18px]" />} size="md" className="tint-pink"
       footer={<>
-        <Button variant="ghost" onClick={() => setShowImpact(false)}>取消</Button>
+        <Button variant="ghost" disabled={saving} onClick={() => setShowImpact(false)}>取消</Button>
         <Button variant="primary" loading={saving} onClick={submit}>{routeChanged ? '确认保存并切换' : '确认保存覆盖'}</Button>
       </>}>
       <div className="space-y-2.5 text-[12.5px] text-fg-2">
+        {error && <Note tone="red" title="无法保存">{error}</Note>}
         <p>旧绑定: <span className="font-mono">{providerLabel(binding?.provider || '') || '平台'} / {binding?.config_name || '未指定'}</span>, 范围 {scopeLabel(effectiveScope)}</p>
         <p>新绑定: <span className="font-mono">{draft.bindingMode === 'inherit' ? '继承群聊 Agent（未指定时使用平台默认）' : `${providerLabel(draft.provider)} / ${draft.configName}`}</span>, 范围 {draft.scopeMode === 'inherit' ? '继承平台' : scopeLabel(draft.scope)}</p>
         <Note tone="orange">{routeChanged ? '此后使用新会话; 原历史保留, 不自动迁移' : '现有会话在下一安全轮次应用覆盖; 历史保留'}</Note>

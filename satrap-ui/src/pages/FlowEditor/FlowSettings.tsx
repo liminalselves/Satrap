@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Settings2 } from 'lucide-react';
 import type { FlowBudget } from '@/api/types';
-import { Button, Field, Input, Modal, Select, Switch, Tabs } from '@/components/kit';
+import { Button, Field, Modal, NumericInput, Select, Switch, Tabs } from '@/components/kit';
 import type { FlowDefaults, TypeIndex } from './flowModel';
 
 export function FlowSettings({ open, onClose, types, defaults, budget, onDefaults, onBudget }: {
@@ -50,12 +50,12 @@ export function FlowSettings({ open, onClose, types, defaults, budget, onDefault
             {budget && (
               <div className="grid gap-3 sm:grid-cols-3">
                 <Field label="调用上限" hint="窗口内允许的模型调用总数">
-                  <Input type="number" min={1} step={1} aria-label="调用上限" value={String(budget.max_calls)}
-                    onChange={(event) => patchBudget({ max_calls: Number(event.target.value) })} />
+                  <NumericInput min={1} step={1} aria-label="调用上限" value={budget.max_calls}
+                    onValueChange={(next) => { if (next !== undefined && next >= 1) patchBudget({ max_calls: Math.trunc(next) }); }} />
                 </Field>
                 <Field label="窗口分钟数">
-                  <Input type="number" min={1} step={1} aria-label="窗口分钟数" value={String(budget.window_minutes ?? 60)}
-                    onChange={(event) => patchBudget({ window_minutes: Number(event.target.value) })} />
+                  <NumericInput min={1} step={1} aria-label="窗口分钟数" value={budget.window_minutes ?? 60}
+                    onValueChange={(next) => { if (next !== undefined && next >= 1) patchBudget({ window_minutes: Math.trunc(next) }); }} />
                 </Field>
                 <Field label="计数范围">
                   <Select value={budget.count ?? 'all'} onChange={(value) => patchBudget({ count: value as FlowBudget['count'] })}

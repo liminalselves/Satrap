@@ -106,7 +106,10 @@ export function PluginUsages({ plugin, onDirty, onSaved }: { plugin: ManagedPlug
   const [sessionContext, setSessionContext] = useState<PluginSettingsContext | null>(null);
   const location = data?.locations.find((item) => locationKey(item) === selected);
   const capabilities = useMemo(() => pluginCapabilities(plugin), [plugin]);
-  const dirty = !!location && !!draft && JSON.stringify(locationState(location)) !== JSON.stringify(draft);
+  const dirty = !!location && !!draft && (
+    location.present !== draft.present
+    || (location.present && JSON.stringify(locationState(location)) !== JSON.stringify(draft))
+  );
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
   useEffect(() => { runtimeScope.current = undefined; setRuntime([]); }, [plugin.name]);
   useEffect(() => {

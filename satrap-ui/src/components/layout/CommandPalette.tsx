@@ -7,8 +7,10 @@ import { useBackendStore } from '@/stores/useBackendStore';
 import { usePrefsStore } from '@/stores/usePrefsStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { switchTheme } from '@/hooks/useTheme';
+import { useConfirm } from '@/hooks/useConfirm';
 import { toast } from '@/components/ui/Toast';
 import { cn } from '@/utils/cn';
+import { isImeComposing, isPasswordGateLocked, registerEscapeLayer } from '@/utils/overlayStack';
 import { hiddenNav, navGroups, type NavTint } from './nav';
 
 export const useCommandPalette = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
@@ -57,6 +59,7 @@ export function CommandPalette() {
   const isRunning = useBackendStore((state) => state.isRunning);
   const busy = useBackendStore((state) => state.operation !== null);
   const edictumConfigs = useConfigStore((state) => state.edictumConfigs);
+  const confirm = useConfirm();
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -64,6 +67,7 @@ export function CommandPalette() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (isPasswordGateLocked()) return;
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
       const key = event.key.toLowerCase();
       if (key === 'k') { event.preventDefault(); setOpen(!useCommandPalette.getState().open); }
@@ -81,8 +85,13 @@ export function CommandPalette() {
     void useConfigStore.getState().fetchEdictumConfigs().catch(() => undefined);
     const restore = document.activeElement as HTMLElement | null;
     requestAnimationFrame(() => inputRef.current?.focus());
-    return () => restore?.focus?.();
-  }, [open]);
+    // 挂到统一 Escape 栈, 即使输入框失焦按 Esc 仍只关闭命令面板且不串关下层抽屉
+    const unregisterEscape = registerEscapeLayer(() => setOpen(false));
+    return () => {
+      unregisterEscape();
+      restore?.focus?.();
+    };
+  }, [open, setOpen]);
 
   const commands = useMemo<Command[]>(() => {
     const pages: Command[] = [...navGroups, ...hiddenNav].flatMap((group) => group.items.map((item) => ({
@@ -96,6 +105,14 @@ export function CommandPalette() {
         icon: <Workflow className="h-4 w-4" />, tint: 'purple' as const, run: () => navigate(`/agents/${encodeURIComponent(name)}/flow`),
       }));
     const backend = async (action: 'start' | 'stop' | 'restart') => {
+      if (action === 'stop') {
+        const accepted = await confirm('停止后端会中断所有平台连接与进行中的会话，确定停止吗？', {
+          title: '停止后端',
+          confirmText: '确认停止',
+          variant: 'danger',
+        });
+        if (!accepted) return;
+      }
       const result = await useBackendStore.getState().controlBackend(action);
       toast(result.ok ? 'success' : 'error', result.ok ? { start: '后端已启动', stop: '后端已停止', restart: '后端已重启' }[action] : result.error || '操作未成功');
     };
@@ -111,7 +128,7 @@ export function CommandPalette() {
       { id: 'sidebar', section: '操作', label: '展开 / 收起侧栏', keywords: 'sidebar cl', icon: <PanelLeft className="h-4 w-4" />, shortcut: ['Ctrl', 'B'], run: toggleSidebar },
     ];
     return [...pages, ...flows, ...actions];
-  }, [navigate, isRunning, busy, toggleSidebar, edictumConfigs]);
+  }, [navigate, isRunning, busy, toggleSidebar, edictumConfigs, confirm]);
 
   const results = useMemo(() => {
     const needle = query.trim();
@@ -131,7 +148,7 @@ export function CommandPalette() {
 
   const run = (command: Command) => { setOpen(false); requestAnimationFrame(command.run); };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape') { event.preventDefault(); setOpen(false); }
+    if (isImeComposing(event)) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); setActive((value) => Math.min(results.length - 1, value + 1)); }
     if (event.key === 'ArrowUp') { event.preventDefault(); setActive((value) => Math.max(0, value - 1)); }
     if (event.key === 'Enter' && results[active]) { event.preventDefault(); run(results[active].command); }

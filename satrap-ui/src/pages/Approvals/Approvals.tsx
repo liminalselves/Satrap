@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Info, RefreshCw, WifiOff, X } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { hasOpenEscapeLayer, isPasswordGateLocked } from '@/utils/overlayStack';
 import { approvalsApi, sourceStateLabels, type ApprovalCatalog, type ApprovalQuery, type DecisionInput, type DecisionOutput } from '@/api/contracts';
 import { ApiError } from '@/api/client';
 import { useBackendStore } from '@/stores/useBackendStore';
@@ -97,6 +98,7 @@ export function Approvals() {
   const [notice, setNotice] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [detailNote, setDetailNote] = useState('');
   const [confirm, setConfirm] = useState<{ items: UnifiedAction[]; approve: boolean; note: string; scope: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [undo, setUndo] = useState<UndoEntry | null>(null);
@@ -113,12 +115,24 @@ export function Approvals() {
   const mountedRef = useRef(true);
   const scheduledRef = useRef<ScheduledDecision | null>(null);
   const reloadRef = useRef<((signal?: AbortSignal, mode?: 'load' | 'refresh' | 'quiet') => Promise<void>) | null>(null);
+  const loadCountRef = useRef(0);
+  const refreshCountRef = useRef(0);
   const queryTimer = useRef<number | null>(null);
   const scopeRef = useRef(scopeSignature);
   scopeRef.current = scopeSignature;
 
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (queryTimer.current) {
+        window.clearTimeout(queryTimer.current);
+        queryTimer.current = null;
+      }
+    };
+  }, []);
   useEffect(() => { setQueryDraft(q); }, [q]);
+  useEffect(() => { setDetailNote(''); }, [activeKey]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 15000);
     return () => window.clearInterval(timer);
@@ -126,9 +140,17 @@ export function Approvals() {
 
   const reload = useCallback(async (signal?: AbortSignal, mode: 'load' | 'refresh' | 'quiet' = 'load') => {
     if (!isRunning) return;
+    // 5 秒撤销窗口或审批提交中跳过静默轮询, 避免把乐观状态覆写回待处理并重新解锁按钮
+    if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return;
     const current = ++request.current;
-    if (mode === 'load') setFetching(true);
-    if (mode === 'refresh') setSyncing(true);
+    if (mode === 'load') {
+      loadCountRef.current += 1;
+      setFetching(true);
+    }
+    if (mode === 'refresh') {
+      refreshCountRef.current += 1;
+      setSyncing(true);
+    }
     const query: ApprovalQuery = {
       platform_id: platform || undefined,
       account,
@@ -150,8 +172,20 @@ export function Approvals() {
         }, signal),
       ]);
       if (current !== request.current || signal?.aborted || !mountedRef.current) return;
+      if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return;
       if (list.status === 'rejected') throw list.reason;
       setCatalog(list.value);
+      const presentKeys = new Set(list.value.items.map(actionKey));
+      setSelected((previous) => {
+        if (previous.size === 0) return previous;
+        let changed = false;
+        const next = new Set<string>();
+        previous.forEach((key) => {
+          if (presentKeys.has(key)) next.add(key);
+          else changed = true;
+        });
+        return changed ? next : previous;
+      });
       if (total.status === 'fulfilled') {
         setSummary(total.value);
         setSummaryError(false);
@@ -164,9 +198,14 @@ export function Approvals() {
     } catch (caught) {
       if (current === request.current && !signal?.aborted && mountedRef.current) setError(errorText(caught));
     } finally {
-      if (current === request.current && !signal?.aborted && mountedRef.current) {
-        if (mode === 'load') setFetching(false);
-        if (mode === 'refresh') setSyncing(false);
+      // 按模式独立计数归零, 避免后台 quiet 轮询递增 request.current 后把 fetching / syncing 永久卡在 true
+      if (mode === 'load') {
+        loadCountRef.current = Math.max(0, loadCountRef.current - 1);
+        if (loadCountRef.current === 0 && mountedRef.current) setFetching(false);
+      }
+      if (mode === 'refresh') {
+        refreshCountRef.current = Math.max(0, refreshCountRef.current - 1);
+        if (refreshCountRef.current === 0 && mountedRef.current) setSyncing(false);
       }
     }
   }, [isRunning, platform, account, source, state, target, action, q, sortParamFinal, order, cursor, setCatalog, setSummary]);
@@ -180,7 +219,13 @@ export function Approvals() {
     setSelected(new Set());
     setActiveKey(null);
     setConfirm(null);
-    if (!isRunning) { setFetching(false); return; }
+    if (!isRunning) {
+      loadCountRef.current = 0;
+      refreshCountRef.current = 0;
+      setFetching(false);
+      setSyncing(false);
+      return;
+    }
     const controller = new AbortController();
     void reload(controller.signal, 'load');
     return () => { request.current += 1; controller.abort(); };
@@ -191,13 +236,13 @@ export function Approvals() {
   useEffect(() => { pollStartedRef.current = Date.now(); }, [state, polling, isRunning]);
   const pollInterval = state === 'executing' && Date.now() - pollStartedRef.current < 60000 ? 2 : 10;
   useEffect(() => {
-    if (!polling || !isRunning) return;
+    if (!polling || !isRunning || undo !== null) return;
     const poll = startVisiblePoll((signal) => reload(signal, 'quiet'), {
       interval: () => (state === 'executing' && Date.now() - pollStartedRef.current < 60000 ? 2000 : 10000),
       immediate: false,
     });
     return () => poll.stop();
-  }, [polling, isRunning, reload, state]);
+  }, [polling, isRunning, reload, state, undo]);
 
   /* 撤销只在前端尚未提交的 5 秒内成立: 离开页面时立即提交已确认的批次 */
   useEffect(() => () => {
@@ -259,7 +304,14 @@ export function Approvals() {
   const latency = counts.latencyMs;
 
   /* ---------- URL 筛选 ---------- */
+  const cancelQueryTimer = () => {
+    if (queryTimer.current) {
+      window.clearTimeout(queryTimer.current);
+      queryTimer.current = null;
+    }
+  };
   const patchScope = (patch: Partial<FilterScope>) => {
+    cancelQueryTimer();
     const merged: FilterScope = patch.platform !== undefined
       ? { ...scope, ...patch, account: 'current', target: '', action: '' }
       : { ...scope, ...patch };
@@ -290,6 +342,7 @@ export function Approvals() {
     setConfirm(null);
   };
   const resetFilters = () => {
+    cancelQueryTimer();
     setSearch({}, { replace: true });
     setQueryDraft('');
     setSelected(new Set());
@@ -297,6 +350,7 @@ export function Approvals() {
     setNotice('');
   };
   const setSort = (value: SortMode) => {
+    cancelQueryTimer();
     const next = new URLSearchParams(search);
     next.delete('cursor');
     if (value === 'urgent') { next.set('sort', 'expires'); next.set('order', 'asc'); }
@@ -615,13 +669,26 @@ export function Approvals() {
   };
 
   /* ---------- 键盘快捷键 ---------- */
-  const keyboardState = useRef({ pageItems, activeKey, activeItem, now });
-  keyboardState.current = { pageItems, activeKey, activeItem, now };
+  const keyboardState = useRef({ pageItems, activeKey, activeItem, now, detailNote, modalBlocked: false });
+  keyboardState.current = {
+    pageItems,
+    activeKey,
+    activeItem,
+    now,
+    detailNote,
+    modalBlocked: Boolean(confirm || shortcutsOpen || filtersOpen),
+  };
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (isPasswordGateLocked() || keyboardState.current.modalBlocked) return;
+      // 除 <1280px 审批详情抽屉外, 其它任何模态窗/命令面板打开时屏蔽单键快捷键 (防止焦点在 body 上时穿透)
+      const blockingDialog = document.querySelector('[role="dialog"][aria-modal="true"]:not(.approval-detail-drawer)');
+      if (blockingDialog) return;
       const targetElement = event.target as HTMLElement | null;
-      if (targetElement?.closest('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="dialog"]')) return;
+      if (targetElement?.closest('input, textarea, select, [contenteditable="true"], [role="combobox"]')) return;
+      const enclosingDialog = targetElement?.closest('[role="dialog"]');
+      if (enclosingDialog && !enclosingDialog.classList.contains('approval-detail-drawer')) return;
 
       const current = keyboardState.current;
       const key = event.key;
@@ -637,7 +704,7 @@ export function Approvals() {
         return;
       }
       if (key === 'Escape') {
-        setActiveKey(null);
+        if (!hasOpenEscapeLayer()) setActiveKey(null);
         return;
       }
       if (key.toLowerCase() === 'j' || key.toLowerCase() === 'k') {
@@ -662,6 +729,10 @@ export function Approvals() {
         return;
       }
       if (key.toLowerCase() === 'a' || key.toLowerCase() === 'r') {
+        if (busyRef.current) {
+          toast.warning('上一次审批仍在提交', '请等待状态回读后再操作');
+          return;
+        }
         const active = current.activeItem;
         if (!active) {
           toast.info('先选择一条审批', '使用 J / K 在列表中移动');
@@ -672,7 +743,7 @@ export function Approvals() {
           return;
         }
         event.preventDefault();
-        setConfirm({ items: [active], approve: key.toLowerCase() === 'a', note: '', scope: filterSignature });
+        setConfirm({ items: [active], approve: key.toLowerCase() === 'a', note: current.detailNote, scope: filterSignature });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -728,6 +799,8 @@ export function Approvals() {
       now={now}
       busy={busy}
       output={activeItem ? decisions[actionKey(activeItem)] : undefined}
+      note={detailNote}
+      onNoteChange={setDetailNote}
       onApprove={(item, note) => openDecision([item], true, note)}
       onReject={(item, note) => openDecision([item], false, note)}
       onClose={() => setActiveKey(null)}
@@ -849,7 +922,7 @@ export function Approvals() {
       </div>
 
       <BatchBar
-        count={selected.size}
+        count={selectedItems.length}
         actionable={selectedActionable}
         onApprove={() => openDecision(selectedItems, true)}
         onReject={() => openDecision(selectedItems, false)}
@@ -906,7 +979,7 @@ export function Approvals() {
       </Drawer>
 
       {!wide && (
-        <Drawer open={!!activeItem} onClose={() => setActiveKey(null)} label="审批详情" width={560}>
+        <Drawer open={!!activeItem} onClose={() => setActiveKey(null)} label="审批详情" width={560} className="approval-detail-drawer">
           {detailPanel}
         </Drawer>
       )}

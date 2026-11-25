@@ -73,6 +73,7 @@ export function GroupLayout() {
   const currentRead = useRef(configRead);
   currentRead.current = configRead;
   const historical = !!config && account !== config.current_account;
+  const configMatches = Boolean(config && config.account === account && config.group.group_id === groupId);
   const listPath = `/platforms/${encodeURIComponent(adapterId)}/groups?account=${encodeURIComponent(account)}`;
 
   const reload = useCallback(async (signal?: AbortSignal) => {
@@ -99,6 +100,8 @@ export function GroupLayout() {
 
   useEffect(() => {
     const controller = new AbortController();
+    setConfig((current) => (current && current.account === account && current.group.group_id === groupId ? current : null));
+    setError('');
     if (account) { setLoading(true); void reload(controller.signal).catch(() => undefined); }
     else {
       groupApi.accounts(adapterId, isRunning, controller.signal).then((result) => {
@@ -114,7 +117,7 @@ export function GroupLayout() {
       }).catch((caught) => { if (!controller.signal.aborted) { setError(errorText(caught)); setLoading(false); } });
     }
     return () => { request.current += 1; controller.abort(); };
-  }, [account, adapterId, isRunning, reload, setParams]);
+  }, [account, adapterId, groupId, isRunning, reload, setParams]);
   useEffect(() => {
     if (!account || !isRunning) return;
     const poll = startVisiblePoll(reload, { interval: 5000, immediate: false });
@@ -142,8 +145,8 @@ export function GroupLayout() {
   }, [config, isRunning, historical, applying, adapterId, groupId, account]);
 
   if (!account && !loading) return <Card>等待机器人确认账号。<Link className="text-accent" to={listPath}>返回群列表</Link></Card>;
-  if (loading && !config) return <Card className="min-h-52 animate-pulse" aria-label="群详情加载中" />;
-  if (!config || config.account !== account || config.group.group_id !== groupId) {
+  if (loading && !configMatches) return <Card className="min-h-52 animate-pulse" aria-label="群详情加载中" />;
+  if (!config || !configMatches) {
     return <Card role="alert">{error || '群记录不存在'}。<Link className="text-accent" to={listPath}>返回群列表</Link></Card>;
   }
 

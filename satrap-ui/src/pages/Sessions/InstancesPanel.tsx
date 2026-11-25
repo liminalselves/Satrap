@@ -264,6 +264,10 @@ export function InstancesPanel() {
 
   const hasFilter = query.trim().length > 0 || filter !== 'all';
   const coverage = metrics.sources.length > 0 || metrics.warnings.length > 0;
+  const visibleSelectedCount = useMemo(
+    () => visible.filter((session) => selected.has(session.key)).length,
+    [visible, selected],
+  );
 
   return (
     <div className="space-y-5 pb-6">
@@ -352,8 +356,8 @@ export function InstancesPanel() {
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <Button size="sm" variant="ghost" disabled={deleting || groupFilter} onClick={() => void requestBulk('empty')} className="text-red hover:text-red">删除无消息</Button>
             <Button size="sm" variant="ghost" disabled={deleting || groupFilter} onClick={() => void requestBulk('single')} className="text-red hover:text-red">删除仅 1 条</Button>
-            <Button size="sm" variant="danger" disabled={deleting || selected.size === 0} onClick={() => void requestBulk('selected')}>
-              删除所选{selected.size > 0 ? ` (${selected.size})` : ''}
+            <Button size="sm" variant="danger" disabled={deleting || visibleSelectedCount === 0} onClick={() => void requestBulk('selected')}>
+              删除所选{visibleSelectedCount > 0 ? ` (${visibleSelectedCount})` : ''}
             </Button>
           </div>
         </div>
@@ -420,10 +424,10 @@ export function InstancesPanel() {
                         key={session.key}
                         tabIndex={0}
                         onClick={() => setInspectorKey(session.key)}
-                        onKeyDown={(event) => { if (event.key === 'Enter') setInspectorKey(session.key); }}
+                        onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') setInspectorKey(session.key); }}
                         className="cursor-pointer whitespace-nowrap border-b border-line transition-colors last:border-0 hover:bg-glass-hover focus-visible:bg-glass-hover"
                       >
-                        <td className="px-3 py-2.5" onClick={(event) => event.stopPropagation()}>
+                        <td className="px-3 py-2.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
                           <input
                             type="checkbox"
                             aria-label={`选择会话实例 ${session.sessionId}`}
@@ -470,7 +474,7 @@ export function InstancesPanel() {
                         </td>
                         <td className="px-2 py-2.5"><TokenCell usage={usage} session={session} /></td>
                         <td className="px-3 py-2.5">
-                          <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
                             <IconButton label={`知识库 ${session.sessionId}`} title="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
                             <IconButton label={`会话插件参数 ${session.sessionId}`} title="会话插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
                             {canRetry && (
@@ -501,7 +505,7 @@ export function InstancesPanel() {
                     role="button"
                     tabIndex={0}
                     onClick={() => setInspectorKey(session.key)}
-                    onKeyDown={(event) => { if (event.key === 'Enter') setInspectorKey(session.key); }}
+                    onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') setInspectorKey(session.key); }}
                     className="rounded-xl border border-line bg-glass p-3 transition-colors hover:bg-glass-hover"
                   >
                     <div className="flex items-start gap-2">
@@ -510,6 +514,7 @@ export function InstancesPanel() {
                         aria-label={`选择会话实例 ${session.sessionId}`}
                         checked={selected.has(session.key)}
                         onClick={(event) => event.stopPropagation()}
+                        onKeyDown={(event) => event.stopPropagation()}
                         onChange={(event) => toggleSelected(session.key, event.target.checked)}
                         className="mt-1 h-3.5 w-3.5 flex-none accent-[rgb(var(--rgb-green))]"
                       />
@@ -530,7 +535,7 @@ export function InstancesPanel() {
                         {usage.trend.length > 1 && <Sparkline data={usage.trend} className="h-6 w-20" fill={false} />}
                         <span className="num font-mono text-[10px] text-fg-4">{usage.total !== null ? `${formatCompact(usage.total)} tok` : '暂无 token'}</span>
                       </div>
-                      <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
+                      <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
                         <IconButton label="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
                         <IconButton label="插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
                         {canRetry && <IconButton label="重试同步" size="sm" disabled={retryingKey !== null} onClick={() => void retryRuntime(session)}><RotateCcw className={cn('h-3.5 w-3.5', retryingKey === session.key && 'animate-spin-slow')} /></IconButton>}
@@ -544,7 +549,7 @@ export function InstancesPanel() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2 text-[10.5px] text-fg-4">
-              <span>共 {visible.length} 个实例 · 已选 {selected.size} 个</span>
+              <span>共 {visible.length} 个实例 · 已选 {visibleSelectedCount} 个{selected.size > visibleSelectedCount ? `（另有 ${selected.size - visibleSelectedCount} 个未在当前筛选显示）` : ''}</span>
               <span>{sessionRunning ? '热管理: 创建、删除与重试均直接作用于运行时' : '冷管理: 操作写入持久化配置, 后端启动后生效'}</span>
             </div>
           </>

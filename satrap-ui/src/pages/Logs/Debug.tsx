@@ -5,7 +5,7 @@ import {
   Loader2, MessageSquare, Plus, RefreshCw, Search, Settings2, SkipForward, User, Users, Workflow, XCircle, type LucideIcon,
 } from 'lucide-react';
 import {
-  Button, Card, EmptyState, Field, Input, Modal, PageHeader, StatusDot, Switch, Tabs, toast,
+  Button, Card, EmptyState, Field, Input, Modal, NumericInput, PageHeader, StatusDot, Switch, Tabs, toast,
 } from '@/components/kit';
 import { Select } from '@/components/ui/Select';
 import {
@@ -665,13 +665,23 @@ function AvailableContexts({ settings, saving, save }: {
   );
 }
 
+function summarizeRequestCounts(list: DebugRequest[]) {
+  return {
+    all: list.length,
+    issue: list.filter((item) => item.diagnostic_level === 'warning' || item.diagnostic_level === 'error').length,
+    running: list.filter((item) => item.status === 'running').length,
+  };
+}
+
 function Requests({ base, context }: { base: string; context: DebugContext }) {
   const [items, setItems] = useState<DebugRequest[]>([]);
   const [cursor, setCursor] = useState<string | null>();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [mountedIds, setMountedIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [baseCounts, setBaseCounts] = useState<{ all: number; issue: number; running: number } | null>(null);
   const mounted = useRef(true);
   const toggle = (id: string) => {
     setExpanded((current) => {
@@ -685,7 +695,16 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
   const [status, setStatus] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  const updateRequest = useCallback((summary: DebugRequest) => setItems((values) => values.map((item) => item.request_id === summary.request_id ? summary : item)), []);
+  const updateRequest = useCallback((summary: DebugRequest) => {
+    setItems((values) => {
+      const next = values.map((item) => item.request_id === summary.request_id ? summary : item);
+      if (status === '' || status === 'issue') setBaseCounts(summarizeRequestCounts(next));
+      return next;
+    });
+  }, [status]);
+  useEffect(() => {
+    setBaseCounts(null);
+  }, [base, context.object_key, context.context_id, from, to]);
   const query = {
     object_key: context.object_key, context_id: context.context_id, ...(status && status !== 'issue' ? { status } : {}),
     ...(from ? { from: String(new Date(from).getTime() / 1000) } : {}), ...(to ? { to: String(new Date(to).getTime() / 1000) } : {}),
@@ -699,10 +718,19 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
     setMountedIds(new Set());
     setCursor(null);
     setError('');
+    setLoading(true);
     setBusy(false);
     void debugLoggingApi.requests(base, query, controller.signal).then((page) => {
-      if (!controller.signal.aborted && current === generation.current) { setItems(page.requests); setCursor(page.has_more ? page.next_cursor : null); }
-    }).catch((reason: unknown) => { if (!controller.signal.aborted && current === generation.current) setError(errorText(reason)); });
+      if (!controller.signal.aborted && current === generation.current) {
+        setItems(page.requests);
+        setCursor(page.has_more ? page.next_cursor : null);
+        if (status === '' || status === 'issue') setBaseCounts(summarizeRequestCounts(page.requests));
+      }
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted && current === generation.current) setError(errorText(reason));
+    }).finally(() => {
+      if (!controller.signal.aborted && current === generation.current) setLoading(false);
+    });
     return () => { mounted.current = false; controller.abort(); };
   }, [base, context.object_key, context.context_id, status, from, to]);
   async function more() {
@@ -711,22 +739,30 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
     setBusy(true);
     try {
       const page = await debugLoggingApi.requests(base, { ...query, cursor });
-      if (mounted.current && current === generation.current) { setItems((values) => [...values, ...page.requests]); setCursor(page.has_more ? page.next_cursor : null); setError(''); }
+      if (mounted.current && current === generation.current) {
+        setItems((values) => {
+          const next = [...values, ...page.requests];
+          if (status === '' || status === 'issue') setBaseCounts(summarizeRequestCounts(next));
+          return next;
+        });
+        setCursor(page.has_more ? page.next_cursor : null);
+        setError('');
+      }
     } catch (reason) { if (mounted.current && current === generation.current) setError(errorText(reason)); }
     finally { if (mounted.current && current === generation.current) setBusy(false); }
   }
-  const counts = {
-    all: items.length,
-    issue: items.filter((item) => item.diagnostic_level === 'warning' || item.diagnostic_level === 'error').length,
-    running: items.filter((item) => item.status === 'running').length,
-  };
+  const counts = summarizeRequestCounts(items);
+  const fullView = status === '' || status === 'issue';
+  const allCount = fullView ? counts.all : baseCounts?.all;
+  const issueCount = fullView ? counts.issue : baseCounts?.issue;
+  const runningCount = fullView ? counts.running : baseCounts?.running;
   const shown = status === 'issue'
     ? items.filter((item) => item.diagnostic_level === 'warning' || item.diagnostic_level === 'error')
     : items;
   const statusItems = [
-    { value: '', label: '全部', count: counts.all },
-    { value: 'issue', label: '有问题', count: counts.issue },
-    { value: 'running', label: '执行中', count: counts.running },
+    { value: '', label: '全部', count: allCount },
+    { value: 'issue', label: '有问题', count: issueCount },
+    { value: 'running', label: '执行中', count: runningCount },
     ...Object.entries(statusNames)
       .filter(([value]) => value !== 'running' && value !== 'success')
       .map(([value, label]) => ({ value, label })),
@@ -759,7 +795,12 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
         </label>
       </div>
       {error && <p role="alert" className="text-sm text-error">{error}</p>}
-      {!shown.length && !error && (
+      {loading && !items.length && !error && (
+        <div className="space-y-2" role="status" aria-label="请求记录加载中">
+          {[0, 1, 2].map((index) => <div key={index} className="skeleton h-14 rounded-2xl" />)}
+        </div>
+      )}
+      {!loading && !shown.length && !error && (
         <Card padding="none"><EmptyState tint="orange" icon={<Bug className="h-6 w-6" />} title="此上下文暂无请求记录" description="新请求产生后会出现在这里" /></Card>
       )}
       <div className="stagger space-y-2">
@@ -1099,20 +1140,20 @@ function StorageModal({ open, onClose, policy, draft, saving, error, usedMb, onD
       </div>
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
         <Field label="保留天数">
-          <Input type="number" min={1} value={draft.retention_days} disabled={saving}
-            onChange={(event) => onDraft({ ...draft, retention_days: Number(event.target.value) })} />
+          <NumericInput min={1} step={1} value={draft.retention_days} disabled={saving}
+            onValueChange={(next) => { if (next !== undefined) onDraft({ ...draft, retention_days: next }); }} />
         </Field>
         <Field label="总存储目标 (MB)">
-          <Input type="number" min={1} value={draft.max_total_mb} disabled={saving}
-            onChange={(event) => onDraft({ ...draft, max_total_mb: Number(event.target.value) })} />
+          <NumericInput min={1} step={1} value={draft.max_total_mb} disabled={saving}
+            onValueChange={(next) => { if (next !== undefined) onDraft({ ...draft, max_total_mb: next }); }} />
         </Field>
         <Field label="单份正文上限 (MB)">
-          <Input type="number" min={1} value={draft.max_body_mb} disabled={saving}
-            onChange={(event) => onDraft({ ...draft, max_body_mb: Number(event.target.value) })} />
+          <NumericInput min={1} step={1} value={draft.max_body_mb} disabled={saving}
+            onValueChange={(next) => { if (next !== undefined) onDraft({ ...draft, max_body_mb: next }); }} />
         </Field>
         <Field label="单请求正文上限 (MB)">
-          <Input type="number" min={1} value={draft.max_request_mb} disabled={saving}
-            onChange={(event) => onDraft({ ...draft, max_request_mb: Number(event.target.value) })} />
+          <NumericInput min={1} step={1} value={draft.max_request_mb} disabled={saving}
+            onValueChange={(next) => { if (next !== undefined) onDraft({ ...draft, max_request_mb: next }); }} />
         </Field>
       </div>
       {error && <p role="alert" className="mt-3 break-words text-sm text-error">{error}</p>}

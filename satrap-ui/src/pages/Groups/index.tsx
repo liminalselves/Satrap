@@ -74,6 +74,7 @@ export function Groups() {
   const [showMode, setShowMode] = useState(false);
   const [modeDraft, setModeDraft] = useState<'selected' | 'all'>('selected');
   const [modeSaving, setModeSaving] = useState(false);
+  const [modeError, setModeError] = useState('');
   const [settingsApplying, setSettingsApplying] = useState(false);
   const [showApproval, setShowApproval] = useState(false);
   const [showInvitations, setShowInvitations] = useState(() => params.get('invites') === '1');
@@ -82,6 +83,7 @@ export function Groups() {
   const [approvalSaving, setApprovalSaving] = useState(false);
   const [approvalError, setApprovalError] = useState('');
   const [approvalConflict, setApprovalConflict] = useState(false);
+  const [serverChecked, setServerChecked] = useState(false);
   const [syncId, setSyncId] = useState('');
   const listRequest = useRef(0);
   const accountRequest = useRef(0);
@@ -96,7 +98,7 @@ export function Groups() {
   const approvalDirty = JSON.stringify(approvalDraft) !== approvalBaseline;
   const syncing = !!syncId || visibleListing?.sync.status === 'running';
 
-  const updateParams = useCallback((values: Record<string, string | null>) => {
+  const updateParams = useCallback((values: Record<string, string | null>, replace = false) => {
     setParams((previous) => {
       const next = new URLSearchParams(previous);
       for (const [key, value] of Object.entries(values)) {
@@ -104,7 +106,7 @@ export function Groups() {
         else next.set(key, value);
       }
       return next;
-    });
+    }, replace ? { replace: true } : undefined);
   }, [setParams]);
 
   useEffect(() => { refreshAll().catch(() => undefined); }, [refreshAll]);
@@ -121,7 +123,7 @@ export function Groups() {
       const result = await groupApi.accounts(adapterId, isRunning);
       if (request !== accountRequest.current) return;
       setAccounts(result);
-      if (!account && result.current_account) updateParams({ account: result.current_account });
+      if (!account && result.current_account) updateParams({ account: result.current_account }, true);
       setError('');
     } catch (caught) {
       if (request === accountRequest.current) setError(errorText(caught));
@@ -180,32 +182,37 @@ export function Groups() {
       const result = await groupApi.settings(adapterId, account, isRunning);
       setSettings(result);
       setModeDraft(result.mode);
+      setModeError('');
       setShowMode(true);
     } catch (caught) { setError(errorText(caught)); }
   }, [adapterId, account, isRunning]);
 
   const closeMode = useCallback(() => {
+    if (modeSaving) return;
     if (modeDraft !== settings?.mode && !confirmDiscard()) return;
+    setModeError('');
     setShowMode(false);
-  }, [modeDraft, settings]);
+  }, [modeDraft, settings, modeSaving]);
   const openApproval = useCallback(async () => {
     if (!account) return;
     try {
       const result = await groupApi.settings(adapterId, account, isRunning);
       const fresh = defaultsFrom(result);
       setSettings(result); setApprovalDraft(fresh); setApprovalBaseline(JSON.stringify(fresh));
-      setApprovalError(''); setApprovalConflict(false); setShowApproval(true);
+      setApprovalError(''); setApprovalConflict(false); setServerChecked(false); setShowApproval(true);
     } catch (caught) { setError(errorText(caught)); }
   }, [adapterId, account, isRunning]);
   const closeApproval = useCallback(() => {
+    if (approvalSaving) return;
     if (approvalDirty && !confirmDiscard()) return;
     setShowApproval(false);
-  }, [approvalDirty]);
+  }, [approvalDirty, approvalSaving]);
   useDirtyGuard((showMode && modeDraft !== settings?.mode) || (showApproval && approvalDirty));
 
   const saveMode = useCallback(async () => {
     if (!settings || !account || modeSaving) return;
     setModeSaving(true);
+    setModeError('');
     try {
       const result = await groupApi.saveSettings(adapterId, {
         expected_self_id: account, expected_revision: settings.revision,
@@ -216,7 +223,7 @@ export function Groups() {
       await loadList();
       if (result.apply_status !== 'applied') setError('配置已保存, 尚未生效; 请在平台恢复后重试应用');
       else toast.success('接入模式已保存', modeDraft === 'all' ? '以后新加入的群默认响应' : '新群默认不响应, 逐群例外保留');
-    } catch (caught) { setError(errorText(caught)); }
+    } catch (caught) { setModeError(errorText(caught)); }
     finally { setModeSaving(false); }
   }, [settings, account, modeSaving, adapterId, modeDraft, isRunning, loadList]);
 
@@ -541,10 +548,11 @@ export function Groups() {
       <Modal open={showMode} onClose={closeMode} title="群接入模式" icon={<Settings2 className="h-[18px] w-[18px]" />}
         description="逐群例外会保留; 新加入的群跟随此默认" size="md" className="tint-pink"
         footer={<>
-          <Button variant="ghost" onClick={closeMode}>取消</Button>
+          <Button variant="ghost" onClick={closeMode} disabled={modeSaving}>取消</Button>
           <Button variant="primary" loading={modeSaving} onClick={saveMode} disabled={!settings || modeDraft === settings.mode}>保存模式</Button>
         </>}>
         <div className="space-y-3">
+          {modeError && <Note tone="red" title="无法保存">{modeError}</Note>}
           {([
             ['selected', '仅所选群', '新加入的群默认不响应, 需要逐群开启或绑定 Agent。'],
             ['all', '全部群, 含以后新加入群', '以后新加入的群默认响应; 逐群关闭仍然有效。'],
@@ -568,7 +576,7 @@ export function Groups() {
       <Modal open={showApproval} onClose={closeApproval} title="平台群管理默认审批" icon={<ShieldCheck className="h-[18px] w-[18px]" />}
         description="只影响继承本账号默认值的群和以后新提交的动作; 已有待审批请求不会自动执行" size="lg" className="tint-pink"
         footer={<>
-          <Button variant="ghost" onClick={closeApproval}>取消</Button>
+          <Button variant="ghost" onClick={closeApproval} disabled={approvalSaving}>取消</Button>
           <Button variant="primary" loading={approvalSaving} onClick={saveApproval} disabled={!approvalDirty || approvalSaving || approvalConflict}>保存默认设置</Button>
         </>}>
         <div className="space-y-3">
@@ -577,36 +585,57 @@ export function Groups() {
             <Note tone="orange" title="账号设置已变化, 草稿仍保留" action={<>
               <Button size="sm" onClick={async () => {
                 if (!account) return;
-                try { setSettings(await groupApi.settings(adapterId, account, isRunning)); }
-                catch (caught) { setApprovalError(errorText(caught)); }
+                try {
+                  const latest = await groupApi.settings(adapterId, account, isRunning);
+                  setSettings(latest);
+                  setServerChecked(true);
+                  toast.info('已拉取服务器最新值', '下方各动作已标注当前服务器设置');
+                } catch (caught) { setApprovalError(errorText(caught)); }
               }}>查看服务器最新值</Button>
-              <Button size="sm" variant="ghost" onClick={() => { void navigator.clipboard?.writeText(JSON.stringify(approvalDraft, null, 2)); toast.success('草稿已复制'); }}>复制我的草稿</Button>
+              <Button size="sm" variant="ghost" onClick={() => {
+                if (!navigator.clipboard?.writeText) {
+                  toast.error('当前环境不支持自动复制剪贴板');
+                  return;
+                }
+                void navigator.clipboard.writeText(JSON.stringify(approvalDraft, null, 2))
+                  .then(() => toast.success('草稿已复制'))
+                  .catch(() => toast.error('复制失败, 请检查剪贴板权限'));
+              }}>复制我的草稿</Button>
               <Button size="sm" variant="ghost" onClick={async () => {
                 if (!account) return;
                 try {
                   const latest = await groupApi.settings(adapterId, account, isRunning);
                   const fresh = defaultsFrom(latest);
                   setSettings(latest); setApprovalDraft(fresh); setApprovalBaseline(JSON.stringify(fresh));
-                  setApprovalConflict(false); setApprovalError('');
+                  setApprovalConflict(false); setServerChecked(false); setApprovalError('');
                 } catch (caught) { setApprovalError(errorText(caught)); }
               }}>放弃草稿并重新加载</Button>
             </>}>
-              不会自动覆盖其他管理员的修改。可以复制草稿后重新合并。
+              不会自动覆盖其他管理员的修改。可以查看服务器最新值、复制草稿或放弃草稿后重新编辑。
             </Note>
           )}
           <div className="grid gap-2 sm:grid-cols-2">
-            {(settings?.approval_actions || []).map((item) => (
+            {(settings?.approval_actions || []).map((item) => {
+              const serverValue = settings?.approval_defaults?.[item.action_type];
+              const serverLabel = serverValue === 'approval_required' ? '需审批' : serverValue === 'auto_execute' ? '自动执行' : '系统默认';
+              const draftValue = approvalDraft[item.action_type] || 'inherit';
+              const differsFromServer = serverChecked && (serverValue || 'inherit') !== draftValue;
+              return (
               <label key={item.action_type} className="block rounded-xl border border-line bg-glass p-3">
                 <span className="text-[13px] font-medium text-fg">{groupActionLabels[item.action_type] || item.action_type}</span>
                 <Badge tone={item.risk === 'high' ? 'red' : 'neutral'} className="ml-1.5">{item.risk === 'high' ? '高影响' : '普通'}</Badge>
-                <span className="ml-1.5 text-[11px] text-fg-4">当前继承群 {settings?.approval_inheriting_counts?.[item.action_type] ?? 0} · 当前{approvalDraft[item.action_type] === 'approval_required' ? '需审批' : approvalDraft[item.action_type] === 'auto_execute' ? '自动执行' : '系统默认'}</span>
-                <KitSelect className="field mt-2 !h-8 !text-[12px]" value={approvalDraft[item.action_type] || 'inherit'}
+                {serverChecked && (
+                  <Badge tone={differsFromServer ? 'orange' : 'green'} className="ml-1.5">服务器: {serverLabel}</Badge>
+                )}
+                <span className="ml-1.5 text-[11px] text-fg-4">当前继承群 {settings?.approval_inheriting_counts?.[item.action_type] ?? 0} · 草稿{draftValue === 'approval_required' ? '需审批' : draftValue === 'auto_execute' ? '自动执行' : '系统默认'}</span>
+                <KitSelect className="field mt-2 !h-8 !text-[12px]" value={draftValue}
                   disabled={approvalSaving || approvalConflict}
                   onChange={(value) => setApprovalDraft((old) => ({ ...old, [item.action_type]: value as ApprovalDraft[string] }))}>
                   <option value="inherit">系统默认</option><option value="approval_required">需审批</option><option value="auto_execute">自动执行</option>
                 </KitSelect>
               </label>
-            ))}
+              );
+            })}
           </div>
           <p className="text-[11.5px] text-fg-4">{Object.values(approvalDraft).filter((value) => value !== 'inherit').length} 项显式设置 · 其余动作继承系统默认。</p>
         </div>

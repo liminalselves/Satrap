@@ -79,7 +79,11 @@ const LogRow = memo(function LogRow({ log, wrap, showTime, query, selected, onSe
       tabIndex={0}
       aria-pressed={selected}
       aria-label={`${log.level} ${source.name} ${body.slice(0, 90)}`}
-      onClick={() => onSelect(log)}
+      onClick={() => {
+        const selection = window.getSelection?.();
+        if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) return;
+        onSelect(log);
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();

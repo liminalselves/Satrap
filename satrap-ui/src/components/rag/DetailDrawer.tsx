@@ -4,6 +4,7 @@ import {
   RotateCw, ScanSearch, Search, Settings2, Star, Trash2, Upload, X,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/overlayStack';
 import { formatRelativeTime } from '@/utils/format';
 import { ragApi, ragErrorMessage, type RagContext, type UploadCapabilities } from '@/api/rag';
 import { ragJobsApi, type RagChunk } from '@/api/contracts';
@@ -26,9 +27,11 @@ const docStatusMeta: Record<DocStatus, { label: string; tone: 'green' | 'purple'
   failed: { label: '失败', tone: 'red' },
 };
 
-function DocumentsPane({ kb, docs, onDeleteDocument, onImport, context }: {
+function DocumentsPane({ kb, docs, docsLoading, docsError, onDeleteDocument, onImport, context }: {
   kb: Kb;
   docs: Doc[];
+  docsLoading?: boolean;
+  docsError?: string;
   onDeleteDocument: (doc: Doc) => void;
   onImport: () => void;
   context: RagContext;
@@ -76,7 +79,7 @@ function DocumentsPane({ kb, docs, onDeleteDocument, onImport, context }: {
   };
 
   return (
-    <div className="flex min-h-0 flex-col border-line lg:border-r">
+    <div className="flex min-h-0 flex-col border-b border-line lg:border-b-0 lg:border-r">
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
         <Tabs
           size="sm"
@@ -103,15 +106,29 @@ function DocumentsPane({ kb, docs, onDeleteDocument, onImport, context }: {
       </div>
 
       <div className="scroll min-h-0 flex-1 px-5 py-3">
-        {docs.length === 0 ? (
-          <EmptyState
-            tint="purple"
-            icon={<FileText className="h-6 w-6" />}
-            title="还没有文档"
-            description="导入 PDF、Word、Excel 或纯文本后，切片会按当前分块参数写入索引。"
-            actions={<Button variant="primary" tint="purple" icon={<Upload className="h-4 w-4" />} onClick={onImport}>上传文档</Button>}
-            className="py-10"
-          />
+        {docsError && (
+          <p role="alert" className="mb-3 flex items-start gap-2 rounded-xl border border-[rgb(var(--rgb-red)/0.26)] bg-[rgb(var(--rgb-red)/0.08)] px-3 py-2 text-[12px] leading-5 text-red">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 flex-none" />读取文档目录失败：{docsError}
+          </p>
+        )}
+        {docsLoading && docs.length === 0 ? (
+          <div className="space-y-2.5 py-2" role="status" aria-live="polite">
+            <p className="flex items-center gap-2 text-[12px] text-fg-3"><Loader2 className="h-3.5 w-3.5 animate-spin-slow text-purple" />正在读取文档目录…</p>
+            <div className="skeleton h-14 rounded-xl" />
+            <div className="skeleton h-14 rounded-xl" />
+            <div className="skeleton h-14 rounded-xl" />
+          </div>
+        ) : docs.length === 0 ? (
+          docsError ? null : (
+            <EmptyState
+              tint="purple"
+              icon={<FileText className="h-6 w-6" />}
+              title="还没有文档"
+              description="导入 PDF、Word、Excel 或纯文本后，切片会按当前分块参数写入索引。"
+              actions={<Button variant="primary" tint="purple" icon={<Upload className="h-4 w-4" />} onClick={onImport}>上传文档</Button>}
+              className="py-10"
+            />
+          )
         ) : list.length === 0 ? (
           <EmptyState tint="purple" icon={<Search className="h-6 w-6" />} title="没有匹配的文档" description="调整筛选条件或清空搜索关键字。" actions={<Button onClick={() => { setQ(''); setFilter('all'); }}>清除筛选</Button>} className="py-10" />
         ) : (
@@ -271,7 +288,7 @@ function RetrievalPane({ kb, docs, context, modelOptions, onSearch }: {
             placeholder="例如：退款申请通过后多久能到账？"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void run(); }
+              if (!isImeComposing(event) && (event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void run(); }
             }}
           />
         </Field>
@@ -409,6 +426,8 @@ function RetrievalPane({ kb, docs, context, modelOptions, onSearch }: {
 interface Props {
   kb: Kb;
   docs: Doc[];
+  docsLoading?: boolean;
+  docsError?: string;
   context: RagContext;
   capabilities: UploadCapabilities;
   modelOptions?: ModelOptions;
@@ -422,7 +441,7 @@ interface Props {
   onSearch?: () => void;
 }
 
-export function DetailDrawer({ kb, docs, context, capabilities: _capabilities, modelOptions, onClose, onImport, onEdit, onRebuild, onDelete, onDeleteDocument, onSearch }: Props) {
+export function DetailDrawer({ kb, docs, docsLoading, docsError, context, capabilities: _capabilities, modelOptions, onClose, onImport, onEdit, onRebuild, onDelete, onDeleteDocument, onSearch }: Props) {
   const indexing = kb.status === 'indexing';
   const err = kb.status === 'error';
 
@@ -479,7 +498,7 @@ export function DetailDrawer({ kb, docs, context, capabilities: _capabilities, m
         <div className="relative mt-3 flex flex-wrap items-center gap-2" onKeyDown={(event) => event.stopPropagation()}>
           <Button size="sm" variant="primary" tint="purple" icon={<Upload className="h-3.5 w-3.5" />} onClick={onImport}>上传文档</Button>
           <Button size="sm" variant="tinted" icon={<Settings2 className="h-3.5 w-3.5" />} onClick={onEdit}>编辑配置</Button>
-          <Button size="sm" variant="ghost" icon={<RotateCw className="h-3.5 w-3.5" />} onClick={onRebuild} disabled={kb.documentCount === 0 || indexing}>重建索引</Button>
+          <Button size="sm" variant="ghost" icon={<RotateCw className="h-3.5 w-3.5" />} onClick={onRebuild} disabled={indexing}>重建索引</Button>
           <Button size="sm" variant="ghost" className="ml-auto text-red hover:text-red" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={onDelete}>删除</Button>
         </div>
 
@@ -508,8 +527,8 @@ export function DetailDrawer({ kb, docs, context, capabilities: _capabilities, m
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
-        <DocumentsPane kb={kb} docs={docs} context={context} onDeleteDocument={onDeleteDocument} onImport={onImport} />
+      <div className="scroll grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] lg:overflow-hidden">
+        <DocumentsPane kb={kb} docs={docs} docsLoading={docsLoading} docsError={docsError} context={context} onDeleteDocument={onDeleteDocument} onImport={onImport} />
         <RetrievalPane kb={kb} docs={docs} context={context} modelOptions={modelOptions} onSearch={onSearch} />
       </div>
 

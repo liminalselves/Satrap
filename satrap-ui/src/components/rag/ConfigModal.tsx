@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { AlertCircle, Ban, Database, RotateCw } from 'lucide-react';
+import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { cn } from '@/utils/cn';
 import { Badge } from '@/components/kit/Badge';
 import { Button } from '@/components/kit/Button';
@@ -53,6 +54,14 @@ export function ConfigModal({ target, context, modelOptions, onClose, onSave, on
   const [touched, setTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [serverError, setServerError] = useState('');
+  const initialFormRef = useRef<string | null>(null);
+  if (initialFormRef.current === null) initialFormRef.current = JSON.stringify(form);
+  const dirty = JSON.stringify(form) !== initialFormRef.current;
+  const guardedClose = () => {
+    if (saving) return;
+    if (dirty && !confirmDiscard()) return;
+    onClose();
+  };
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm((current) => ({ ...current, [key]: value }));
   const chunkSize = Number(form.chunk_size);
@@ -110,16 +119,16 @@ export function ConfigModal({ target, context, modelOptions, onClose, onSave, on
   return (
     <Modal
       open
-      onClose={() => { if (!saving) onClose(); }}
+      onClose={guardedClose}
       title={existing ? '知识库配置' : '新建知识库'}
       description={existing ? '更新名称、导入策略与检索参数' : `当前管理范围：${context.label}`}
       icon={<Database className="h-[18px] w-[18px]" />}
       size="lg"
       className="tint-purple"
       footer={<>
-        <Button variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
+        <Button variant="ghost" disabled={saving} onClick={guardedClose}>取消</Button>
         {existing && (
-          <Button variant="tinted" icon={<RotateCw className="h-4 w-4" />} disabled={saving || !valid || existing.status === 'indexing' || existing.documentCount === 0} onClick={rebuild}>重建索引</Button>
+          <Button variant="tinted" icon={<RotateCw className="h-4 w-4" />} disabled={saving || !valid || existing.status === 'indexing'} onClick={rebuild}>重建索引</Button>
         )}
         <Button variant="primary" loading={saving} onClick={() => void save()}>保存</Button>
       </>}

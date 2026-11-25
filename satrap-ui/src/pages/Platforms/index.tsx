@@ -216,12 +216,13 @@ export function Platforms() {
     const initial = { enable: true, id: '', type: 'misskey', session_provider: 'session_class', session_type: '', session_bindings: {} as Record<string, AgentBinding>, settings: {} as Record<string, unknown> };
     const groups: GroupOverrideRow[] = [];
     const times: TimeRuleRow[] = [];
+    const initialRaw = '{}';
     setEditingPlatform(null);
     setFormData(initial);
-    setRawSettings('{}');
+    setRawSettings(initialRaw);
     setGroupDraftRows(groups);
     setTimeDraftRows(times);
-    setOpenSnapshot(JSON.stringify({ form: initial, groups, times }));
+    setOpenSnapshot(JSON.stringify({ form: initial, groups, times, raw: initialRaw }));
     setDraftRevision(revision);
     setConflict(false);
     setShowModal(true);
@@ -239,12 +240,13 @@ export function Platforms() {
     };
     const groups = toGroupRows(platform.settings?.wake_group_overrides);
     const times = toTimeRows(platform.settings?.wake_time_rules);
+    const initialRaw = JSON.stringify(Object.fromEntries(Object.entries(platform.settings).filter(([key]) => key !== 'message_archive_retention_days')), null, 2);
     setEditingPlatform(platform);
     setFormData(initial);
-    setRawSettings(JSON.stringify(Object.fromEntries(Object.entries(platform.settings).filter(([key]) => key !== 'message_archive_retention_days')), null, 2));
+    setRawSettings(initialRaw);
     setGroupDraftRows(groups);
     setTimeDraftRows(times);
-    setOpenSnapshot(JSON.stringify({ form: initial, groups, times }));
+    setOpenSnapshot(JSON.stringify({ form: initial, groups, times, raw: initialRaw }));
     setDraftRevision(revision);
     setConflict(false);
     setShowModal(true);
@@ -269,12 +271,13 @@ export function Platforms() {
     [formData.settings, groupConversion.value, timeConversion.value],
   );
 
-  // 脏状态: 表单内容与草稿行都与打开快照一致才算未修改; 关闭模态/路由切换/浏览器刷新三处拦截
-  const formDirty = showModal && JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows }) !== openSnapshot;
+  // 脏状态: 表单内容、草稿行与原始 Settings JSON 都与打开快照一致才算未修改; 关闭模态/路由切换/浏览器刷新三处拦截
+  const formDirty = showModal && JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows, raw: rawSettings }) !== openSnapshot;
   useDirtyGuard(formDirty);
   const guardedClose = useCallback(() => {
+    if (saving) return;
     if (!formDirty || confirmDiscard()) setShowModal(false);
-  }, [formDirty]);
+  }, [formDirty, saving]);
 
   const applySavedPlatform = useCallback(async (id: string, savedRevision?: string) => {
     setRetryingId(id);
@@ -584,7 +587,7 @@ export function Platforms() {
         { key: 'settings.api_token', label: 'API Token', type: 'password' },
         { key: 'settings.chat_enabled', label: 'Chat', type: 'checkbox', placeholder: '启用 Chat' },
         { key: 'settings.room_enabled', label: 'Room', type: 'checkbox', placeholder: '启用 Room' },
-        { key: 'settings.max_message_length', label: '最大消息长度', type: 'number' },
+        { key: 'settings.max_message_length', label: '最大消息长度', type: 'number', placeholder: '默认 3000', min: 1, step: 1 },
         {
           key: 'settings.misskey_default_visibility',
           label: '默认可见性',
@@ -651,7 +654,7 @@ export function Platforms() {
     'settings.api_token': formData.settings.api_token,
     'settings.chat_enabled': formData.settings.chat_enabled ?? formData.settings.misskey_enable_chat ?? true,
     'settings.room_enabled': formData.settings.room_enabled ?? false,
-    'settings.max_message_length': formData.settings.max_message_length ?? 3000,
+    'settings.max_message_length': formData.settings.max_message_length ?? '',
     'settings.misskey_default_visibility': formData.settings.misskey_default_visibility ?? 'public',
     'settings.misskey_local_only': formData.settings.misskey_local_only ?? false,
     settings_json: rawSettings,
@@ -696,7 +699,11 @@ export function Platforms() {
   };
 
   const copyDraft = () => {
-    void navigator.clipboard?.writeText(JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows }, null, 2))
+    if (!navigator.clipboard?.writeText) {
+      toast('error', '复制失败: 当前浏览器环境不支持剪贴板 API');
+      return;
+    }
+    void navigator.clipboard.writeText(JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows, raw: rawSettings }, null, 2))
       .then(() => toast('success', '草稿已复制: 可粘贴到其他窗口后合并'))
       .catch(() => toast('error', '复制失败: 浏览器未授予剪贴板权限'));
   };
@@ -1086,16 +1093,18 @@ export function Platforms() {
         </div>
       )}
 
-      <Card padding="md" className="tint-pink animate-rise">
-        <SectionHead tint="pink" title="请求阶段诊断" icon={<ListChecks className="h-4 w-4" />}
-          description="普通事件与手动请求共用近期诊断; 最新在前, 仅保留进程内记录" />
-        <RequestDiagnosticsPanel
-          adapterId={diagnosticsAdapter}
-          adapterOptions={diagnosticsAdapters}
-          onAdapterChange={setDiagnosticsAdapter}
-          refreshKey={diagnosticsRefreshKey}
-        />
-      </Card>
+      {view === 'diagnostics' && (
+        <Card padding="md" className="tint-pink animate-rise">
+          <SectionHead tint="pink" title="请求阶段诊断" icon={<ListChecks className="h-4 w-4" />}
+            description="普通事件与手动请求共用近期诊断; 最新在前, 仅保留进程内记录" />
+          <RequestDiagnosticsPanel
+            adapterId={diagnosticsAdapter}
+            adapterOptions={diagnosticsAdapters}
+            onAdapterChange={setDiagnosticsAdapter}
+            refreshKey={diagnosticsRefreshKey}
+          />
+        </Card>
+      )}
 
       <PlatformConnectionTest platform={platforms.find((item) => item.id === testingPlatformId) || null}
         revision={revision}

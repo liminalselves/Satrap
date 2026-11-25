@@ -719,7 +719,7 @@ function AgentsPage() {
           />
         </Card>
       ) : view === 'grid' ? (
-        <div key={`${tab}-${query}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div key={tab} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {visible.map((agent, index) => (
             <AgentCard
               key={agent.name}
@@ -771,7 +771,7 @@ function AgentsPage() {
                       key={agent.name}
                       tabIndex={0}
                       onClick={() => openEdit(agent)}
-                      onKeyDown={(event) => { if (event.key === 'Enter') openEdit(agent); }}
+                      onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') openEdit(agent); }}
                       className="cursor-pointer border-b border-line transition-colors last:border-0 hover:bg-glass-hover focus-visible:bg-glass-hover"
                     >
                       <td className="px-4 py-3">
@@ -810,7 +810,7 @@ function AgentsPage() {
                         </span>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
                           <IconButton label={createDisabled ? '创建会话 (需先启用配置)' : '创建会话'} title="创建会话" size="sm" disabled={createDisabled} onClick={() => openCreateSession(agent)}><Plus className="h-3.5 w-3.5" /></IconButton>
                           {agent.provider === 'edictum' && <IconButton label="管理插件" title="管理插件" size="sm" onClick={() => setPluginTarget(agent.name)}><Puzzle className="h-3.5 w-3.5" /></IconButton>}
                           <IconButton label="编辑配置" title="编辑配置" size="sm" onClick={() => openEdit(agent)}><Settings className="h-3.5 w-3.5" /></IconButton>
@@ -961,7 +961,7 @@ function AgentCard({
 
       <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
         <span className="text-[10.5px] text-fg-4">更新于 {agent.updatedAt ? relativeTime(agent.updatedAt) : '—'}</span>
-        <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
           <IconButton label={createDisabled ? '创建会话 (需先启用配置)' : '创建会话'} title="创建会话" size="sm" disabled={createDisabled} onClick={onCreate}><Plus className="h-3.5 w-3.5" /></IconButton>
           {isEdictum && <IconButton label="管理插件" title="管理插件" size="sm" onClick={onPlugins}><Puzzle className="h-3.5 w-3.5" /></IconButton>}
           <IconButton label="编辑配置" title="编辑配置" size="sm" onClick={onEdit}><Settings className="h-3.5 w-3.5" /></IconButton>
@@ -987,14 +987,23 @@ function CreateSessionModal({
   const [form, setForm] = useState({ session_id: '', adapter_id: '', llm_name: '', params: '{}', platform_id: '' });
   const [busy, setBusy] = useState(false);
   const [paramsError, setParamsError] = useState('');
+  const initializedKeyRef = useRef<string | null>(null);
+  const platformsRef = useRef(platforms);
+  platformsRef.current = platforms;
   const isEdictum = agent?.provider === 'edictum';
   const platformOptions = isEdictum && agent
     ? platforms.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name)
     : [];
 
   useEffect(() => {
-    if (!open || !agent) return;
-    const bound = platforms.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name);
+    if (!open || !agent) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    const key = `${agent.provider}:${agent.name}`;
+    if (initializedKeyRef.current === key) return;
+    initializedKeyRef.current = key;
+    const bound = platformsRef.current.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name);
     setForm({
       session_id: '',
       adapter_id: '',
@@ -1004,7 +1013,7 @@ function CreateSessionModal({
     });
     setParamsError('');
     setBusy(false);
-  }, [open, agent, platforms]);
+  }, [open, agent]);
 
   if (!agent) return null;
 

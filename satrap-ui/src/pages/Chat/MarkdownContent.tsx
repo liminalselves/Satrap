@@ -30,8 +30,22 @@ function MarkdownCodeBlock({ children, ...props }: ComponentPropsWithoutRef<'pre
   );
 }
 
+function MarkdownLink({ href, children, node: _node, ...props }: ComponentPropsWithoutRef<'a'> & { node?: unknown }) {
+  const openNewTab = typeof href === 'string' && href.trim().length > 0 && !href.startsWith('#');
+  return (
+    <a
+      href={href}
+      {...(openNewTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+      {...props}
+    >
+      {children}
+    </a>
+  );
+}
+
 const MARKDOWN_COMPONENTS = {
   pre: MarkdownCodeBlock,
+  a: MarkdownLink,
 };
 
 const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {

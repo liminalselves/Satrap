@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/utils/cn';
+import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
 
 /** 右侧检查器抽屉: 不遮挡左侧列表, Esc 关闭并归还焦点 */
 export function Drawer({ open, onClose, label, children, width = 720, className }: {
@@ -14,10 +15,30 @@ export function Drawer({ open, onClose, label, children, width = 720, className 
   useEffect(() => {
     if (!open) return;
     restoreRef.current = document.activeElement as HTMLElement;
-    requestAnimationFrame(() => panelRef.current?.focus());
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); } };
-    document.addEventListener('keydown', onKey, true);
-    return () => { document.removeEventListener('keydown', onKey, true); restoreRef.current?.focus?.(); };
+    const panel = panelRef.current;
+    requestAnimationFrame(() => (panel?.querySelector<HTMLElement>('[data-autofocus]') ?? panel)?.focus());
+    const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
+    const onTab = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !panel) return;
+      // 抽屉上方另有弹窗时让上层弹窗接管 Tab 焦点陷阱
+      const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== panel) return;
+      const els = getFocusableElements(panel);
+      if (!els.length) { e.preventDefault(); panel.focus(); return; }
+      const first = els[0];
+      const last = els[els.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener('keydown', onTab, true);
+    return () => {
+      unregisterEscape();
+      document.removeEventListener('keydown', onTab, true);
+      restoreRef.current?.focus?.();
+    };
   }, [open]);
 
   if (!open) return null;

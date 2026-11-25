@@ -208,9 +208,11 @@ export function RequestDiagnosticsPanel({
   const [polling, setPolling] = useState(false);
   const [pollNote, setPollNote] = useState('');
   const [rejectionsOnly, setRejectionsOnly] = useState(rejectionsOnlyDefault);
-  const [expanded, setExpanded] = useState<{ requestId: string; detail: RequestDiagnosticDetail | null } | null>(null);
+  const [expanded, setExpanded] = useState<{ requestId: string; detail: RequestDiagnosticDetail | null; error?: string } | null>(null);
   const rounds = useRef(0);
   const mounted = useRef(true);
+  const listSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   // 聚焦单个请求时不能叠加拒绝筛选: 正常请求会因过滤而显示为空
   useEffect(() => {
@@ -220,20 +222,21 @@ export function RequestDiagnosticsPanel({
   const stageFilter = requestId ? stage : rejectionsOnly ? REJECTION_STAGE_FILTER : stage;
 
   const load = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     try {
       const result = await backendApi.listRequestDiagnostics({ adapterId, stage: stageFilter, requestId, limit });
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== listSeqRef.current) return;
       setRecords(result.records || []);
       setStats({ capacity: result.capacity, records_total: result.records_total });
       setAvailable(result.available !== false);
       setError(result.available === false ? '调度器未运行, 近期诊断不可用' : '');
     } catch (e) {
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== listSeqRef.current) return;
       setRecords([]);
       setError('诊断查询失败, 请用刷新按钮重试: ' + (e instanceof Error ? e.message : '请求失败'));
     } finally {
-      if (mounted.current) setLoading(false);
+      if (mounted.current && seq === listSeqRef.current) setLoading(false);
     }
   }, [adapterId, limit, requestId, stageFilter]);
 
@@ -281,17 +284,19 @@ export function RequestDiagnosticsPanel({
 
   const toggleDetail = async (id: string) => {
     if (expanded?.requestId === id) {
+      detailSeqRef.current += 1;
       setExpanded(null);
       return;
     }
+    const seq = ++detailSeqRef.current;
     setExpanded({ requestId: id, detail: null });
     try {
       const detail = await backendApi.getRequestDiagnostic(id, adapterId);
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== detailSeqRef.current) return;
       setExpanded({ requestId: id, detail });
     } catch (e) {
-      if (!mounted.current) return;
-      setExpanded({ requestId: id, detail: { request_id: id, reason: e instanceof Error ? e.message : 'detail_failed' } });
+      if (!mounted.current || seq !== detailSeqRef.current) return;
+      setExpanded({ requestId: id, detail: null, error: e instanceof Error ? e.message : '明细查询失败' });
     }
   };
 
@@ -390,7 +395,9 @@ export function RequestDiagnosticsPanel({
               {summary.notes && <p className="break-all text-text-secondary">说明: {summary.notes}</p>}
               {expanded?.requestId === summary.request_id && (
                 <div className="mt-2 border-t border-glass-border pt-2">
-                  {expanded.detail ? <DetailRecords detail={expanded.detail} /> : <p className="text-xs text-text-secondary">明细查询中...</p>}
+                  {expanded.error ? (
+                    <p role="alert" className="text-xs text-error">明细查询失败：{expanded.error}</p>
+                  ) : expanded.detail ? <DetailRecords detail={expanded.detail} /> : <p className="text-xs text-text-secondary">明细查询中...</p>}
                 </div>
               )}
             </div>

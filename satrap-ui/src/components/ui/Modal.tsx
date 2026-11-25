@@ -2,6 +2,7 @@ import { useEffect, useCallback, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
 import { Button } from './Button';
 
 export interface ModalProps {
@@ -35,21 +36,28 @@ export function Modal({
   const id = idRef.current;
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   // 本 Modal 的层级, 打开时分配(后打开者更高)
   const [zIndex, setZIndex] = useState(Z_BASE);
 
   const isTop = useCallback(() => modalStack[modalStack.length - 1] === id, [id]);
 
-  // 进出栈 + 分配层级
+  // 进出栈 + 分配层级 + 注册统一 Escape 栈
   useEffect(() => {
     if (!open) return;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     modalStack.push(id);
     setZIndex(++zCounter);
     document.body.style.overflow = 'hidden';
-    const first = dialogRef.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])');
+    const first = dialogRef.current?.querySelector<HTMLElement>('[data-autofocus]')
+      ?? getFocusableElements(dialogRef.current)[0];
     (first || dialogRef.current)?.focus();
+    const unregisterEscape = registerEscapeLayer(() => {
+      if (isTop()) onCloseRef.current();
+    });
     return () => {
+      unregisterEscape();
       const idx = modalStack.indexOf(id);
       if (idx !== -1) modalStack.splice(idx, 1);
       if (modalStack.length === 0) {
@@ -58,18 +66,16 @@ export function Modal({
       }
       previousFocus?.focus();
     };
-  }, [open, id]);
+  }, [open, id, isTop]);
 
-  // Escape 仅栈顶响应
+  // Tab 焦点陷阱 (Escape 已交由全局 Escape 栈按 LIFO 处理)
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isTop()) onClose();
       if (e.key !== 'Tab' || !isTop()) return;
       const dialog = dialogRef.current;
       if (!dialog) return;
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
-        .filter((element) => element.getClientRects().length > 0);
+      const focusable = getFocusableElements(dialog);
       if (focusable.length === 0) { e.preventDefault(); dialog.focus(); return; }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
@@ -81,7 +87,7 @@ export function Modal({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose, isTop]);
+  }, [open, isTop]);
 
   if (!open) return null;
 

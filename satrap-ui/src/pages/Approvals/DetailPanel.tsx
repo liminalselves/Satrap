@@ -201,17 +201,23 @@ export interface DetailPanelProps {
   now: number;
   busy: boolean;
   output?: DecisionOutput;
+  note?: string;
+  onNoteChange?: (note: string) => void;
   onApprove: (item: UnifiedAction, note: string) => void;
   onReject: (item: UnifiedAction, note: string) => void;
   onClose?: () => void;
   onRefresh: () => void;
 }
 
-export function DetailPanel({ item, now, busy, output, onApprove, onReject, onClose, onRefresh }: DetailPanelProps) {
-  const [note, setNote] = useState('');
+export function DetailPanel({ item, now, busy, output, note: controlledNote, onNoteChange, onApprove, onReject, onClose, onRefresh }: DetailPanelProps) {
+  const [localNote, setLocalNote] = useState('');
+  const note = controlledNote ?? localNote;
+  const setNote = onNoteChange ?? setLocalNote;
   const itemKey = item ? actionKey(item) : '';
 
-  useEffect(() => { setNote(''); }, [itemKey]);
+  useEffect(() => {
+    if (onNoteChange === undefined) setLocalNote('');
+  }, [itemKey, onNoteChange]);
 
   if (!item) {
     return (

@@ -2,6 +2,7 @@ import { useRef, type KeyboardEvent } from 'react';
 import { CheckCircle2, Loader2, Wrench } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/overlayStack';
 import type { ApprovalPresentation } from '@/api/chat';
 
 export interface PendingUserInput {
@@ -133,6 +134,7 @@ export function AskUserPanel({
         disabled={submitting}
         onChange={(event) => onAnswerChange(event.target.value)}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return;
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
             onSubmit(answer);

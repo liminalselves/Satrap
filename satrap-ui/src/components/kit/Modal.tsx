@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
 import { IconButton } from './Button';
 
 export function Modal({ open, onClose, title, description, icon, children, footer, size = 'md', className }: {
@@ -18,20 +19,31 @@ export function Modal({ open, onClose, title, description, icon, children, foote
     if (!open) return;
     restoreRef.current = document.activeElement as HTMLElement;
     const panel = panelRef.current;
-    const focusable = () => Array.from(panel?.querySelectorAll<HTMLElement>('button, [href], input, textarea, [tabindex]:not([tabindex="-1"])') ?? []).filter((el) => !el.hasAttribute('disabled'));
-    requestAnimationFrame(() => (panel?.querySelector<HTMLElement>('[data-autofocus]') ?? focusable()[1] ?? panel)?.focus());
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); }
-      if (e.key !== 'Tab') return;
-      const els = focusable();
-      if (!els.length) return;
+    requestAnimationFrame(() => {
+      const els = getFocusableElements(panel);
+      (panel?.querySelector<HTMLElement>('[data-autofocus]') ?? els[1] ?? els[0] ?? panel)?.focus();
+    });
+    const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
+    const onTab = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !panel) return;
+      const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== panel) return;
+      const els = getFocusableElements(panel);
+      if (!els.length) { e.preventDefault(); panel.focus(); return; }
       const first = els[0];
       const last = els[els.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      if (e.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
     };
-    document.addEventListener('keydown', onKey, true);
-    return () => { document.removeEventListener('keydown', onKey, true); restoreRef.current?.focus?.(); };
+    document.addEventListener('keydown', onTab, true);
+    return () => {
+      unregisterEscape();
+      document.removeEventListener('keydown', onTab, true);
+      restoreRef.current?.focus?.();
+    };
   }, [open]);
 
   if (!open) return null;

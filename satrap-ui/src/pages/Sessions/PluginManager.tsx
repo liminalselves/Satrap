@@ -10,6 +10,7 @@ import { PluginConfigFields } from '@/components/common/PluginConfigFields';
 import { PluginCapabilities, PluginInteractions } from '@/components/common/PluginCapabilities';
 import { globalPluginRead } from '@/api/pluginReads';
 import { usePluginConfigOptions } from '@/hooks/usePluginConfigOptions';
+import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { errorText } from '@/utils/errorText';
 import { cn } from '@/utils/cn';
 import type {
@@ -65,6 +66,15 @@ function capabilityCountOf(plugin: EdictumAvailablePlugin): number {
   return Object.values(plugin.capabilities).reduce((count, items) => count + Object.keys(items).length, 0);
 }
 
+function serializePluginStates(map: Record<string, ManagedPluginState>): string {
+  return JSON.stringify(
+    Object.entries(map)
+      .filter(([, state]) => state.present)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, state]) => [name, state.enabled, state.config, state.capabilities]),
+  );
+}
+
 export function PluginManager({
   open,
   configName,
@@ -78,6 +88,7 @@ export function PluginManager({
 }: PluginManagerProps) {
   const [states, setStates] = useState<Record<string, ManagedPluginState>>({});
   const draftConfigName = useRef<string | null>(null);
+  const baselineRef = useRef('[]');
   const [selected, setSelected] = useState('');
   const [globalConfigs, setGlobalConfigs] = useState<Record<string, GlobalPluginConfig>>({});
   const [globalErrors, setGlobalErrors] = useState<Record<string, string>>({});
@@ -88,9 +99,18 @@ export function PluginManager({
       return;
     }
     if (!configName || configuredPlugins === undefined || draftConfigName.current === configName) return;
-    setStates(normalizeConfiguredPlugins(configuredPlugins));
+    const normalized = normalizeConfiguredPlugins(configuredPlugins);
+    setStates(normalized);
+    baselineRef.current = serializePluginStates(normalized);
     draftConfigName.current = configName; // 同一次编辑期间的后台刷新不能覆盖草稿
   }, [configName, configuredPlugins, open]);
+
+  const dirty = open && serializePluginStates(states) !== baselineRef.current;
+  const guardedClose = () => {
+    if (saving) return;
+    if (dirty && !confirmDiscard()) return;
+    onClose();
+  };
 
   const pluginMap = useMemo(
     () => Object.fromEntries(availablePlugins.map((plugin) => [plugin.name, plugin])),
@@ -245,7 +265,7 @@ export function PluginManager({
   return (
     <Modal
       open={open}
-      onClose={() => { if (!saving) onClose(); }}
+      onClose={guardedClose}
       title={configName ? `管理 Edictum 插件: ${configName}` : '管理 Edictum 插件'}
       description="插件配置属于当前命名会话; 保存后运行时会同步能力变化到活跃会话."
       icon={<Puzzle className="h-[18px] w-[18px]" />}
@@ -253,7 +273,7 @@ export function PluginManager({
       className="tint-teal"
       footer={<>
         <span role={saving ? 'status' : undefined} className="mr-auto text-xs text-fg-3">{saving && (progress || '正在同步插件配置…')}</span>
-        <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
+        <Button variant="ghost" onClick={guardedClose} disabled={saving}>取消</Button>
         <Button variant="tinted" tint="teal" loading={saving} onClick={() => void submit()}>
           {saving ? '保存中…' : '保存插件配置'}
         </Button>

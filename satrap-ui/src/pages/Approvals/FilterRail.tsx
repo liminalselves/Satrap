@@ -5,6 +5,7 @@ import {
   SlidersHorizontal, Wrench, XCircle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/overlayStack';
 import { Badge, Button, Field, Input, Select, StatusDot, type SelectOption } from '@/components/kit';
 import { sourceIcons } from './bits';
 import {
@@ -219,7 +220,7 @@ export function FilterRail({
             <Input
               value={targetDraft}
               onChange={(event) => setTargetDraft(event.target.value)}
-              onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); apply(); } }}
+              onKeyDown={(event) => { if (!isImeComposing(event) && event.key === 'Enter') { event.preventDefault(); apply(); } }}
               placeholder="群号、用户 ID 或昵称"
               aria-label="审批目标"
             />
@@ -228,7 +229,7 @@ export function FilterRail({
             <Input
               value={actionDraft}
               onChange={(event) => setActionDraft(event.target.value)}
-              onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); apply(); } }}
+              onKeyDown={(event) => { if (!isImeComposing(event) && event.key === 'Enter') { event.preventDefault(); apply(); } }}
               placeholder="例如 act-882301-ban-01"
               aria-label="审批动作 ID"
               className="font-mono !text-[12px]"

@@ -116,7 +116,7 @@ async function loadPluginDefaults(meta: FlowTypeMetadata): Promise<PluginDefault
   return out;
 }
 
-function Editor({ name, creating, loaded, reload }: { name: string; creating: boolean; loaded: Loaded; reload: () => Promise<void> }) {
+function Editor({ name, creating, loaded, reload, onCreated }: { name: string; creating: boolean; loaded: Loaded; reload: () => Promise<void>; onCreated: (config: EdictumSessionConfig) => void }) {
   const navigate = useNavigate();
   const [search] = useSearchParams();
   const { theme } = useTheme();
@@ -475,14 +475,18 @@ function Editor({ name, creating, loaded, reload }: { name: string; creating: bo
       // 应用期间的重渲染会按 creating 重新算脏状态, 导航前再清一次, 不触发离开确认
       dirtyRef.current = false;
       if (!stay && applied) navigate(`/agents?edictum=${encodeURIComponent(name)}`);
-      else if (creating) navigate(`/agents/${encodeURIComponent(name)}/flow`, { replace: true });
+      else if (creating) {
+        // 原地切换为已创建态再改写 URL, 避免去掉 ?create=1 触发外层重拉并卸载整棵画布
+        onCreated(config);
+        navigate(`/agents/${encodeURIComponent(name)}/flow`, { replace: true });
+      }
     } catch (error) {
       if (error instanceof RevisionConflictError) setConflict(error);
       else toast.error('保存失败', errorText(error));
     } finally {
       setSaving(false);
     }
-  }, [acceptEdictumConfig, application, askConfirm, creating, isRunning, loaded.config, name, navigate, revision, saving, search, types, validateNow]);
+  }, [acceptEdictumConfig, application, askConfirm, creating, isRunning, loaded.config, name, navigate, onCreated, revision, saving, search, types, validateNow]);
 
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -587,9 +591,9 @@ function Editor({ name, creating, loaded, reload }: { name: string; creating: bo
               onEdgesDelete={() => setSelectedEdge(null)}
               onNodeDragStart={() => record()}
               onConnect={onConnect} onConnectStart={onConnectStart} onConnectEnd={() => setConnecting(null)} isValidConnection={isValidConnection}
-              onNodeClick={(_, node) => { setSelected(node.id); setSelectedEdge(null); setFocusField(null); }}
-              onPaneClick={() => { setSelected(null); setSelectedEdge(null); }}
-              onEdgeClick={(_, edge) => { setSelectedEdge(edge.id); setSelected(null); }}
+              onNodeClick={(_, node) => { setSelected(node.id); setSelectedEdge(null); setFocusField(null); setEditLabel(0); }}
+              onPaneClick={() => { setSelected(null); setSelectedEdge(null); setEditLabel(0); }}
+              onEdgeClick={(_, edge) => { setSelectedEdge(edge.id); setSelected(null); setEditLabel(0); }}
               onEdgeDoubleClick={(_, edge) => { setSelectedEdge(edge.id); setSelected(null); setEditLabel((value) => value + 1); }}
               onMoveEnd={onMoveEnd}
               deleteKeyCode={['Delete', 'Backspace']}
@@ -714,6 +718,7 @@ export function FlowEditor() {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState('');
   const [generation, setGeneration] = useState(0);
+  const skipNextLoadRef = useRef(false);
 
   const load = useCallback(async () => {
     setError('');
@@ -739,7 +744,18 @@ export function FlowEditor() {
     }
   }, [name, wantsCreate]);
 
-  useEffect(() => { void load(); }, [load]);
+  const handleCreated = useCallback((config: EdictumSessionConfig) => {
+    skipNextLoadRef.current = true;
+    setLoaded((current) => (current ? { ...current, config } : current));
+  }, []);
+
+  useEffect(() => {
+    if (skipNextLoadRef.current) {
+      skipNextLoadRef.current = false;
+      return;
+    }
+    void load();
+  }, [load]);
 
   if (error) {
     return (
@@ -752,7 +768,7 @@ export function FlowEditor() {
   if (!loaded) return <Skeleton className="h-[calc(100vh-7.5rem)] w-full rounded-2xl" />;
   return (
     <ReactFlowProvider key={generation}>
-      <Editor name={name} creating={!loaded.config} loaded={loaded} reload={load} />
+      <Editor name={name} creating={!loaded.config} loaded={loaded} reload={load} onCreated={handleCreated} />
     </ReactFlowProvider>
   );
 }

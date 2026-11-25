@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import {
   GROUP_OVERRIDE_FIELDS,
@@ -9,6 +10,7 @@ import {
   newTimeRow,
 } from '@/utils/wakeOverrides';
 import type { GroupOverrideRow, OverrideFieldDef, OverrideState, RowIssue, TimeRuleRow } from '@/utils/wakeOverrides';
+import { NumericInput } from '@/components/kit/Field';
 import { Select as KitSelect } from '@/components/kit/Select';
 
 // 受控编辑器: 行草稿由平台编辑表单持有, 组件不再保存本地副本, 也不用父 value 的每次变化覆盖行。
@@ -42,9 +44,31 @@ function FieldRow({
   override: Record<string, unknown>;
   onApply: (next: Record<string, unknown>) => void;
 }) {
-  const state = fieldState(override, def);
+  const derivedState = fieldState(override, def);
   const value = fieldValue(override, def);
+  // 编辑态锁: 词表/含 offValue 的数字字段在切到「显式值」或键入中间态 (0 / 空行 / 换行) 时不提前卸载输入框
+  const [editingValue, setEditingValue] = useState(false);
+  const [linesDraft, setLinesDraft] = useState<string | null>(null);
+  const state: OverrideState = editingValue ? 'value' : derivedState;
   const states = def.offValue === undefined ? STATE_OPTIONS.filter((item) => item.value !== 'off') : STATE_OPTIONS;
+
+  const handleStateChange = (nextState: OverrideState) => {
+    if (nextState !== 'value') {
+      setEditingValue(false);
+      setLinesDraft(null);
+      onApply(applyField(override, def, nextState));
+      return;
+    }
+    if (def.kind === 'lines') {
+      const existing = Array.isArray(override[def.key]) ? (override[def.key] as string[]) : [];
+      setEditingValue(true);
+      setLinesDraft(existing.join('\n'));
+      return;
+    }
+    setEditingValue(false);
+    onApply(applyField(override, def, 'value'));
+  };
+
   return (
     <div className="flex items-center gap-2 py-1">
       <span className="w-32 shrink-0 text-xs text-text-secondary" title={def.key}>{def.label}</span>
@@ -52,7 +76,7 @@ function FieldRow({
         aria-label={`${def.label}状态`}
         className="field w-28 shrink-0 text-xs"
         value={state}
-        onChange={(value) => onApply(applyField(override, def, value as OverrideState))}
+        onChange={(next) => handleStateChange(next as OverrideState)}
       >
         {states.map((item) => (
           <option key={item.value} value={item.value}>
@@ -61,16 +85,20 @@ function FieldRow({
         ))}
       </KitSelect>
       {state === 'value' && def.kind === 'number' && (
-        <input
+        <NumericInput
+          unstyled
           aria-label={`${def.label}值`}
-          type="number"
           step={def.integer ? 1 : 'any'}
           min={def.min}
           max={def.max}
           className="glass-input w-24 text-xs"
           value={typeof value === 'number' ? value : ''}
           placeholder={def.placeholder}
-          onChange={(event) => onApply(applyField(override, def, 'value', event.target.value === '' ? undefined : Number(event.target.value)))}
+          onFocus={() => setEditingValue(true)}
+          onValueChange={(next) => {
+            if (next !== undefined) onApply(applyField(override, def, 'value', next));
+          }}
+          onBlur={() => setEditingValue(false)}
         />
       )}
       {state === 'value' && def.kind === 'select' && (
@@ -90,9 +118,30 @@ function FieldRow({
           aria-label={`${def.label}值`}
           rows={2}
           className="glass-input w-full font-mono text-xs resize-none"
-          value={Array.isArray(value) ? value.join('\n') : ''}
+          value={linesDraft ?? (Array.isArray(value) ? value.join('\n') : '')}
           placeholder={def.placeholder}
-          onChange={(event) => onApply(applyField(override, def, 'value', event.target.value.split('\n').map((line) => line.trim()).filter(Boolean)))}
+          onFocus={() => {
+            setEditingValue(true);
+            if (linesDraft === null) setLinesDraft(Array.isArray(value) ? value.join('\n') : '');
+          }}
+          onChange={(event) => {
+            const raw = event.target.value;
+            setLinesDraft(raw);
+            const parsed = raw.split('\n').map((line) => line.trim()).filter(Boolean);
+            if (parsed.length > 0) {
+              onApply(applyField(override, def, 'value', parsed));
+            }
+          }}
+          onBlur={(event) => {
+            const parsed = event.target.value.split('\n').map((line) => line.trim()).filter(Boolean);
+            setLinesDraft(null);
+            setEditingValue(false);
+            if (parsed.length > 0) {
+              onApply(applyField(override, def, 'value', parsed));
+            } else if (def.key in override) {
+              onApply(applyField(override, def, 'off'));
+            }
+          }}
         />
       )}
       {state === 'value' && def.kind === 'bool' && <span className="text-xs text-text-secondary">开启</span>}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/utils/cn';
+import { registerEscapeLayer } from '@/utils/overlayStack';
 
 /**
  * 知识库详情抽屉。
@@ -20,17 +21,9 @@ export function Drawer({ open, onClose, label, children, width = 720, className 
   useEffect(() => {
     if (!open) return;
     restoreRef.current = document.activeElement as HTMLElement;
-    requestAnimationFrame(() => panelRef.current?.focus());
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      // 更高层弹窗打开时由它自己处理 Esc, 避免把底层抽屉一起关掉
-      const panels = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'));
-      if (panels[panels.length - 1] !== panelRef.current) return;
-      e.stopPropagation();
-      onCloseRef.current();
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => { document.removeEventListener('keydown', onKey, true); restoreRef.current?.focus?.(); };
+    requestAnimationFrame(() => (panelRef.current?.querySelector<HTMLElement>('[data-autofocus]') ?? panelRef.current)?.focus());
+    const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
+    return () => { unregisterEscape(); restoreRef.current?.focus?.(); };
   }, [open]);
 
   if (!open) return null;

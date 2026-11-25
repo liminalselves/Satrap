@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useRef, useState, useCallback, useLayoutEffect, 
 import { createPortal } from 'react-dom';
 import { ChevronDown, Check } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isTriggerClippedByScrollParent, registerEscapeLayer } from '@/utils/overlayStack';
 import { useGlassReflect } from '@/hooks/useGlassReflect';
 
 export interface SelectOption {
@@ -83,18 +84,26 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
       if (open) updatePos();
     }, [open, updatePos]);
 
-    // 滚动 / 缩放时重定位
+    // 滚动 / 缩放时重定位; 触发器滑出滚动祖先或视口时自动收起
     useEffect(() => {
       if (!open) return;
-      window.addEventListener('scroll', updatePos, true);
+      const onScroll = (event: Event) => {
+        if (event.target instanceof Node && listElementRef.current?.contains(event.target)) return;
+        if (triggerRef.current && isTriggerClippedByScrollParent(triggerRef.current)) {
+          close();
+          return;
+        }
+        updatePos();
+      };
+      window.addEventListener('scroll', onScroll, true);
       window.addEventListener('resize', updatePos);
       return () => {
-        window.removeEventListener('scroll', updatePos, true);
+        window.removeEventListener('scroll', onScroll, true);
         window.removeEventListener('resize', updatePos);
       };
-    }, [open, updatePos]);
+    }, [open, updatePos, close]);
 
-    // 点击外部 / Escape 关闭
+    // 点击外部 / Escape 关闭 (经全局 Escape 栈处理, 不串关外层弹窗)
     useEffect(() => {
       if (!open) return;
       const onDocClick = (e: MouseEvent) => {
@@ -103,14 +112,14 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
         if (listElementRef.current?.contains(target)) return;
         close();
       };
-      const onEsc = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') close();
-      };
+      const unregisterEscape = registerEscapeLayer(() => {
+        close();
+        triggerRef.current?.focus();
+      });
       document.addEventListener('mousedown', onDocClick);
-      document.addEventListener('keydown', onEsc);
       return () => {
+        unregisterEscape();
         document.removeEventListener('mousedown', onDocClick);
-        document.removeEventListener('keydown', onEsc);
       };
     }, [open, close]);
 
