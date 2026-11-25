@@ -15,6 +15,7 @@ import { toast } from '@/components/kit/Toast';
 import { useBackendStore } from '@/stores/useBackendStore';
 import { useShallow } from 'zustand/react/shallow';
 import { confirmDiscard, useDirtyGuard } from '@/hooks/useDirtyGuard';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { errorText } from '@/utils/errorText';
 import { formatRelativeTime, formatTime } from '@/utils/format';
 import { groupActionLabels } from './groupActionLabels';
@@ -593,11 +594,7 @@ export function Groups() {
                 } catch (caught) { setApprovalError(errorText(caught)); }
               }}>查看服务器最新值</Button>
               <Button size="sm" variant="ghost" onClick={() => {
-                if (!navigator.clipboard?.writeText) {
-                  toast.error('当前环境不支持自动复制剪贴板');
-                  return;
-                }
-                void navigator.clipboard.writeText(JSON.stringify(approvalDraft, null, 2))
+                void copyTextToClipboard(JSON.stringify(approvalDraft, null, 2))
                   .then(() => toast.success('草稿已复制'))
                   .catch(() => toast.error('复制失败, 请检查剪贴板权限'));
               }}>复制我的草稿</Button>

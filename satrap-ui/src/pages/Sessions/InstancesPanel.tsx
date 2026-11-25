@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle, ArrowLeft, BookOpen, Boxes, ChevronRight, Clock, MessageSquare, RefreshCw, RotateCcw,
@@ -89,21 +89,32 @@ export function InstancesPanel() {
 
   const metrics = useSessionMetrics(true);
   const views = useMemo(() => sessions.map(normalizeSession), [sessions]);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const fetchSessions = useCallback(async () => {
+  const fetchSessions = useCallback(async (): Promise<{ ok: true } | { ok: false; error: string }> => {
     try {
       const result = await sessionApi.listRuntime(sessionRunning);
       const next = (result.sessions || []).filter((session) => !PLATFORM_SESSION_EXCLUDED_IDS.has(session.platform_id));
+      if (!mountedRef.current) return { ok: false, error: '页面已关闭' };
       setSessions(next);
       setLoadError('');
       const available = new Set(next.map(runtimeKey));
       setSelected((current) => new Set(Array.from(current).filter((key) => available.has(key))));
       setInspectorKey((current) => (current && available.has(current) ? current : null));
+      return { ok: true };
     } catch (error) {
-      setSessions([]);
-      setLoadError(errorMessage(error));
+      const message = errorMessage(error);
+      if (mountedRef.current) {
+        setSessions([]);
+        setLoadError(message);
+      }
+      return { ok: false, error: message };
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [sessionRunning]);
 
@@ -166,11 +177,18 @@ export function InstancesPanel() {
   const totalTokens = knownTotals.length > 0 ? knownTotals.reduce((sum, value) => sum + value, 0) : null;
 
   const refresh = () => {
+    if (refreshing) return;
     setRefreshing(true);
-    void fetchSessions().then(() => {
-      setRefreshing(false);
-      setLastRefresh(new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
-      toast.success('会话实例已刷新', '运行时快照与消息计数已同步');
+    void fetchSessions().then((result) => {
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        setLastRefresh(new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
+        toast.success('会话实例已刷新', '运行时快照与消息计数已同步');
+      } else {
+        toast.error('刷新会话实例失败', result.error);
+      }
+    }).finally(() => {
+      if (mountedRef.current) setRefreshing(false);
     });
   };
 

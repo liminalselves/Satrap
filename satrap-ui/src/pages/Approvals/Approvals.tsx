@@ -114,7 +114,7 @@ export function Approvals() {
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
   const scheduledRef = useRef<ScheduledDecision | null>(null);
-  const reloadRef = useRef<((signal?: AbortSignal, mode?: 'load' | 'refresh' | 'quiet') => Promise<void>) | null>(null);
+  const reloadRef = useRef<((signal?: AbortSignal, mode?: 'load' | 'refresh' | 'quiet') => Promise<boolean>) | null>(null);
   const loadCountRef = useRef(0);
   const refreshCountRef = useRef(0);
   const queryTimer = useRef<number | null>(null);
@@ -138,10 +138,10 @@ export function Approvals() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const reload = useCallback(async (signal?: AbortSignal, mode: 'load' | 'refresh' | 'quiet' = 'load') => {
-    if (!isRunning) return;
+  const reload = useCallback(async (signal?: AbortSignal, mode: 'load' | 'refresh' | 'quiet' = 'load'): Promise<boolean> => {
+    if (!isRunning) return false;
     // 5 秒撤销窗口或审批提交中跳过静默轮询, 避免把乐观状态覆写回待处理并重新解锁按钮
-    if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return;
+    if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return false;
     const current = ++request.current;
     if (mode === 'load') {
       loadCountRef.current += 1;
@@ -171,17 +171,21 @@ export function Approvals() {
           platform_id: platform || undefined, account,
         }, signal),
       ]);
-      if (current !== request.current || signal?.aborted || !mountedRef.current) return;
-      if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return;
+      if (current !== request.current || signal?.aborted || !mountedRef.current) return false;
+      if (mode === 'quiet' && (scheduledRef.current || busyRef.current)) return false;
       if (list.status === 'rejected') throw list.reason;
       setCatalog(list.value);
-      const presentKeys = new Set(list.value.items.map(actionKey));
+      const actionableKeys = new Set(
+        list.value.items
+          .filter((item) => item.state === 'pending' || item.state === 'ready')
+          .map(actionKey),
+      );
       setSelected((previous) => {
         if (previous.size === 0) return previous;
         let changed = false;
         const next = new Set<string>();
         previous.forEach((key) => {
-          if (presentKeys.has(key)) next.add(key);
+          if (actionableKeys.has(key)) next.add(key);
           else changed = true;
         });
         return changed ? next : previous;
@@ -195,8 +199,10 @@ export function Approvals() {
       }
       setError('');
       setLastSync(Date.now());
+      return true;
     } catch (caught) {
       if (current === request.current && !signal?.aborted && mountedRef.current) setError(errorText(caught));
+      return false;
     } finally {
       // 按模式独立计数归零, 避免后台 quiet 轮询递增 request.current 后把 fetching / syncing 永久卡在 true
       if (mode === 'load') {
@@ -393,7 +399,7 @@ export function Approvals() {
   const toggleSelect = useCallback((item: UnifiedAction) => {
     if (!isActionable(item, now)) return;
     const key = actionKey(item);
-    if (!selected.has(key) && selected.size >= MAX_BATCH) {
+    if (!selected.has(key) && selectedActionable >= MAX_BATCH) {
       toast.warning('每批最多 20 项审批', '请先提交或取消部分选择');
       return;
     }
@@ -403,14 +409,12 @@ export function Approvals() {
       else next.add(key);
       return next;
     });
-  }, [now, selected]);
+  }, [now, selected, selectedActionable]);
   const selectAll = (checked: boolean) => {
     const keys = pageItems.filter((item) => isActionable(item, now)).map(actionKey);
-    if (checked) {
-      const room = Math.max(0, MAX_BATCH - selected.size);
-      if (keys.filter((key) => !selected.has(key)).length > room) {
-        toast.warning('每批最多 20 项审批', '已选择前 20 项可处理记录');
-      }
+    const room = Math.max(0, MAX_BATCH - selectedActionable);
+    if (checked && keys.filter((key) => !selected.has(key)).length > room) {
+      toast.warning('每批最多 20 项审批', '已选择前 20 项可处理记录');
     }
     setSelected((previous) => {
       const next = new Set(previous);
@@ -418,9 +422,11 @@ export function Approvals() {
         keys.forEach((key) => next.delete(key));
         return next;
       }
+      let added = 0;
       keys.forEach((key) => {
-        if (next.size >= MAX_BATCH) return;
+        if (next.has(key) || added >= room) return;
         next.add(key);
+        added += 1;
       });
       return next;
     });
@@ -658,8 +664,8 @@ export function Approvals() {
 
   const refresh = async () => {
     if (!isRunning || loading || syncing) return;
-    await reload(undefined, 'refresh');
-    toast.info('审批已刷新', '已按当前筛选范围重新读取');
+    const ok = await reload(undefined, 'refresh');
+    if (ok) toast.info('审批已刷新', '已按当前筛选范围重新读取');
   };
 
   const togglePolling = () => {
@@ -936,7 +942,7 @@ export function Approvals() {
         title={undo?.title ?? ''}
         description={undo?.description ?? ''}
         duration={UNDO_MS}
-        raised={selected.size > 0}
+        raised={selectedItems.length > 0}
         onUndo={undoDecision}
         onDismiss={dismissUndo}
       />

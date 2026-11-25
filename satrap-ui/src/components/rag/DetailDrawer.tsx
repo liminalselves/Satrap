@@ -4,6 +4,7 @@ import {
   RotateCw, ScanSearch, Search, Settings2, Star, Trash2, Upload, X,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { isImeComposing } from '@/utils/overlayStack';
 import { formatRelativeTime } from '@/utils/format';
 import { ragApi, ragErrorMessage, type RagContext, type UploadCapabilities } from '@/api/rag';
@@ -274,8 +275,9 @@ function RetrievalPane({ kb, docs, context, modelOptions, onSearch }: {
 
   const copy = () => {
     if (!result) return;
-    void navigator.clipboard?.writeText(JSON.stringify(result, null, 2));
-    toast.success('检索结果已复制', 'JSON 格式');
+    void copyTextToClipboard(JSON.stringify(result, null, 2))
+      .then(() => toast.success('检索结果已复制', 'JSON 格式'))
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   return (
@@ -536,7 +538,11 @@ export function DetailDrawer({ kb, docs, docsLoading, docsError, context, capabi
         <span>知识库 ID <span className="font-mono">{kb.id}</span></span>
         <button
           type="button"
-          onClick={() => { void navigator.clipboard?.writeText(kb.id); toast.success('已复制知识库 ID'); }}
+          onClick={() => {
+            void copyTextToClipboard(kb.id)
+              .then(() => toast.success('已复制知识库 ID'))
+              .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
+          }}
           className="flex items-center gap-1 hover:text-fg"
         >
           <Copy className="h-3 w-3" />复制 ID

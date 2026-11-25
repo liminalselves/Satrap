@@ -29,20 +29,40 @@ export function GroupActions() {
   const [actions, setActions] = useState<GroupAction[]>([]);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
   const request = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const actionRead = useMemo(() => new VersionedConfigRead([], (signal) =>
     groupApi.actions(adapterId, groupId, account, state, page, signal), getApiBaseUrl), [adapterId, groupId, account, state, page]);
   const currentRead = useRef(actionRead);
   currentRead.current = actionRead;
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (!isRunning || actionRead !== currentRead.current) return;
+  const refresh = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    if (!isRunning || actionRead !== currentRead.current) return false;
     const current = ++request.current;
     try {
       const result = await actionRead.read({ signal });
-      if (current !== request.current || signal?.aborted) return;
+      if (current !== request.current || signal?.aborted || !mountedRef.current) return false;
       setActions(result.items); setTotal(result.total); setError('');
-    } catch (caught) { if (current === request.current && !signal?.aborted) setError(errorText(caught)); }
+      return true;
+    } catch (caught) {
+      if (current === request.current && !signal?.aborted && mountedRef.current) setError(errorText(caught));
+      return false;
+    }
   }, [actionRead, isRunning]);
+  const handleRefresh = async () => {
+    if (!isRunning || refreshing) return;
+    setRefreshing(true);
+    try {
+      const ok = await refresh();
+      if (ok && mountedRef.current) toast.success('动作记录已刷新');
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
+  };
   useEffect(() => {
     const controller = new AbortController();
     void refresh(controller.signal);
@@ -74,7 +94,7 @@ export function GroupActions() {
             onChange={(value) => { setState(value); setPage(1); }}>
             {stateOptions.map((value) => <option key={value} value={value}>{actionStateLabels[value] || value}</option>)}
           </KitSelect>
-          <Button size="sm" variant="ghost" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => { void refresh(); toast.success('动作记录已刷新'); }} disabled={!isRunning}>刷新</Button>
+          <Button size="sm" variant="ghost" icon={<RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin-slow' : ''}`} />} onClick={() => void handleRefresh()} disabled={!isRunning || refreshing}>刷新</Button>
           <span className="text-[11.5px] text-fg-4">共 {total} 条</span>
         </div>
       </div>

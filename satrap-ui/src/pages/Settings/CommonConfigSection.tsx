@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Copy, FileText, RefreshCw, Save, Server, Wand2 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, Field, IconButton, Input, NumericInput, Skeleton, toast } from '@/components/kit';
 import { Banner, ConfirmDialog, SectionCard } from './shared';
 import { initialCommonConfig, type CommonConfig } from './types';
@@ -114,7 +115,11 @@ export function CommonConfigSection(props: Props) {
         <span className="flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
           <FileText className="h-3.5 w-3.5 flex-none" />
           <code className="truncate font-mono text-[11.5px] text-fg-2" title={path || undefined}>{path || '尚未读取配置路径'}</code>
-          {path && <IconButton label="复制配置文件路径" size="sm" className="!h-6 !w-6" onClick={() => { void navigator.clipboard?.writeText(path); toast.success('路径已复制'); }}>
+          {path && <IconButton label="复制配置文件路径" size="sm" className="!h-6 !w-6" onClick={() => {
+            void copyTextToClipboard(path)
+              .then(() => toast.success('路径已复制'))
+              .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
+          }}>
             <Copy className="h-3 w-3" />
           </IconButton>}
         </span>

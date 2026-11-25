@@ -8,6 +8,7 @@ import {
   Search, Shield, ShieldCheck, Trash2, UserCheck, UserMinus, UserPlus,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, Card, EmptyState, Field, Input, Modal, NumericInput, PageHeader, Textarea } from '@/components/kit';
 import { toast } from '@/components/ui/Toast';
 import { friendApi, type Friend, type FriendRequest, type FriendAction, type FriendInfo, type RequestPolicy } from '@/api/friends';
@@ -608,11 +609,9 @@ export function Friends() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => {
-                if (!navigator.clipboard?.writeText) {
-                  toast('error', '当前环境不支持自动复制');
-                  return;
-                }
-                void navigator.clipboard.writeText(selected.friend.user_id).then(() => toast('success', 'ID 已复制')).catch(() => toast('error', '复制失败'));
+                void copyTextToClipboard(selected.friend.user_id)
+                  .then(() => toast('success', 'ID 已复制'))
+                  .catch(() => toast('error', '复制失败: 浏览器未授予剪贴板权限'));
               }}>复制 ID</Button>
               {protectedIds.includes(selected.friend.user_id) && <Badge tone="orange" dot>受保护, 不允许删除</Badge>}
             </div>

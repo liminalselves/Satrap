@@ -3,6 +3,7 @@ import {
   AlertCircle, AlertTriangle, Check, Copy, FileCode2, FileText, GitCompare, RefreshCw, Save, Undo2,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { isImeComposing } from '@/utils/overlayStack';
 import { Badge, Button, IconButton, Modal, toast, type Tone } from '@/components/kit';
 import { settingsApi, type YamlIssue } from '@/api/contracts';
@@ -334,11 +335,23 @@ export function RawConfigSection({
     toast.success('已载入磁盘上的已保存版本');
   };
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
   const copy = () => {
-    void navigator.clipboard?.writeText(draft);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-    toast.success('配置内容已复制');
+    void copyTextToClipboard(draft)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1600);
+        toast.success('配置内容已复制');
+      })
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   const saveClick = () => {

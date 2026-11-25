@@ -9,9 +9,11 @@ import { groupApi, type GroupAction } from '@/api/groups';
 import { Card } from '@/components/kit/Card';
 import { Badge } from '@/components/kit/Badge';
 import { Button } from '@/components/kit/Button';
+import { toast } from '@/components/kit/Toast';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { useGroupContext } from './GroupLayout';
 import { groupActionLabels } from './groupActionLabels';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { errorText } from '@/utils/errorText';
 import { FieldBlock, Note, SectionHead, capabilityLabels, approvalLabels } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -129,7 +131,11 @@ export function GroupManage() {
     {approvalError && <Note tone="red" title="无法保存审批设置">{approvalError}</Note>}
     {approvalConflict && <Note tone="orange" title="审批设置已变化, 草稿仍保留" action={<div className="flex flex-wrap gap-1.5">
       <Button size="sm" onClick={async () => { await reload(); setApprovalConflict(false); }}>查看服务器最新值</Button>
-      <Button size="sm" variant="ghost" onClick={() => { void navigator.clipboard?.writeText(JSON.stringify(approvalDraft, null, 2)); }}>复制我的草稿</Button>
+      <Button size="sm" variant="ghost" onClick={() => {
+        void copyTextToClipboard(JSON.stringify(approvalDraft, null, 2))
+          .then(() => toast.success('草稿已复制'))
+          .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
+      }}>复制我的草稿</Button>
       <Button size="sm" variant="ghost" onClick={async () => {
         const fresh = approvalFrom(config.explicit.approval);
         setApprovalDraft(fresh); setApprovalBaseline(JSON.stringify(fresh)); setApprovalConflict(false);

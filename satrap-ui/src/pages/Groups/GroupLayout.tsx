@@ -76,16 +76,18 @@ export function GroupLayout() {
   const configMatches = Boolean(config && config.account === account && config.group.group_id === groupId);
   const listPath = `/platforms/${encodeURIComponent(adapterId)}/groups?account=${encodeURIComponent(account)}`;
 
-  const reload = useCallback(async (signal?: AbortSignal) => {
-    if (!account || configRead !== currentRead.current) return;
+  const reload = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    if (!account || configRead !== currentRead.current) return false;
     const current = ++request.current;
     try {
       const result = await configRead.read({ signal });
-      if (current !== request.current || signal?.aborted) return;
+      if (current !== request.current || signal?.aborted) return false;
       setConfig(result);
       setError('');
+      return true;
     } catch (caught) {
       if (current === request.current && !signal?.aborted) { setError(errorText(caught)); throw caught; }
+      return false;
     } finally {
       if (current === request.current) setLoading(false);
     }
@@ -96,7 +98,7 @@ export function GroupLayout() {
     request.current++; configRead.invalidate();
     setConfig(value); setLoading(false);
   }, [configRead]);
-  const reloadConfig = useCallback(() => reload().catch(() => undefined), [reload]);
+  const reloadConfig = useCallback(() => reload().then(() => undefined, () => undefined), [reload]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -127,8 +129,8 @@ export function GroupLayout() {
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await reload();
-      toast.success('群配置已刷新', '已重新读取有效策略与会话路由');
+      const ok = await reload();
+      if (ok) toast.success('群配置已刷新', '已重新读取有效策略与会话路由');
     } catch { /* 错误已写入页面状态 */ }
     finally { setRefreshing(false); }
   }, [reload]);

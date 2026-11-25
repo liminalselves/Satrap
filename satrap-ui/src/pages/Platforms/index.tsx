@@ -9,6 +9,7 @@ import {
   Mail, Pencil, Plus, RefreshCw, Search, Server, ShieldCheck, Trash2, Users, Wifi, WifiOff,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { useBackendStore } from '@/stores/useBackendStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import {
@@ -699,11 +700,7 @@ export function Platforms() {
   };
 
   const copyDraft = () => {
-    if (!navigator.clipboard?.writeText) {
-      toast('error', '复制失败: 当前浏览器环境不支持剪贴板 API');
-      return;
-    }
-    void navigator.clipboard.writeText(JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows, raw: rawSettings }, null, 2))
+    void copyTextToClipboard(JSON.stringify({ form: formData, groups: groupDraftRows, times: timeDraftRows, raw: rawSettings }, null, 2))
       .then(() => toast('success', '草稿已复制: 可粘贴到其他窗口后合并'))
       .catch(() => toast('error', '复制失败: 浏览器未授予剪贴板权限'));
   };

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, CheckCircle, AlertCircle, AlertTriangle, Info } from 'lucide-react';
 import { cn } from '@/utils/cn';
@@ -20,20 +20,42 @@ interface ToastItemProps {
 
 const toastTint = { success: 'tint-green', error: 'tint-red', warning: 'tint-orange', info: 'tint-accent' } as const;
 
+export function computeRemainingDuration(remainingMs: number, elapsedMs: number): number {
+  return Math.max(0, remainingMs - Math.max(0, elapsedMs));
+}
+
 function ToastItem({ toast, onClose }: ToastItemProps) {
   const [paused, setPaused] = useState(false);
   const duration = toast.duration || 5000;
   const repeat = toast.count ?? 1;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const remainingRef = useRef(duration);
+  const startedAtRef = useRef<number | null>(null);
 
-  // 悬停暂停倒计时; 同类消息再次出现时重新计时
+  useEffect(() => {
+    remainingRef.current = duration;
+    startedAtRef.current = null;
+  }, [toast.id, duration, repeat]);
+
+  // 悬停暂停倒计时; 同类消息再次出现时重新计时; 忽略外部回调引用变化避免重渲染重置计时器
   useEffect(() => {
     if (paused) return;
+    const delay = Math.max(0, remainingRef.current);
+    startedAtRef.current = Date.now();
     const timer = setTimeout(() => {
-      onClose(toast.id);
-    }, duration);
+      startedAtRef.current = null;
+      onCloseRef.current(toast.id);
+    }, delay);
 
-    return () => clearTimeout(timer);
-  }, [toast.id, duration, repeat, paused, onClose]);
+    return () => {
+      clearTimeout(timer);
+      if (startedAtRef.current !== null) {
+        remainingRef.current = computeRemainingDuration(remainingRef.current, Date.now() - startedAtRef.current);
+        startedAtRef.current = null;
+      }
+    };
+  }, [toast.id, duration, repeat, paused]);
 
   const icons = {
     success: <CheckCircle className="h-[18px] w-[18px] text-success" />,
@@ -101,7 +123,7 @@ export function toast(type: ToastType, message: string, duration?: number) {
   // 同类同文案合并计数, 不重复堆叠
   const existing = toasts.find((item) => item.type === type && item.message === message);
   if (existing) {
-    toasts = toasts.map((item) => item === existing ? { ...item, count: (item.count ?? 1) + 1, duration } : item);
+    toasts = toasts.map((item) => item === existing ? { ...item, count: (item.count ?? 1) + 1, duration: duration ?? item.duration } : item);
     listeners.forEach((l) => l(toasts));
     return existing.id;
   }
@@ -111,21 +133,23 @@ export function toast(type: ToastType, message: string, duration?: number) {
   return id;
 }
 
+export function dismissToast(id: string) {
+  toasts = toasts.filter((t) => t.id !== id);
+  listeners.forEach((l) => l(toasts));
+}
+
+export function subscribeToasts(listener: (toasts: Toast[]) => void): () => void {
+  listeners.push(listener);
+  return () => {
+    const index = listeners.indexOf(listener);
+    if (index > -1) listeners.splice(index, 1);
+  };
+}
+
 export function useToasts() {
   const [toastList, setToastList] = useState<Toast[]>(toasts);
 
-  useEffect(() => {
-    listeners.push(setToastList);
-    return () => {
-      const index = listeners.indexOf(setToastList);
-      if (index > -1) listeners.splice(index, 1);
-    };
-  }, []);
+  useEffect(() => subscribeToasts(setToastList), []);
 
-  const closeToast = (id: string) => {
-    toasts = toasts.filter((t) => t.id !== id);
-    listeners.forEach((l) => l(toasts));
-  };
-
-  return { toasts: toastList, closeToast };
+  return { toasts: toastList, closeToast: dismissToast };
 }

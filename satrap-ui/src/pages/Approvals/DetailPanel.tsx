@@ -5,6 +5,7 @@ import {
   RefreshCw, ShieldCheck, User, Users, X, XCircle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, IconButton, Textarea, toast } from '@/components/kit';
 import { Avatar, DecisionChip, ExpiryText, JsonBlock, RiskChip, SourceChip, StateChip } from './bits';
 import {
@@ -247,8 +248,9 @@ export function DetailPanel({ item, now, busy, output, note: controlledNote, onN
   const riskKey = (item.risk || 'unknown').toLowerCase();
 
   const copyId = () => {
-    void navigator.clipboard?.writeText(item.action_id);
-    toast.success('动作 ID 已复制', item.action_id);
+    void copyTextToClipboard(item.action_id)
+      .then(() => toast.success('动作 ID 已复制', item.action_id))
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   return (
