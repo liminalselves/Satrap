@@ -234,6 +234,8 @@ export function Usage() {
   const pollRef = useRef<ReturnType<typeof startVisiblePoll> | null>(null);
   // 该范围有缓存就直接显示, 后台轮询再更新; 从未加载过才显示骨架 (首屏失败则切到可重试空态, 不永久卡在骨架)
   const loading = !loaded && !initialFailed;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
 
   useEffect(() => {
     setInitialFailed(false);
@@ -246,10 +248,10 @@ export function Usage() {
     if (result.data.models) setModels(result.data.models);
     if (result.data.sessions) setSessions(result.data.sessions);
     if (result.status === 'failure') {
-      setErrorText(loaded
+      setErrorText(loadedRef.current
         ? `用量数据读取失败, 正在显示缓存数据: ${result.errors.join('; ')}`
         : `用量数据读取失败: ${result.errors.join('; ')}`);
-      if (!loaded) setInitialFailed(true);
+      if (!loadedRef.current) setInitialFailed(true);
     } else if (result.status === 'partial') {
       setErrorText(`部分数据读取失败, 已保留上次成功数据: ${result.errors.join('; ')}`);
       setInitialFailed(false);
@@ -258,7 +260,10 @@ export function Usage() {
       setInitialFailed(false);
     }
     // 全部失败时不把 loaded 标成成功, 保留缓存并允许重试
-    if (result.status !== 'failure') setLoaded(true);
+    if (result.status !== 'failure') {
+      loadedRef.current = true;
+      setLoaded(true);
+    }
     const notify = nextUsageNotifySignature(lastNotifyRef.current, result);
     lastNotifyRef.current = notify.signature;
     if (notify.notify) {

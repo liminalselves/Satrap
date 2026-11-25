@@ -59,7 +59,7 @@ function ConversationRow({
         <div className="min-w-0 flex-1 truncate text-sm !text-[13px]">{conversation.title}</div>
         <span className="num flex-none text-[11px] text-fg-4 group-hover:hidden group-focus-within:hidden">{formatShortTime(conversation.updatedAt)}</span>
       </div>
-      <span className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+      <span className="pointer-events-none absolute inset-y-0 right-1.5 z-10 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
         {onMove && (
           <button
             type="button"
