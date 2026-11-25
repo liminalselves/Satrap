@@ -603,7 +603,7 @@ export function Platforms() {
       ...baseFields,
       { key: 'settings_json', label: '其它 Settings JSON', type: 'textarea', rows: 12, placeholder: '其它适配器设置; 档案保留天数使用上方专用输入框' },
     ];
-  }, [adapters, adapterTypes, asrConfigs, draftError, edictumConfigs, editingPlatform, formData.session_bindings, formData.session_provider, formData.session_type, formData.type, groupConversion, groupDraftRows, handleFieldChange, inheritedName, platforms, previewSettings, routeDeclaration, routeKinds, routeOptions, sessionClasses, timeConversion, timeDraftRows]);
+  }, [adapters, adapterTypes, asrConfigs, draftError, edictumConfigs, editingPlatform, formData.session_bindings, formData.session_provider, formData.session_type, formData.settings.wake_mode, formData.type, groupConversion, groupDraftRows, handleFieldChange, inheritedName, platforms, previewSettings, routeDeclaration, routeKinds, routeOptions, sessionClasses, timeConversion, timeDraftRows]);
 
   // 表单值
   const formValues = useMemo(() => ({

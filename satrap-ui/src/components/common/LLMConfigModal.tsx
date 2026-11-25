@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import type { LLMConfig } from '@/api/types';
+import { NumericInput } from '@/components/kit/Field';
 import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { API_TYPE_OPTIONS, DEFAULT_THINKING_LEVELS, THINKING_FIELD_OPTIONS, THINKING_LEVEL_OPTIONS } from '@/utils/constants';
 import { FormModal, type FormField } from './FormModal';
@@ -49,8 +50,8 @@ const FIELDS: FormField[] = [
     <div className="flex items-center gap-3">
       <input type="range" min={0.5} max={5} step={0.1} value={typeof value === 'number' ? value : 2}
         aria-label="抽帧间隔滑块" className="flex-1 accent-accent" onChange={(event) => onChange(Number(event.target.value))} />
-      <input type="number" min={0.5} max={5} step="any" value={typeof value === 'number' ? value : ''}
-        aria-label="抽帧间隔秒数" className="glass-input w-24" onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))} />
+      <NumericInput min={0.5} max={5} step="any" value={typeof value === 'number' ? value : ''}
+        allowEmpty aria-label="抽帧间隔秒数" unstyled className="glass-input w-24" onValueChange={onChange} />
     </div>
   ) },
   { key: 'omit_none_thinking_fields', label: '关闭思考兼容', type: 'checkbox', placeholder: '关闭思考时不发送值为 none 的字段' },

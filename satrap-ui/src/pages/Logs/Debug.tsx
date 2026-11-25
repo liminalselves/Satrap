@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft, Ban, Bug, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, GitBranch, HardDrive, HelpCircle,
@@ -705,10 +705,13 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
   useEffect(() => {
     setBaseCounts(null);
   }, [base, context.object_key, context.context_id, from, to]);
-  const query = {
-    object_key: context.object_key, context_id: context.context_id, ...(status && status !== 'issue' ? { status } : {}),
-    ...(from ? { from: String(new Date(from).getTime() / 1000) } : {}), ...(to ? { to: String(new Date(to).getTime() / 1000) } : {}),
-  };
+  const query = useMemo(() => ({
+    object_key: context.object_key,
+    context_id: context.context_id,
+    ...(status && status !== 'issue' ? { status } : {}),
+    ...(from ? { from: String(new Date(from).getTime() / 1000) } : {}),
+    ...(to ? { to: String(new Date(to).getTime() / 1000) } : {}),
+  }), [context.object_key, context.context_id, status, from, to]);
   useEffect(() => {
     const controller = new AbortController();
     mounted.current = true;
@@ -732,7 +735,7 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
       if (!controller.signal.aborted && current === generation.current) setLoading(false);
     });
     return () => { mounted.current = false; controller.abort(); };
-  }, [base, context.object_key, context.context_id, status, from, to]);
+  }, [base, query, status]);
   async function more() {
     if (!cursor || busy) return;
     const current = generation.current;
@@ -903,6 +906,10 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const mounted = useRef(true);
   const controller = useRef<AbortController>();
+  const onStateRef = useRef(onState);
+  onStateRef.current = onState;
+  const statusRef = useRef(request.status);
+  statusRef.current = request.status;
   useEffect(() => {
     mounted.current = true;
     const abort = new AbortController();
@@ -915,9 +922,9 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
     setBusy(false);
     void debugLoggingApi.events(base, { request_id: request.request_id }, abort.signal).then(async (page) => {
       if (!abort.signal.aborted) { setEvents(page.events); setHasMore(page.has_more); }
-      if (!abort.signal.aborted && !page.has_more && request.status === 'running') {
+      if (!abort.signal.aborted && !page.has_more && statusRef.current === 'running') {
         const summary = await debugLoggingApi.request(base, request.request_id, abort.signal);
-        if (!abort.signal.aborted) onState?.(summary);
+        if (!abort.signal.aborted) onStateRef.current?.(summary);
       }
     }).catch((reason: unknown) => { if (!abort.signal.aborted) setError(errorText(reason)); });
     return () => { mounted.current = false; abort.abort(); };

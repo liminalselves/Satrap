@@ -32,6 +32,11 @@ export function useApprovalMode(conversationId: string, draft?: {
     }
   }, [conversationId]);
 
+  const invalidate = useCallback(() => {
+    generation.current += 1;
+    reads.current += 1;
+  }, []);
+
   useEffect(() => {
     ++generation.current;
     pendingSave.current = false;
@@ -40,8 +45,8 @@ export function useApprovalMode(conversationId: string, draft?: {
     setSaving(false);
     const controller = new AbortController();
     void refresh(controller.signal);
-    return () => { generation.current++; reads.current++; controller.abort(); };
-  }, [refresh]);
+    return () => { invalidate(); controller.abort(); };
+  }, [refresh, invalidate]);
 
   const save = async (mode: ApprovalMode) => {
     if (!conversationId && draft) {

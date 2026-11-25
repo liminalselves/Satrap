@@ -219,6 +219,8 @@ export function VirtualLogList({
   }, [wrap, showTime]);
 
   const offsets = useMemo(() => {
+    // revision 驱动行高测量变更后重算偏移
+    if (revision < 0) return [0];
     const values: number[] = [0];
     for (const log of logs) {
       const height = wrap ? heights.current.get(log.id) ?? WRAP_ESTIMATE : ROW_HEIGHT;

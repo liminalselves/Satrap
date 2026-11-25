@@ -134,7 +134,8 @@ export function Conversations() {
       platform_type: platformType || undefined,
       q: submitted || undefined,
     };
-    Object.entries(filters).forEach(([key, value]) => { if (value) params[`filter.${key}`] = value; });
+    const parsedFilters = JSON.parse(filtersKey) as Record<string, string>;
+    Object.entries(parsedFilters).forEach(([key, value]) => { if (value) params[`filter.${key}`] = value; });
     historyApi.aggregates(params).then((data) => {
       if (!disposed) setAggregates({ counts: data.aggregates, complete: data.aggregates_complete });
     }).catch(() => { if (!disposed) setAggregates({ counts: undefined, complete: false }); });

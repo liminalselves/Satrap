@@ -72,14 +72,17 @@ export function LogRetentionPanel({ i, active, onDirty, register }: Props) {
 
   // 滚动经过分节会反复激活; 刚读取过就不立即重读, 由轮询按间隔刷新
   const loadedAt = useRef(0);
+  const invalidateRequest = useCallback(() => {
+    requestId.current += 1;
+  }, []);
   useEffect(() => {
     if (!active) { setLoading(false); return; }
     const poll = startVisiblePoll(async (signal) => {
       if (!await load(signal)) throw new Error('日志状态读取失败');
       loadedAt.current = Date.now();
     }, { interval: 10000, immediate: Date.now() - loadedAt.current > ACTIVATION_REFRESH_MS });
-    return () => { requestId.current++; poll.stop(); };
-  }, [active, load]);
+    return () => { invalidateRequest(); poll.stop(); };
+  }, [active, load, invalidateRequest]);
 
   useEffect(() => () => { requestId.current++; }, []);
 

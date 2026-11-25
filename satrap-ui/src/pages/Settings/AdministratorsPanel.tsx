@@ -218,11 +218,15 @@ export function AdministratorsPanel({ i, active, backendRunning, onSaved, onDirt
   useEffect(() => {
     if (snapshot) loadedAt.current = Date.now();
   }, [snapshot]);
+  const cancelRead = useCallback(() => {
+    requests.current += 1;
+    readController.current?.abort();
+  }, []);
   useEffect(() => {
     if (active && Date.now() - loadedAt.current > ACTIVATION_REFRESH_MS) void load();
     else if (!active) { setCheckingRuntime(false); setLoading(false); }
-    return () => { requests.current++; readController.current?.abort(); };
-  }, [active, load]);
+    return cancelRead;
+  }, [active, load, cancelRead]);
   useEffect(() => () => { requests.current++; }, []);
 
   const change = (id: string, update: (group: AdministratorGroup) => AdministratorGroup) => {

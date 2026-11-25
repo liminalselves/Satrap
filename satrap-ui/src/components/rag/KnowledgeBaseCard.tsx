@@ -4,6 +4,7 @@ import {
   RotateCw, Settings2, Star, Trash2, Upload,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { registerEscapeLayer } from '@/utils/overlayStack';
 import { formatRelativeTime } from '@/utils/format';
 import { Badge } from '@/components/kit/Badge';
 import { Button, IconButton } from '@/components/kit/Button';
@@ -39,10 +40,9 @@ function CardMenu({ kb, onAction }: { kb: Kb; onAction: (action: KbAction) => vo
     const close = (event: PointerEvent) => {
       if (!ref.current?.contains(event.target as Node)) setOpen(false);
     };
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
+    const unregisterEscape = registerEscapeLayer(() => setOpen(false));
     window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', onKey);
-    return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', onKey); };
+    return () => { window.removeEventListener('pointerdown', close); unregisterEscape(); };
   }, [open]);
 
   const item = (label: string, icon: React.ReactNode, action: KbAction, danger = false, disabled = false) => (

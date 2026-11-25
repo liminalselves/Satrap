@@ -2,6 +2,7 @@ import { memo, useId } from 'react';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { NumericInput } from '@/components/kit/Field';
 import { Select as KitSelect } from '@/components/kit/Select';
 
 export interface FormField {
@@ -93,14 +94,16 @@ export const FormModal = memo(function FormModal({
         );
       case 'number':
         return (
-          <Input
+          <NumericInput
             id={`${formId}-${field.key}`}
-            type="number"
+            unstyled
+            className="glass-input w-full"
             step={field.step ?? 'any'}
             min={field.min}
             max={field.max}
-            value={(value as number) ?? ''}
-            onChange={(e) => onChange(field.key, e.target.value ? Number(e.target.value) : undefined)}
+            value={(value as number | '' | null | undefined) ?? ''}
+            allowEmpty
+            onValueChange={(next) => onChange(field.key, next)}
             placeholder={field.placeholder}
             disabled={field.disabled}
           />

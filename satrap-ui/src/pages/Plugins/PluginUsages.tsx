@@ -141,10 +141,13 @@ export function PluginUsages({ plugin, onDirty, onSaved }: { plugin: ManagedPlug
     runtimeRequest.current++; runtimeRead.invalidate();
     void readRuntime().catch(() => undefined);
   }, [application.view?.result, readRuntime, runtimeRead]);
+  const invalidateRuntime = useCallback(() => {
+    runtimeRequest.current += 1;
+  }, []);
   useEffect(() => {
     const poll = startVisiblePoll(readRuntime, { interval: 5000 });
-    return () => { runtimeRequest.current++; poll.stop(); };
-  }, [readRuntime]);
+    return () => { invalidateRuntime(); poll.stop(); };
+  }, [readRuntime, invalidateRuntime]);
 
   const selectLocation = (key: string) => {
     if (dirty && !confirmDiscard()) return;

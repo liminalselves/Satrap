@@ -67,14 +67,16 @@ export function GlobalPluginSettings({ name, onDirty }: { name: string; onDirty:
     }).catch((err) => { if (!disposed) setError(pluginError(err)); });
     return () => { disposed = true; controller.abort(); };
   }, [name, refresh]);
+  const applyBusy = application.view?.busy;
+  const applyRuntime = application.apply;
   const retry = useCallback(async () => {
-    if (busy || application.view?.busy) return;
+    if (busy || applyBusy) return;
     setBusy(true); setError('');
     setRuntime([]);
-    try { setRuntime((await application.apply(createPluginApplication({ plugin_name: name }), 'plugins')).runtime); }
+    try { setRuntime((await applyRuntime(createPluginApplication({ plugin_name: name }), 'plugins')).runtime); }
     catch (err) { if (!(err instanceof ApplicationUnconfirmedError && err.code === 'query_stopped')) setError(pluginError(err)); }
     finally { setBusy(false); }
-  }, [name, busy, application.view?.busy, application.apply]);
+  }, [name, busy, applyBusy, applyRuntime]);
   const save = async () => {
     if (!data || locked) return;
     setBusy(true); setError(''); setSaved(false);

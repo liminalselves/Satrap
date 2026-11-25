@@ -2637,10 +2637,14 @@ function DirectoryPicker({
     }
   }, []);
 
+  const invalidate = useCallback(() => {
+    generation.current += 1;
+  }, []);
+
   useEffect(() => {
     if (open) void load(initialPath.trim());
-    return () => { generation.current++; };
-  }, [open, initialPath, load]);
+    return invalidate;
+  }, [open, initialPath, load, invalidate]);
 
   // 根视图 (盘符页) 无具体路径可选
   const canSelect = current !== '' && !loading && !error && location.trim() === current;
