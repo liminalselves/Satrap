@@ -51,9 +51,7 @@ function Highlight({ text, hits }: { text: string; hits: number[] }) {
   return <>{Array.from(text).map((char, index) => marked.has(index) ? <mark key={index} className="bg-transparent font-semibold text-accent">{char}</mark> : char)}</>;
 }
 
-/** Ctrl/⌘+K 唤起的全局命令面板, Ctrl/⌘+B 切换侧栏 */
-export function CommandPalette() {
-  const { open, setOpen } = useCommandPalette();
+function CommandPaletteDialog({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const toggleSidebar = usePrefsStore((state) => state.toggleSidebar);
   const isRunning = useBackendStore((state) => state.isRunning);
@@ -66,32 +64,17 @@ export function CommandPalette() {
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (isPasswordGateLocked()) return;
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
-      const key = event.key.toLowerCase();
-      if (key === 'k') { event.preventDefault(); setOpen(!useCommandPalette.getState().open); }
-      if (key === 'b') { event.preventDefault(); toggleSidebar(); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [setOpen, toggleSidebar]);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActive(0);
     // 流程编辑器入口来自命名配置列表; 打开面板时刷新, 读取失败只是少了这些入口
     void useConfigStore.getState().fetchEdictumConfigs().catch(() => undefined);
     const restore = document.activeElement as HTMLElement | null;
     requestAnimationFrame(() => inputRef.current?.focus());
     // 挂到统一 Escape 栈, 即使输入框失焦按 Esc 仍只关闭命令面板且不串关下层抽屉
-    const unregisterEscape = registerEscapeLayer(() => setOpen(false));
+    const unregisterEscape = registerEscapeLayer(onClose);
     return () => {
       unregisterEscape();
       restore?.focus?.();
     };
-  }, [open, setOpen]);
+  }, [onClose]);
 
   const commands = useMemo<Command[]>(() => {
     const pages: Command[] = [...navGroups, ...hiddenNav].flatMap((group) => group.items.map((item) => ({
@@ -144,9 +127,7 @@ export function CommandPalette() {
     listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active]);
 
-  if (!open) return null;
-
-  const run = (command: Command) => { setOpen(false); requestAnimationFrame(command.run); };
+  const run = (command: Command) => { onClose(); requestAnimationFrame(command.run); };
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (isImeComposing(event)) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); setActive((value) => Math.min(results.length - 1, value + 1)); }
@@ -158,7 +139,7 @@ export function CommandPalette() {
 
   return createPortal(
     <div className="fixed inset-0 z-[160] flex items-start justify-center px-4 pt-[12vh]">
-      <div className="glass-overlay" onClick={() => setOpen(false)} aria-hidden />
+      <div className="glass-overlay" onClick={onClose} aria-hidden />
       <div
         role="dialog"
         aria-modal="true"
@@ -226,4 +207,25 @@ export function CommandPalette() {
     </div>,
     document.body,
   );
+}
+
+/** Ctrl/⌘+K 唤起的全局命令面板, Ctrl/⌘+B 切换侧栏; 关闭态不订阅业务配置也不计算搜索列表 */
+export function CommandPalette() {
+  const open = useCommandPalette((state) => state.open);
+  const setOpen = useCommandPalette((state) => state.setOpen);
+  const toggleSidebar = usePrefsStore((state) => state.toggleSidebar);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (isPasswordGateLocked()) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === 'k') { event.preventDefault(); setOpen(!useCommandPalette.getState().open); }
+      if (key === 'b') { event.preventDefault(); toggleSidebar(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setOpen, toggleSidebar]);
+
+  return open ? <CommandPaletteDialog onClose={() => setOpen(false)} /> : null;
 }

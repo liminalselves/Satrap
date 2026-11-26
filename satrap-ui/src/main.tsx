@@ -4,7 +4,6 @@ import App from './App';
 import './styles/globals.css';
 import './styles/effects.css';
 import { loadRuntimeConfig } from '@/utils/constants';
-import { GlassReflectProvider } from '@/hooks/useGlassReflect';
 import { establishApiSessions } from '@/api/auth';
 
 async function bootstrap() {
@@ -14,9 +13,7 @@ async function bootstrap() {
   void establishApiSessions(); // 各服务独立建立会话, 不阻塞页面外壳
   root.render(
     <React.StrictMode>
-      <GlassReflectProvider>
-        <App />
-      </GlassReflectProvider>
+      <App />
     </React.StrictMode>
   );
 }

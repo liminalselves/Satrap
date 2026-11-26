@@ -384,6 +384,7 @@ export function Settings() {
         return box && box.top <= band + ACTIVE_HYSTERESIS_PX && box.bottom > band - ACTIVE_HYSTERESIS_PX ? previous : current;
       });
     };
+    let raf = 0;
     const onScroll = () => {
       if (navTargetRef.current) {
         if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
@@ -394,11 +395,17 @@ export function Settings() {
         }, 150);
         return;
       }
-      computeActive();
+      if (!raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          computeActive();
+        });
+      }
     };
     target.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       target.removeEventListener('scroll', onScroll);
+      cancelAnimationFrame(raf);
       if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
       if (navFallbackRef.current) window.clearTimeout(navFallbackRef.current);
     };

@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, Check } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { isTriggerClippedByScrollParent, registerEscapeLayer } from '@/utils/overlayStack';
-import { useGlassReflect } from '@/hooks/useGlassReflect';
 
 export interface SelectOption {
   value: string;
@@ -41,13 +40,6 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
     const rootRef = useRef<HTMLDivElement | null>(null);
     const triggerRef = useRef<HTMLButtonElement | null>(null);
     const listElementRef = useRef<HTMLDivElement | null>(null);
-    const listReflectRef = useGlassReflect<HTMLDivElement>({
-      reflectRange: 100,
-    });
-    const setListRef = useCallback((element: HTMLDivElement | null) => {
-      listElementRef.current = element;
-      listReflectRef(element);
-    }, [listReflectRef]);
 
     // 合并根 ref
     const setRootRef = useCallback((el: HTMLDivElement | null) => {
@@ -133,7 +125,7 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
 
     const dropdown = open && pos ? (
       <div
-        ref={setListRef}
+        ref={listElementRef}
         style={{
           position: 'fixed',
           left: pos.left,

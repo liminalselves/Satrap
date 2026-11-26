@@ -27,8 +27,7 @@
   opacity: 0.55;
 }
 
-/* 移动端即使开启动态背景也减半球体并缩小模糊半径 */
+/* 移动端即使开启动态背景也减半球体以降低合成层内存占用 */
 @media (max-width: 767px) {
   .animated-bg > .fluid-blob:nth-child(n + 5) { display: none; }
-  [data-theme] .animated-bg > .fluid-blob { filter: blur(48px); }
 }

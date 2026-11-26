@@ -58,10 +58,12 @@ export function Sidebar({ className, onNavigate, forceExpanded }: { className?: 
   const prefCollapsed = usePrefsStore((state) => state.sidebarCollapsed);
   const toggle = usePrefsStore((state) => state.toggleSidebar);
   const pending = useServiceHealthStore((state) => state.pendingApprovals);
-  const control = useServiceHealthStore((state) => state.services.control.health);
+  const build = useServiceHealthStore((state) => {
+    const control = state.services.control.health;
+    return control?.version ? `v${control.version}` : control?.revision ? `build ${control.revision.slice(0, 7)}` : 'Satrap Admin';
+  });
   const collapsed = !forceExpanded && prefCollapsed;
   const current = findNav(pathname).item?.path;
-  const build = control?.version ? `v${control.version}` : control?.revision ? `build ${control.revision.slice(0, 7)}` : 'Satrap Admin';
 
   return (
     <aside

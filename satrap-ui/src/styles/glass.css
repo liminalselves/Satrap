@@ -13,7 +13,7 @@
   padding: 1px;
   pointer-events: none;
   z-index: 2;
-  background: radial-gradient(180px circle at var(--mouse-x, -999px) var(--mouse-y, -999px), var(--rim-color, var(--glass-highlight)), transparent 70%);
+  background: radial-gradient(180px circle at var(--mx, var(--mouse-x, -999px)) var(--my, var(--mouse-y, -999px)), var(--rim-color, var(--glass-highlight)), transparent 70%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
@@ -21,6 +21,7 @@
   transition: opacity var(--dur-3) var(--ease-standard);
 }
 .glass-hovering > .glass-rim { opacity: 1; }
+[data-near='1'] > .glass-rim,
 .glass-nearby > .glass-rim { opacity: 0.6; }
 .glass-card-accent { --rim-color: rgb(var(--rgb-accent) / var(--rim-alpha)); }
 .glass-card-purple { --rim-color: rgb(var(--rgb-purple) / var(--rim-alpha)); }

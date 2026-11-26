@@ -14,8 +14,8 @@
 .chat-avatar-halo { animation: avatar-halo 2s var(--ease-out) infinite; }
 
 @keyframes rise-in {
-  from { opacity: 0; transform: translateY(10px) scale(0.985); filter: blur(4px); }
-  to { opacity: 1; transform: none; filter: none; }
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: none; }
 }
 
 /* 消息进场不做模糊: 整块气泡模糊再清晰在发送瞬间像一次重绘 */
@@ -30,8 +30,8 @@
 }
 
 @keyframes dialog-in {
-  from { opacity: 0; transform: translateY(16px) scale(0.96); filter: blur(6px); }
-  to { opacity: 1; transform: none; filter: none; }
+  from { opacity: 0; transform: translateY(16px) scale(0.96); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes toast-in {
@@ -45,18 +45,15 @@
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-@keyframes border-flow { to { --flow-angle: 360deg; } }
-
-@property --flow-angle {
-  syntax: '<angle>';
-  initial-value: 0deg;
-  inherits: false;
+@keyframes border-flow-spin {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to { transform: translate(-50%, -50%) rotate(360deg); }
 }
 
-/* 进场: 子元素按 --i 依次出现; backwards 保证结束后不残留 transform, 避免影响 fixed 子元素 */
+/* 进场: 子元素按 --i 依次出现; 延迟上限 8 阶避免长列表末尾等待过久; backwards 保证结束后不残留 transform */
 .stagger > * {
   animation: rise-in var(--dur-4) var(--ease-out) backwards;
-  animation-delay: calc(var(--i, 0) * 45ms + 30ms);
+  animation-delay: calc(min(var(--i, 0), 8) * 35ms + 20ms);
 }
 .animate-rise { animation: rise-in var(--dur-4) var(--ease-out) backwards; }
 .animate-pop { animation: pop-in var(--dur-2) var(--ease-out) both; }
@@ -69,7 +66,7 @@
   animation: shimmer 1.6s ease-in-out infinite;
 }
 
-/* 流光边框: 运行中的强调元素 */
+/* 流光边框: 仅对内部旋转层执行 GPU transform, 避免主线程每帧重算 conic-gradient */
 .flow-border > .flow-ring {
   position: absolute;
   inset: -1px;
@@ -77,11 +74,25 @@
   padding: 1px;
   pointer-events: none;
   z-index: 3;
-  background: conic-gradient(from var(--flow-angle), transparent 0 70%, rgb(var(--tint) / 0.9) 85%, transparent 100%);
+  overflow: hidden;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
-  animation: border-flow 4s linear infinite;
+}
+.flow-border > .flow-ring::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(200%, 600px);
+  aspect-ratio: 1;
+  background: conic-gradient(from 0deg, transparent 0 70%, rgb(var(--tint) / 0.9) 85%, transparent 100%);
+  transform: translate(-50%, -50%) rotate(0deg);
+  animation: border-flow-spin 4s linear infinite;
+  will-change: transform;
+}
+.background-animation-paused .flow-border > .flow-ring::before {
+  animation-play-state: paused;
 }
 
 /* 主题切换: 从点击位置圆形扩散 */

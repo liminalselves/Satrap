@@ -128,6 +128,11 @@ function useUptime(startedAt: number | null): string | null {
   return `${hh}:${mm}:${ss}`;
 }
 
+function UptimeText({ startedAt }: { startedAt: number }) {
+  const uptime = useUptime(startedAt);
+  return <span className="num font-mono text-fg-2">{uptime}</span>;
+}
+
 function CoverageChips({ meta, label }: { meta: AggregateMeta | null; label: string }) {
   if (!meta || meta.complete !== false) return null;
   const sources = Array.isArray(meta.sources)
@@ -161,7 +166,6 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
   const startedAt = startedSeconds !== null ? startedSeconds * 1000
     : uptimeSeconds !== null && sample.checked_at !== null ? sample.checked_at - uptimeSeconds * 1000
       : null;
-  const uptime = useUptime(isRunning ? startedAt : null);
   const busy = operation !== null;
   const unknown = !controlStatus && !isRunning;
   const tone: Tint | 'red' = isRunning ? 'green' : unknown || runState === 'unknown' ? 'orange' : busy ? 'accent' : 'red';
@@ -169,8 +173,8 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
     : busy ? { start: '正在启动…', stop: '正在停止…', restart: '正在重启…' }[operation]
       : isRunning ? '后端运行中' : '后端已停止';
   const hint = isRunning
-    ? uptime
-      ? <>已持续运行 <span className="num font-mono text-fg-2">{uptime}</span>{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
+    ? startedAt !== null
+      ? <>已持续运行 <UptimeText startedAt={startedAt} />{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
       : `${adapterCount} 个适配器在线 · 状态${statusConnected ? '实时推送' : '轮询更新'}`
     : unknown ? '控制服务没有响应, 请在顶栏状态中逐项重试'
       : busy ? '正在等待后端状态确认…'

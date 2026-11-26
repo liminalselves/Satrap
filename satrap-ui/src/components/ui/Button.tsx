@@ -1,6 +1,5 @@
-import { ButtonHTMLAttributes, forwardRef, useCallback } from 'react';
+import { ButtonHTMLAttributes, forwardRef } from 'react';
 import { cn } from '@/utils/cn';
-import { useGlassReflect } from '@/hooks/useGlassReflect';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'default' | 'primary' | 'subtle' | 'ghost' | 'danger';
@@ -11,21 +10,6 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant = 'default', size = 'md', reflect = true, children, ...props }, forwardedRef) => {
-    const reflectRef = useGlassReflect<HTMLButtonElement>({
-      reflectRange: 120,
-      enabled: reflect,
-    });
-
-    // 合并反光 ref 与外部 ref
-    const setRefs = useCallback((element: HTMLButtonElement | null) => {
-      reflectRef(element);
-      if (typeof forwardedRef === 'function') {
-        forwardedRef(element);
-      } else if (forwardedRef) {
-        forwardedRef.current = element;
-      }
-    }, [forwardedRef, reflectRef]);
-
     const sizeClasses = { sm: 'ctl-sm', md: '', lg: 'ctl-lg' };
 
     // 沿用新组件库 .ctl 外观, 保留旧调用方的 variant 名称
@@ -39,7 +23,8 @@ const Button = forwardRef<HTMLButtonElement, ButtonProps>(
 
     return (
       <button
-        ref={setRefs}
+        ref={forwardedRef}
+        data-no-reflect={reflect ? undefined : '1'}
         className={cn(
           variantClasses[variant],
           sizeClasses[size],

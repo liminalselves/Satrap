@@ -128,7 +128,7 @@ function ContextStatsPanel({ stats }: { stats: NonNullable<ChatMessage['contextS
   const last = stats.last_request;
   const displayInput = last.api_input_tokens ?? last.effective_input_tokens;
   return (
-    <details className="surface w-full max-w-xl px-3 py-2 text-xs">
+    <details className="w-full max-w-xl rounded-xl border border-line bg-glass px-3 py-2 text-xs">
       <summary className="flex cursor-pointer select-none items-center gap-1.5 text-fg-3">
         <Gauge className="h-3.5 w-3.5" />
         <span className="num">上下文 {formatTokenCount(displayInput)} Token</span>
