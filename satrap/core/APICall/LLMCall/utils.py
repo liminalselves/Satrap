@@ -1,14 +1,17 @@
 """请求预处理, SDK 类型边界与配置预算"""
+from __future__ import annotations
 
-from openai.types.chat import (
-    ChatCompletionMessageParam,
-    ChatCompletionToolUnionParam,
-    ChatCompletionToolChoiceOptionParam,
-)
-from typing import Any, Dict, List, Optional, Iterable, cast
-from openai import APIError
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Iterable, cast
 import json
 import copy
+
+if TYPE_CHECKING:
+    from openai import APIError
+    from openai.types.chat import (
+        ChatCompletionMessageParam,
+        ChatCompletionToolChoiceOptionParam,
+        ChatCompletionToolUnionParam,
+    )
 
 from types import SimpleNamespace
 

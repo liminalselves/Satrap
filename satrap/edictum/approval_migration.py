@@ -127,6 +127,17 @@ def migrate_approval_specs(value: list[Any], catalog: PluginCatalog) -> list[Any
     返回:
     - 迁移后的独立副本; 新配置及显式关闭优先, 已迁移的配置不再次补回插件
     """
+    needs_migration = any(
+        item == "satrap_coding"
+        or (
+            isinstance(item, dict)
+            and item.get("name") == "satrap_coding"
+            and not (type(item.get("config_version", 0)) is int and item.get("config_version", 0) >= 1)
+        )
+        for item in value
+    )
+    if not needs_migration:
+        return deepcopy(value)
     entry = catalog.get("satrap_coding")
     if entry is None or entry.config_version < 1:
         return deepcopy(value)

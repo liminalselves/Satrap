@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 import sqlite3
 import shutil
-from typing import Any, Callable, Generator, cast
+from typing import TYPE_CHECKING, Any, Callable, Generator, cast
 import json
 import math
 import time
@@ -18,10 +18,21 @@ from satrap.core.storage.file_lock import FileLease, FileLock, session_storage_l
 from satrap.core.utils.text_utils import TextSplitter
 from satrap.core.type.model_config import EmbeddingConfig
 
-from satrap.core.database import DataBase
 from satrap.core.storage import StorageLayout
 
 from satrap.core.log import logger
+
+if TYPE_CHECKING:
+    from satrap.core.database import DataBase
+
+
+def _database_cls() -> type[DataBase]:
+    """按需导入向量库类 (包含 numpy 与 faiss 重依赖), 兼容测试替换。"""
+    injected = globals().get("DataBase")
+    if injected is not None:
+        return cast(type["DataBase"], injected)
+    from satrap.core.database import DataBase
+    return DataBase
 
 
 DEFAULT_RAG_CONFIG: dict[str, Any] = {
@@ -293,7 +304,7 @@ class RagService:
         path = self._root(row) / generation
         if not (path / "metadata.sqlite").is_file():
             raise ValueError("知识库索引文件缺失, 请恢复备份或重建")
-        return DataBase(str(path))
+        return _database_cls()(str(path))
 
     def documents(self, kb_id: str, *, include_text: bool = False) -> list[dict[str, Any]]:
         """
@@ -346,7 +357,7 @@ class RagService:
             source = self._root(row) / row["generation"] / "metadata.sqlite"
             with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original, closing(sqlite3.connect(target / "metadata.sqlite")) as output:
                 original.backup(output)
-        return DataBase(str(target))
+        return _database_cls()(str(target))
 
     @staticmethod
     def _close(client: Any) -> None:
@@ -481,7 +492,7 @@ class RagService:
             config = self._validate_kb(config)
             model = named_model_config(self.models, "embed", config["embed"])
             generation = uuid.uuid4().hex
-            index = DataBase(str(self._root(row) / generation))
+            index = _database_cls()(str(self._root(row) / generation))
             index.create_collection("chunks")
             try:
                 with closing(self._sources(row)) as sources:

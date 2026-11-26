@@ -16,7 +16,7 @@ from satrap.core.config.platform_identity import platform_instance_id
 from satrap.core.approval.migration import migrate_approval_admin_config
 
 from satrap.core.config.platform_policy import validate_wake_policy, validate_context_scope, normalize_group_whitelist, normalize_wake_words, validate_event_limits
-from satrap.core.backend.BackendManager import BackendConfig
+from satrap.core.backend.config import BackendConfig
 from satrap.core.config.loader import ConfigLoader
 from satrap.core.config._yaml import YamlDiagnostic, parse_yaml_diagnostic, safe_yaml_dump, safe_yaml_load
 from satrap.core.storage.file_lock import FileLock

@@ -106,6 +106,8 @@ class PluginCatalog:
         返回:
         - 从私有索引读取并对外复制的目录对象
         """
+        if self._fixed is not None:
+            return self
         fixed = PluginCatalog(self.preset_dir, self.user_dir)
         fixed._fixed = self._read_snapshot()
         fixed.scan_errors = deepcopy(fixed._fixed.errors)
@@ -260,6 +262,17 @@ class PluginCatalog:
                     found[entry.name] = entry
         logger.debug(f"[插件目录] 快照加载完成, 插件={len(found)}, 失败={len(failures)}, elapsed_ms={(time.perf_counter() - started) * 1000:.2f}")
         return _CatalogSnapshot(dict(sorted(found.items())), failures, source_fingerprint)
+
+    def _scan_readonly(self) -> tuple[PluginCatalogEntry, ...]:
+        """内部只读遍历快照条目, 调用方不得修改返回对象以省去深拷贝开销。"""
+        return tuple(self._read_snapshot().entries.values())
+
+    def _get_readonly(self, name: str) -> PluginCatalogEntry | None:
+        """内部只读查询单个快照条目, 调用方不得修改返回对象。"""
+        target = name.strip()
+        if not target:
+            return None
+        return self._read_snapshot().entries.get(target)
 
     def scan(self) -> list[PluginCatalogEntry]:
         """

@@ -1,5 +1,9 @@
 """同步与异步模型共用的配置和请求构造"""
+from __future__ import annotations
 
+import functools
+import os
+import ssl
 from typing import Any, Generic, TypeVar, List, Optional, Iterable, Literal
 
 from satrap.core.utils import normalize_openai_base_url
@@ -11,6 +15,17 @@ from .protocols import select_protocol
 from .utils import prepare_call_messages
 
 _ClientT = TypeVar("_ClientT")
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_ssl_context(cert_file: str | None, cert_dir: str | None) -> ssl.SSLContext:
+    """按证书环境键缓存默认 SSL 上下文, 避免每次构造 LLM 重复加载系统 CA。"""
+    return ssl.create_default_context()
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    """读取当前进程可复用的默认 SSL 上下文。"""
+    return _cached_ssl_context(os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
 
 
 class _LLMBase(Generic[_ClientT]):

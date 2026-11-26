@@ -10,6 +10,7 @@ import aiosqlite
 from typing import List, Dict, Any
 from types import TracebackType
 import json
+import os
 import traceback
 import time
 
@@ -31,6 +32,21 @@ from satrap.core.storage.context_catalog import CATALOG_SCHEMA, CATALOG_INDEX, C
 from satrap.core.log import logger
 
 
+_INITIALIZED_DB_SCHEMAS: set[tuple[str, int, int]] = set()
+
+
+def _db_identity(db_path: str) -> tuple[str, int, int] | None:
+    """返回已持久化数据库文件的稳定身份, 内存库与空文件返回 None。"""
+    if not db_path or db_path == ":memory:" or db_path.startswith("file:"):
+        return None
+    try:
+        stat_result = os.stat(db_path)
+    except OSError:
+        return None
+    if stat_result.st_size <= 0:
+        return None
+    return (os.path.normcase(os.path.abspath(db_path)), stat_result.st_dev, stat_result.st_ino)
+
 
 class _AsyncStorage(_ContextCore):
 
@@ -39,10 +55,26 @@ class _AsyncStorage(_ContextCore):
         异步初始化数据库表并加载上下文
         需在实例化后手动调用, 或使用 async with 语句
         """
-        await self._init_db_table()
-        if self.state_store is not None:
-            self.state_store.register_domain(_messages_domain())
-        await self.load_context()
+        overridden = (
+            type(self)._init_db_table is not _AsyncStorage._init_db_table
+            or type(self).load_context is not _AsyncStorage.load_context
+        )
+        if not self.persistent or overridden:
+            await self._init_db_table()
+            if self.state_store is not None:
+                self.state_store.register_domain(_messages_domain())
+            await self.load_context()
+            logger.info(f"[异步上下文管理] 初始化完成，对话 ID: {self.conversation_id}")
+            return
+
+        needs_summary_invalidation = False
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._ensure_db_table_on(conn)
+            if self.state_store is not None:
+                self.state_store.register_domain(_messages_domain())
+            needs_summary_invalidation = await self._load_context_on(conn)
+        if needs_summary_invalidation:
+            await self._invalidate_summary(persist=True)
         logger.info(f"[异步上下文管理] 初始化完成，对话 ID: {self.conversation_id}")
 
     async def __aenter__(self):
@@ -72,75 +104,111 @@ class _AsyncStorage(_ContextCore):
         if not self.keep_in_memory:
             await self.save_context()
 
-    async def _init_db_table(self):
-        """初始化数据库表结构"""
+    async def _ensure_db_table_on(self, conn: aiosqlite.Connection) -> None:
+        """在指定连接上确保数据库表结构存在, 同文件同一进程内已核验过的跳过只读与 DDL。"""
         if not self.persistent:
             return
+        db_id = _db_identity(self.db_path)
+        if db_id is not None and db_id in _INITIALIZED_DB_SCHEMAS:
+            return
         try:
-            async with aiosqlite.connect(self.db_path) as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS chat_history (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        conversation_id TEXT NOT NULL,
-                        role TEXT NOT NULL,
-                        content TEXT,
-                        content_json TEXT,
-                        tool_call_id TEXT,
-                        tool_calls TEXT,
-                        reasoning_content TEXT,
-                        protocol_payload TEXT
-                    )
+            cursor = await conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') "
+                "AND name IN ('chat_history', 'context_runtime_state', 'context_catalog', 'idx_conv_id', 'idx_context_catalog_session')"
+            )
+            existing_objects = {row[0] for row in await cursor.fetchall()}
+            required_objects = {"chat_history", "context_runtime_state", "context_catalog", "idx_conv_id", "idx_context_catalog_session"}
+            if required_objects.issubset(existing_objects):
+                ch_cols = {row[1] for row in await (await conn.execute("PRAGMA table_info(chat_history)")).fetchall()}
+                rs_cols = {row[1] for row in await (await conn.execute("PRAGMA table_info(context_runtime_state)")).fetchall()}
+                required_ch = {"content_json", "tool_call_id", "tool_calls", "reasoning_content", "protocol_payload"}
+                if required_ch.issubset(ch_cols) and "api_cached_tokens" in rs_cols:
+                    db_id = _db_identity(self.db_path)
+                    if db_id is not None:
+                        _INITIALIZED_DB_SCHEMAS.add(db_id)
+                    return
+
+            await conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS chat_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT,
+                    content_json TEXT,
+                    tool_call_id TEXT,
+                    tool_calls TEXT,
+                    reasoning_content TEXT,
+                    protocol_payload TEXT
                 )
+            """
+            )
 
-                await conn.execute(
-                    """CREATE INDEX IF NOT EXISTS idx_conv_id ON chat_history (conversation_id)"""
-                )
+            await conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_conv_id ON chat_history (conversation_id)"""
+            )
 
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS context_runtime_state (
-                        conversation_id TEXT PRIMARY KEY,
-                        summary TEXT NOT NULL DEFAULT '',
-                        covered_turn_count INTEGER NOT NULL DEFAULT 0,
-                        summary_model TEXT,
-                        summary_prompt_version INTEGER NOT NULL DEFAULT 1,
-                        usage_model TEXT,
-                        api_input_tokens INTEGER,
-                        estimated_input_tokens INTEGER,
-                        api_output_tokens INTEGER,
-                        api_total_tokens INTEGER,
-                        api_cached_tokens INTEGER,
-                        updated_at REAL NOT NULL
-                    )
+            await conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS context_runtime_state (
+                    conversation_id TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL DEFAULT '',
+                    covered_turn_count INTEGER NOT NULL DEFAULT 0,
+                    summary_model TEXT,
+                    summary_prompt_version INTEGER NOT NULL DEFAULT 1,
+                    usage_model TEXT,
+                    api_input_tokens INTEGER,
+                    estimated_input_tokens INTEGER,
+                    api_output_tokens INTEGER,
+                    api_total_tokens INTEGER,
+                    api_cached_tokens INTEGER,
+                    updated_at REAL NOT NULL
                 )
+            """
+            )
 
+            try:
+                await conn.execute(
+                    "ALTER TABLE context_runtime_state ADD COLUMN api_cached_tokens INTEGER"
+                )
+            except aiosqlite.OperationalError:
+                pass
+
+            for col in (
+                "content_json",
+                "tool_call_id",
+                "tool_calls",
+                "reasoning_content",
+                "protocol_payload",
+            ):
                 try:
                     await conn.execute(
-                        "ALTER TABLE context_runtime_state ADD COLUMN api_cached_tokens INTEGER"
+                        f"ALTER TABLE chat_history ADD COLUMN {col} TEXT"
                     )
                 except aiosqlite.OperationalError:
                     pass
 
-                for col in (
-                    "content_json",
-                    "tool_call_id",
-                    "tool_calls",
-                    "reasoning_content",
-                    "protocol_payload",
-                ):
-                    try:
-                        await conn.execute(
-                            f"ALTER TABLE chat_history ADD COLUMN {col} TEXT"
-                        )
-                    except aiosqlite.OperationalError:
-                        pass
+            await conn.execute(CATALOG_SCHEMA)
+            await conn.execute(CATALOG_INDEX)
+            await conn.commit()
+            db_id = _db_identity(self.db_path)
+            if db_id is not None:
+                _INITIALIZED_DB_SCHEMAS.add(db_id)
+        except Exception as e:
+            logger.error(
+                f"[异步上下文管理] 初始化数据库表失败：{e}, ID: {self.conversation_id}\n{traceback.format_exc()}"
+            )
 
-                await conn.execute(CATALOG_SCHEMA)
-                await conn.execute(CATALOG_INDEX)
-                await conn.commit()
+    async def _init_db_table(self):
+        """初始化数据库表结构"""
+        if not self.persistent:
+            return
+        db_id = _db_identity(self.db_path)
+        if db_id is not None and db_id in _INITIALIZED_DB_SCHEMAS:
+            return
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await self._ensure_db_table_on(conn)
         except Exception as e:
             logger.error(
                 f"[异步上下文管理] 初始化数据库表失败：{e}, ID: {self.conversation_id}\n{traceback.format_exc()}"
@@ -151,17 +219,14 @@ class _AsyncStorage(_ContextCore):
         if not self.keep_in_memory:
             await self.save_context()
 
-    async def load_context(self):
-        """从数据库加载当前 ID 的上下文信息到内存中"""
-        if not self.persistent:
-            return
+    async def _load_context_on(self, conn: aiosqlite.Connection) -> bool:
+        """复用已打开的连接加载消息历史与运行时状态, 返回是否需持久化失效摘要。"""
         try:
-            async with aiosqlite.connect(self.db_path) as conn:
-                cursor = await conn.execute(
-                    "SELECT role, content, content_json, tool_call_id, tool_calls, reasoning_content, protocol_payload FROM chat_history WHERE conversation_id = ? ORDER BY id ASC",
-                    (self.conversation_id,),
-                )
-                rows = list(await cursor.fetchall())
+            cursor = await conn.execute(
+                "SELECT role, content, content_json, tool_call_id, tool_calls, reasoning_content, protocol_payload FROM chat_history WHERE conversation_id = ? ORDER BY id ASC",
+                (self.conversation_id,),
+            )
+            rows = list(await cursor.fetchall())
 
             self._messages: List[Dict[str, Any]] = []
             for row_index, row in enumerate(rows, start=1):
@@ -179,29 +244,47 @@ class _AsyncStorage(_ContextCore):
                         msg["protocol_payload"] = protocol_payload
                 self._messages.append(msg)
             self._saved_count = len(rows)
-            await self._load_runtime_state()
+            return await self._load_runtime_state_on(conn, defer_invalidate=True)
         except Exception as e:
             logger.error(
                 f"[异步上下文管理] 加载上下文失败：{self.conversation_id}: {e}, ID: {self.conversation_id}\n{traceback.format_exc()}"
             )
             self._messages = []
             self._saved_count = 0
+            return False
 
-    async def _load_runtime_state(self) -> None:
-        """加载当前对话的总结缓存和 usage 校准状态"""
-        async with aiosqlite.connect(self.db_path) as conn:
-            cursor = await conn.execute(
-                "SELECT summary, covered_turn_count, summary_model, summary_prompt_version, "
-                "usage_model, api_input_tokens, estimated_input_tokens, api_output_tokens, api_total_tokens, "
-                "api_cached_tokens "
-                "FROM context_runtime_state WHERE conversation_id = ?",
-                (self.conversation_id,),
+    async def load_context(self):
+        """从数据库加载当前 ID 的上下文信息到内存中"""
+        if not self.persistent:
+            return
+        needs_summary_invalidation = False
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                needs_summary_invalidation = await self._load_context_on(conn)
+        except Exception as e:
+            logger.error(
+                f"[异步上下文管理] 加载上下文失败：{self.conversation_id}: {e}, ID: {self.conversation_id}\n{traceback.format_exc()}"
             )
-            row = await cursor.fetchone()
+            self._messages = []
+            self._saved_count = 0
+            return
+        if needs_summary_invalidation:
+            await self._invalidate_summary(persist=True)
+
+    async def _load_runtime_state_on(self, conn: aiosqlite.Connection, *, defer_invalidate: bool = False) -> bool:
+        """从指定连接加载总结缓存和 usage 校准状态。"""
+        cursor = await conn.execute(
+            "SELECT summary, covered_turn_count, summary_model, summary_prompt_version, "
+            "usage_model, api_input_tokens, estimated_input_tokens, api_output_tokens, api_total_tokens, "
+            "api_cached_tokens "
+            "FROM context_runtime_state WHERE conversation_id = ?",
+            (self.conversation_id,),
+        )
+        row = await cursor.fetchone()
         if row is None:
             self._runtime_state = _ContextRuntimeState()
             self._runtime_state_dirty = False
-            return
+            return False
         self._runtime_state = _ContextRuntimeState(
             summary=str(row[0] or ""),
             covered_turn_count=int(row[1] or 0),
@@ -220,7 +303,15 @@ class _AsyncStorage(_ContextCore):
             self._runtime_state.summary_prompt_version != _SUMMARY_PROMPT_VERSION
             or self._runtime_state.covered_turn_count > len(conversation_turns)
         ):
+            if defer_invalidate:
+                return True
             await self._invalidate_summary(persist=True)
+        return False
+
+    async def _load_runtime_state(self) -> None:
+        """加载当前对话的总结缓存和 usage 校准状态"""
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._load_runtime_state_on(conn, defer_invalidate=False)
 
     async def _write_runtime_state(self, conn: aiosqlite.Connection) -> None:
         """

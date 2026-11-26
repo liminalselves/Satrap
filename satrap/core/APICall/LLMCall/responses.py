@@ -1,7 +1,8 @@
 """同步与异步共用的模型响应解析"""
+from __future__ import annotations
 
-from openai.types.chat.chat_completion import ChatCompletion
 from typing import (
+    TYPE_CHECKING,
     Any,
     Optional,
     Dict,
@@ -9,6 +10,9 @@ from typing import (
     cast,
 )
 import re
+
+if TYPE_CHECKING:
+    from openai.types.chat.chat_completion import ChatCompletion
 
 from satrap.core.utils import parse_tool_arguments
 from satrap.core.type.model import LLMCallResponse, LLMErrorInfo, TokenUsage

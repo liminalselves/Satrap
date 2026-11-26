@@ -244,6 +244,7 @@ class ChatPluginRegistry:
         self,
         config_manager: PluginConfigManager | None = None,
         *, snapshot: PluginApplySnapshot | None = None,
+        catalog: PluginCatalog | None = None,
     ) -> list[PluginSpec]:
         """
         解析 Chat 当前插件状态为统一运行规格
@@ -251,12 +252,13 @@ class ChatPluginRegistry:
         参数:
         - config_manager: 插件全局配置管理器
         - snapshot: 可选单次应用来源, 默认实时读取
+        - catalog: 可选已固定的插件目录快照
 
         返回:
         - list[PluginSpec]: 插件运行规格
         """
         manager = config_manager or PluginConfigManager()
-        catalog = snapshot.catalog if snapshot is not None else self.catalog
+        active_catalog = snapshot.catalog if snapshot is not None else (catalog.snapshot() if catalog is not None else self.catalog.snapshot())
         raw_items: list[dict[str, Any]] = []
         with self._lock:
             states: dict[str, dict[str, Any]] = {
@@ -268,7 +270,7 @@ class ChatPluginRegistry:
                 }
                 for name, state in self._states.items()
             }
-        for entry in catalog.scan():
+        for entry in active_catalog._scan_readonly():
             state: dict[str, Any] = states.get(
                 entry.name,
                 {"enabled": entry.name == "debug_logger", "capabilities": {}},
@@ -282,7 +284,7 @@ class ChatPluginRegistry:
             })
         return parse_plugin_specs(
             raw_items,
-            catalog,
+            active_catalog,
             require_available=True,
             migration_manager=manager,
             config_resolver=lambda entry, _config: snapshot.global_config(entry.name) if snapshot is not None else manager.load_global(

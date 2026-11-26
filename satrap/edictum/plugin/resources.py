@@ -4,28 +4,30 @@ from __future__ import annotations
 from dataclasses import asdict
 import hashlib
 import inspect
-from typing import Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 import json
 
 from satrap.core.framework.BackGroundManager import ConfigTarget
 from satrap.core.config.model_snapshot import ModelConfigReader, ModelConfigSnapshot
 from satrap.core.type.model_config import ASRConfig, EmbeddingConfig, ImgConfig, LLMConfig, ReRankConfig
 
-from satrap.core.APICall.ReRankCall import AsyncReRank, ReRank
-from satrap.core.APICall.EmbedCall import AsyncEmbedding, Embedding
-from satrap.core.APICall.ASRCall import ASR, AsyncASR, build_asr_from_config
-from satrap.core.APICall.ImageCall import ImageGen, AsyncImageGen, build_imagegen_from_config
 from satrap.core.type.plugin.config import ConfigField
-from satrap.core.APICall.LLMCall import AsyncLLM, LLM, build_llm_from_config
 
 from satrap.core.log import logger
+
+if TYPE_CHECKING:
+    from satrap.core.APICall.ASRCall import ASR, AsyncASR, build_asr_from_config
+    from satrap.core.APICall.EmbedCall import AsyncEmbedding, Embedding
+    from satrap.core.APICall.ImageCall import AsyncImageGen, ImageGen, build_imagegen_from_config
+    from satrap.core.APICall.LLMCall import AsyncLLM, LLM, build_llm_from_config
+    from satrap.core.APICall.ReRankCall import AsyncReRank, ReRank
+
+    ModelClient = LLM | AsyncLLM | Embedding | AsyncEmbedding | ReRank | AsyncReRank | ASR | AsyncASR | ImageGen | AsyncImageGen
 
 T = TypeVar("T")
 
 ModelConfig = LLMConfig | EmbeddingConfig | ReRankConfig | ASRConfig | ImgConfig
 """已注册的命名模型配置类型"""
-ModelClient = LLM | AsyncLLM | Embedding | AsyncEmbedding | ReRank | AsyncReRank | ASR | AsyncASR | ImageGen | AsyncImageGen
-"""插件可取得的模型客户端类型"""
 
 
 MODEL_TYPES: dict[str, ConfigTarget] = {"llm": "llm", "embed": "embedding", "rerank": "rerank", "asr": "asr", "img": "img"}
@@ -87,24 +89,29 @@ def build_model_client(kind: str, config: ModelConfig, *, async_: bool = False) 
     if kind == "llm":
         if not isinstance(config, LLMConfig):
             raise ValueError(f"模型配置类型与 kind 不符: {kind}")
+        from satrap.core.APICall.LLMCall import build_llm_from_config
         return build_llm_from_config(config, async_=async_)
     if kind == "asr":
         if not isinstance(config, ASRConfig):
             raise ValueError(f"模型配置类型与 kind 不符: {kind}")
+        from satrap.core.APICall.ASRCall import build_asr_from_config
         client = build_asr_from_config(config, async_=async_)
         client.suppress_error = False
         return client
     if kind == "img":
         if not isinstance(config, ImgConfig):
             raise ValueError(f"模型配置类型与 kind 不符: {kind}")
+        from satrap.core.APICall.ImageCall import build_imagegen_from_config
         client = build_imagegen_from_config(config, async_=async_)
         client.suppress_error = False
         return client
     values = {key: value for key, value in asdict(config).items() if key != "name" and value is not None}
     if kind in {"embed", "embedding"}:
+        from satrap.core.APICall.EmbedCall import AsyncEmbedding, Embedding
         values["suppress_error"] = False
         return (AsyncEmbedding if async_ else Embedding)(**values)
     if kind == "rerank":
+        from satrap.core.APICall.ReRankCall import AsyncReRank, ReRank
         return (AsyncReRank if async_ else ReRank)(**values)
     raise ValueError(f"未知模型类型: {kind}")
 

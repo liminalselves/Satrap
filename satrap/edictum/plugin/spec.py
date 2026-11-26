@@ -86,6 +86,7 @@ def parse_plugin_specs(
         return []
     if not isinstance(value, list):
         raise ValueError("plugins 必须是数组")
+    catalog = catalog.snapshot()
     from satrap.edictum.plugin.migrations import migrate_group_tool_specs
     from satrap.edictum.memory_migration import migrate_memory_specs
     value = migrate_memory_specs(migrate_group_tool_specs(value, catalog, migration_manager), catalog)
@@ -109,7 +110,7 @@ def parse_plugin_specs(
         if name in names:
             raise ValueError(f"插件配置重复: {name}")
         names.add(name)
-        entry = catalog.get(name)
+        entry = catalog._get_readonly(name)
         config_version = item.get("config_version", 0)
         migration_state = item.get("migration_state", {})
         if type(config_version) is not int or config_version < 0 or not isinstance(migration_state, dict):

@@ -249,6 +249,7 @@ def resolve_runtime_specs(session: Session | AsyncSession, specs: list[PluginSpe
     返回:
     - 已合成参数, 能力覆盖和模型引用版本的运行目标
     """
+    catalog = catalog.snapshot()
     manager: PluginConfigManager | None = None
     store = getattr(session, "plugin_override_store", None)
     if store is not None and any(spec.name == "base_take" for spec in specs):
@@ -258,7 +259,7 @@ def resolve_runtime_specs(session: Session | AsyncSession, specs: list[PluginSpe
     models = getattr(session, "plugin_model_manager", None)
     resolved: list[PluginSpec] = []
     for spec in specs:
-        entry = catalog.get(spec.name)
+        entry = catalog._get_readonly(spec.name)
         if entry is None:
             resolved.append(spec)
             continue

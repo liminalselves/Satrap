@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import importlib.util
 from dataclasses import dataclass, field
+import os
 import threading
 import inspect
 import asyncio
@@ -152,6 +153,44 @@ def _record_loaded_module(
     _module_index_by_path[resolved_path] = module
 
 
+def _find_loaded_module(
+    resolved_path: Path,
+    module_name: str,
+) -> tuple[ModuleType | None, ModuleType | None]:
+    """按目标模块名与文件路径局部检索已加载模块, 避免全量 resolve sys.modules。"""
+    existing_entry = _module_index_by_name.get(module_name)
+    if existing_entry is not None and sys.modules.get(module_name) is not existing_entry.module:
+        _module_index_by_name.pop(module_name, None)
+
+    active_named = sys.modules.get(module_name)
+    if active_named is not None and _resolve_module_source(active_named) == resolved_path:
+        _record_loaded_module(module_name, active_named, resolved_path)
+        return active_named, active_named
+
+    cached_by_path = _module_index_by_path.get(resolved_path)
+    if cached_by_path is not None:
+        cached_name = safe_getattr_str(cached_by_path, "__name__")
+        if sys.modules.get(cached_name) is cached_by_path and _resolve_module_source(cached_by_path) == resolved_path:
+            return None, cached_by_path
+        _module_index_by_path.pop(resolved_path, None)
+
+    target_name = os.path.normcase(resolved_path.name)
+    target_parent = os.path.normcase(resolved_path.parent.name) if resolved_path.name == "__init__.py" else ""
+    target_abs = os.path.normcase(os.path.abspath(resolved_path))
+    for loaded_name, module in tuple(sys.modules.items()):
+        module_file = safe_getattr_str(module, "__file__")
+        if not module_file or os.path.normcase(os.path.basename(module_file)) != target_name:
+            continue
+        if target_parent and os.path.normcase(os.path.abspath(module_file)) != target_abs:
+            parent_dir = os.path.dirname(module_file)
+            if os.path.normcase(os.path.basename(parent_dir)) != target_parent and not os.path.islink(parent_dir):
+                continue
+        if _resolve_module_source(module) == resolved_path:
+            _record_loaded_module(loaded_name, module, resolved_path)
+            return None, module
+    return None, None
+
+
 class _YamlLoader(Protocol):
     """声明插件加载只依赖的 YAML 解析接口"""
 
@@ -244,15 +283,12 @@ def _load_module(path: Path, module_name: str, *, fresh: bool = False) -> Module
         return None
     resolved_path = path.resolve()
     with _module_index_lock:
-        _refresh_module_index()
-
-        existing = _module_index_by_name.get(module_name)
-        if not fresh and existing is not None and existing.resolved_path == resolved_path:
-            return existing.module
-
-        indexed_module = _module_index_by_path.get(resolved_path)
-        if not fresh and indexed_module is not None:
-            return indexed_module
+        if not fresh:
+            named_match, path_match = _find_loaded_module(resolved_path, module_name)
+            if named_match is not None:
+                return named_match
+            if path_match is not None:
+                return path_match
 
         spec = importlib.util.spec_from_file_location(module_name, str(path))
         if spec is None or spec.loader is None:

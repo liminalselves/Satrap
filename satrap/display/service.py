@@ -21,6 +21,7 @@ import mimetypes, base64
 
 from satrap.core.type.plugin.compatibility import PluginEnvironment
 
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 import asyncio
@@ -108,6 +109,8 @@ from satrap.core.framework.Base.execution.engine import configuration
 from satrap.core.utils.media import visual_enabled, MAX_MEDIA_ITEMS, MAX_MEDIA_BYTES
 from satrap.core.config.conversation_data import ConversationDataConflict
 from satrap.core.config.conversation_runtime import perform_data_operation
+
+_ACTIVE_CATALOG_SNAPSHOT: ContextVar[PluginCatalog | None] = ContextVar("chat_active_catalog_snapshot", default=None)
 
 
 def build_llm(cfg: LLMConfig) -> AsyncLLM:
@@ -344,17 +347,23 @@ class ChatService:
         configured_roots = list(workspace_roots or [])
         if configured_roots == ["."]:
             configured_roots = []   # 旧版自动生成的默认值改为本机磁盘视图
+        self._default_workspace_roots_mode = False
         if not configured_roots:
-            configured_roots = ([Path(f"{drive}:/") for drive in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                 if Path(f"{drive}:/").is_dir()] if os.name == "nt" else [Path("/")])
-        resolved_roots: list[Path] = []
-        for raw_root in configured_roots:
-            root = Path(raw_root).expanduser().resolve()
-            if not root.is_dir():
-                raise ValueError(f"工作区根目录不存在或不是目录: {raw_root}")
-            if root not in resolved_roots:
-                resolved_roots.append(root)
-        if not resolved_roots:
+            if os.name == "nt":
+                # 延后到浏览根目录时再探测盘符, 避免离线网络盘阻塞 Chat 服务启动
+                self._default_workspace_roots_mode = True
+                resolved_roots = []
+            else:
+                resolved_roots = [Path("/").resolve()]
+        else:
+            resolved_roots = []
+            for raw_root in configured_roots:
+                root = Path(raw_root).expanduser().resolve()
+                if not root.is_dir():
+                    raise ValueError(f"工作区根目录不存在或不是目录: {raw_root}")
+                if root not in resolved_roots:
+                    resolved_roots.append(root)
+        if not self._default_workspace_roots_mode and not resolved_roots:
             raise ValueError("至少需要配置一个工作区根目录")
         self._workspace_roots = tuple(resolved_roots)
         denied_roots = [get_data_dir().resolve()]
@@ -363,7 +372,7 @@ class ChatService:
             if denied_root not in denied_roots:
                 denied_roots.append(denied_root)
         self._denied_workspace_roots = tuple(denied_roots)
-        if any(self._is_workspace_denied(root) for root in self._workspace_roots):
+        if not self._default_workspace_roots_mode and any(self._is_workspace_denied(root) for root in self._workspace_roots):
             raise ValueError("工作区根目录不能位于受保护的 .satrap 数据目录内")
         self._conversations: dict[str, _Conversation] = {}
         self._operations: dict[str, _ConversationOperation] = {}
@@ -1210,6 +1219,10 @@ class ChatService:
         self._apply_chat_model_runtime(conv, config)
         logger.info(f"[聊天] 会话模型配置已在本轮结束后刷新: {conv.conversation_id}")
 
+    def _catalog_snapshot(self) -> PluginCatalog:
+        """读取当前操作共享的固定插件目录快照, 避免单次操作反复扫描磁盘。"""
+        return _ACTIVE_CATALOG_SNAPSHOT.get() or self._plugins.catalog.snapshot()
+
     def _runtime_fingerprint(
         self,
         model: str,
@@ -1217,6 +1230,7 @@ class ChatService:
         system_prompt: str | None,
         project_id: str | None,
         temperature: float | None,
+        catalog: PluginCatalog | None = None,
     ) -> str:
         """
         计算会话运行时构建指纹
@@ -1226,14 +1240,16 @@ class ChatService:
         - system_prompt: 系统提示词
         - project_id: 项目 ID
         - temperature: Chat 会话级温度覆盖
+        - catalog: 可选已固定的插件目录快照
 
         返回:
         - str: 模型完整配置, 插件状态和会话设置的稳定哈希
         """
         cfg = self._require_model(model)
+        active_catalog = catalog or self._catalog_snapshot()
         plugin_specs = [
             spec
-            for spec in self._plugins.resolve_specs(PluginConfigManager())
+            for spec in self._plugins.resolve_specs(PluginConfigManager(), catalog=active_catalog)
             if spec.enabled
         ]
         payload: dict[str, Any] = {
@@ -1449,23 +1465,29 @@ class ChatService:
         """
         model = await self._initial_model(model)
         conversation_id = uuid.uuid4().hex
-        fingerprint = self._runtime_fingerprint(
-            model,
-            system_prompt=system_prompt,
-            project_id=project_id,
-            temperature=temperature,
-        )
-        await self._create_conversation_runtime(
-            conversation_id,
-            model,
-            system_prompt=system_prompt,
-            think=think,
-            project_id=project_id,
-            temperature=temperature,
-            persisted=True,
-            build_fingerprint=fingerprint,
-            default_agent_prompt_enabled=default_agent_prompt_enabled,
-        )
+        catalog = self._catalog_snapshot()
+        token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+        try:
+            fingerprint = self._runtime_fingerprint(
+                model,
+                system_prompt=system_prompt,
+                project_id=project_id,
+                temperature=temperature,
+                catalog=catalog,
+            )
+            await self._create_conversation_runtime(
+                conversation_id,
+                model,
+                system_prompt=system_prompt,
+                think=think,
+                project_id=project_id,
+                temperature=temperature,
+                persisted=True,
+                build_fingerprint=fingerprint,
+                default_agent_prompt_enabled=default_agent_prompt_enabled,
+            )
+        finally:
+            _ACTIVE_CATALOG_SNAPSHOT.reset(token)
         if default_agent_prompt_enabled:
             await self.set_default_agent_prompt(conversation_id, default_agent_prompt_enabled)
         return conversation_id
@@ -1500,23 +1522,29 @@ class ChatService:
         temperature = validate_temperature(temperature)
         model = existing.model if model is None and existing else await self._initial_model(model)
         target_id = conversation_id or uuid.uuid4().hex
-        fingerprint = self._runtime_fingerprint(
-            model,
-            system_prompt=system_prompt,
-            project_id=project_id,
-            temperature=temperature,
-        )
-        await self._create_conversation_runtime(
-            target_id,
-            model,
-            system_prompt=system_prompt,
-            think=think,
-            project_id=project_id,
-            temperature=temperature,
-            persisted=False,
-            build_fingerprint=fingerprint,
-            default_agent_prompt_enabled=default_agent_prompt_enabled,
-        )
+        catalog = self._catalog_snapshot()
+        token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+        try:
+            fingerprint = self._runtime_fingerprint(
+                model,
+                system_prompt=system_prompt,
+                project_id=project_id,
+                temperature=temperature,
+                catalog=catalog,
+            )
+            await self._create_conversation_runtime(
+                target_id,
+                model,
+                system_prompt=system_prompt,
+                think=think,
+                project_id=project_id,
+                temperature=temperature,
+                persisted=False,
+                build_fingerprint=fingerprint,
+                default_agent_prompt_enabled=default_agent_prompt_enabled,
+            )
+        finally:
+            _ACTIVE_CATALOG_SNAPSHOT.reset(token)
         return target_id
 
     async def _expire_preloaded(self, conversation_id: str, expected: _Conversation) -> None:
@@ -1584,10 +1612,11 @@ class ChatService:
         返回:
         - list[PluginRuntimeState]: 插件运行状态
         """
+        catalog = self._catalog_snapshot()
         states: list[PluginRuntimeState] = []
         result = await reconcile_plugin_states_async(
             states,
-            resolve_runtime_specs(session, self._plugins.resolve_specs(PluginConfigManager()), self._plugins.catalog),
+            resolve_runtime_specs(session, self._plugins.resolve_specs(PluginConfigManager(), catalog=catalog), catalog),
             session.install_plugin,
             session.uninstall_plugin,
         )
@@ -2058,38 +2087,44 @@ class ChatService:
             temperature_raw = settings.get("temperature", conv.temperature)
             temperature = validate_temperature(temperature_raw)
             effective_think = think if think is not None else conv.default_think
-            fingerprint = self._runtime_fingerprint(
-                model,
-                system_prompt=system_prompt,
-                project_id=project_id,
-                temperature=temperature,
-            )
+            catalog = self._catalog_snapshot()
+            token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+            try:
+                fingerprint = self._runtime_fingerprint(
+                    model,
+                    system_prompt=system_prompt,
+                    project_id=project_id,
+                    temperature=temperature,
+                    catalog=catalog,
+                )
 
-            if runtime_missing or fingerprint != conv.build_fingerprint:
-                logger.info(f"[聊天] 预加载运行时缺失或配置已变化, 重新加载会话: {conv.conversation_id}")
-                subscribers = conv.subscribers
-                if not runtime_missing:
-                    if conv.preload_expiry_task is not None:
-                        conv.preload_expiry_task.cancel()
-                    self._conversations.pop(conv.conversation_id, None)
-                    await self._dispose_conversation_runtime(conv)
-                try:
-                    conv = await self._create_conversation_runtime(
-                        conv.conversation_id,
-                        model,
-                        system_prompt=system_prompt,
-                        think=effective_think,
-                        project_id=project_id,
-                        temperature=temperature,
-                        persisted=False,
-                        build_fingerprint=fingerprint,
-                        default_agent_prompt_enabled=prompt_enabled,
-                        preload_lock=lock,
-                        subscribers=subscribers,
-                    )
-                except Exception:
-                    self._storage.purge_session(self._platform_id, conv.conversation_id)
-                    raise
+                if runtime_missing or fingerprint != conv.build_fingerprint:
+                    logger.info(f"[聊天] 预加载运行时缺失或配置已变化, 重新加载会话: {conv.conversation_id}")
+                    subscribers = conv.subscribers
+                    if not runtime_missing:
+                        if conv.preload_expiry_task is not None:
+                            conv.preload_expiry_task.cancel()
+                        self._conversations.pop(conv.conversation_id, None)
+                        await self._dispose_conversation_runtime(conv)
+                    try:
+                        conv = await self._create_conversation_runtime(
+                            conv.conversation_id,
+                            model,
+                            system_prompt=system_prompt,
+                            think=effective_think,
+                            project_id=project_id,
+                            temperature=temperature,
+                            persisted=False,
+                            build_fingerprint=fingerprint,
+                            default_agent_prompt_enabled=prompt_enabled,
+                            preload_lock=lock,
+                            subscribers=subscribers,
+                        )
+                    except Exception:
+                        self._storage.purge_session(self._platform_id, conv.conversation_id)
+                        raise
+            finally:
+                _ACTIVE_CATALOG_SNAPSHOT.reset(token)
 
             if "default_agent_prompt_enabled" in settings or prompt_enabled:
                 self._save_default_agent_prompt(conv, prompt_enabled)
@@ -2977,12 +3012,87 @@ class ChatService:
             raise ValueError(f"路径不存在或不是目录: {path}")
         if self._is_workspace_denied(candidate):
             raise ValueError("路径位于受保护的 .satrap 数据目录内")
+        if self._default_workspace_roots_mode:
+            if not candidate.anchor:
+                raise ValueError(f"路径越出允许的工作区根目录: {path}")
+            return candidate
         if not any(
             candidate == root or candidate.is_relative_to(root)
             for root in self._workspace_roots
         ):
             raise ValueError(f"路径越出允许的工作区根目录: {path}")
         return candidate
+
+    _REMOTE_DRIVE_PREFIXES = (
+        "\\Device\\LanmanRedirector\\",
+        "\\Device\\Mup\\",
+        "\\Device\\WebDavRedirector\\",
+        "\\Device\\RdpDr\\",
+    )
+
+    def _enumerate_default_workspace_roots(self) -> tuple[Path, ...]:
+        """按需枚举本机可用工作区根目录, 对网络映射盘设短超时避免离线盘长时间阻塞。"""
+        if os.name != "nt":
+            root = Path("/").resolve()
+            return () if self._is_workspace_denied(root) else (root,)
+        import ctypes
+        import threading
+
+        kernel32 = ctypes.windll.kernel32
+        mask = int(kernel32.GetLogicalDrives())
+        local_drives: list[str] = []
+        remote_drives: list[str] = []
+        buf = ctypes.create_unicode_buffer(1024)
+        for index in range(26):
+            if not (mask & (1 << index)):
+                continue
+            drive = chr(65 + index)
+            if kernel32.QueryDosDeviceW(f"{drive}:", buf, 1024) and buf.value.startswith(self._REMOTE_DRIVE_PREFIXES):
+                remote_drives.append(drive)
+            else:
+                local_drives.append(drive)
+
+        roots: list[Path] = []
+        for drive in local_drives:
+            candidate = Path(f"{drive}:/")
+            try:
+                if candidate.is_dir() and not self._is_workspace_denied(candidate):
+                    roots.append(candidate)
+            except OSError:
+                continue
+
+        if remote_drives:
+            reachable: dict[str, bool] = {}
+            done = threading.Event()
+            remaining_count = len(remote_drives)
+            lock = threading.Lock()
+
+            def _probe(drive_letter: str) -> None:
+                nonlocal remaining_count
+                ok = False
+                try:
+                    ok = Path(f"{drive_letter}:/").is_dir()
+                except OSError:
+                    ok = False
+                with lock:
+                    reachable[drive_letter] = ok
+                    remaining_count -= 1
+                    if remaining_count <= 0:
+                        done.set()
+
+            for drive in remote_drives:
+                threading.Thread(target=_probe, args=(drive,), daemon=True).start()
+            done.wait(timeout=0.25)
+            with lock:
+                snapshot = dict(reachable)
+            for drive in remote_drives:
+                if snapshot.get(drive):
+                    candidate = Path(f"{drive}:/")
+                    if not self._is_workspace_denied(candidate):
+                        roots.append(candidate)
+
+        roots.sort(key=lambda item: str(item))
+        return tuple(roots)
 
     def _is_workspace_denied(self, path: Path) -> bool:
         """
@@ -3015,9 +3125,10 @@ class ChatService:
         - dict[str, object]: 目录浏览结果
         """
         if not path.strip():
+            default_roots = self._enumerate_default_workspace_roots() if self._default_workspace_roots_mode else self._workspace_roots
             roots = [
                 {"name": root.name or str(root), "path": str(root)}
-                for root in self._workspace_roots
+                for root in default_roots
             ]
             return {"ok": True, "path": "", "parent": None, "dirs": roots}
         try:
@@ -3039,9 +3150,12 @@ class ChatService:
                 if (
                     resolved_child.is_dir()
                     and not self._is_workspace_denied(resolved_child)
-                    and any(
-                        resolved_child == root or resolved_child.is_relative_to(root)
-                        for root in self._workspace_roots
+                    and (
+                        self._default_workspace_roots_mode
+                        or any(
+                            resolved_child == root or resolved_child.is_relative_to(root)
+                            for root in self._workspace_roots
+                        )
                     )
                 ):
                     dirs.append({"name": child.name, "path": str(resolved_child)})
@@ -3049,7 +3163,7 @@ class ChatService:
                 continue
 
         parent: str | None
-        if p in self._workspace_roots:
+        if (self._default_workspace_roots_mode and p == Path(p.anchor)) or p in self._workspace_roots:
             parent = ""
         else:
             parent = str(p.parent)

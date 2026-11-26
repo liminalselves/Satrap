@@ -90,13 +90,15 @@ def request(url: str, method: str = "GET", timeout: float = 3) -> dict:
 def wait_health(url: str, process: subprocess.Popen | None = None, timeout: float = 60) -> dict:
     """等待 HTTP 服务就绪, 子进程提前退出时立即报错"""
     deadline = time.monotonic() + timeout
+    delay = 0.05
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             raise RuntimeError(f"服务提前退出, 退出码 {process.returncode}; 请查看 .satrap/release-logs")
         try:
             return request(url)
         except (OSError, ValueError):
-            time.sleep(0.2)
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.2)
     raise RuntimeError(f"服务启动超时: {url}; 请查看 .satrap/release-logs")
 
 
@@ -460,6 +462,7 @@ def start(no_browser: bool, control_port: int = 19871, chat_port: int = 19872) -
 
         log_dir = DATA / "release-logs"
         log_dir.mkdir(exist_ok=True)
+        launched: list[tuple[subprocess.Popen, str]] = []
         for name, module, port, health_url in (
             ("control", "satrap.core.backend.control_server", control_port, CONTROL_URL + "/status"),
             ("chat", "satrap.display.server", chat_port, CHAT_URL + "/api/chat/health"),
@@ -474,6 +477,8 @@ def start(no_browser: bool, control_port: int = 19871, chat_port: int = 19872) -
             )
             processes.append(process)
             job.assign(process)
+            launched.append((process, health_url))
+        for process, health_url in launched:
             wait_health(health_url, process)
         print("正在启动平台后端...", flush=True)
         request(CONTROL_URL + "/start", "POST", timeout=30)

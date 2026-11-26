@@ -20,7 +20,6 @@ import re
 
 from satrap.core.utils.outbound import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
-    safe_async_get,
     trusted_hosts_from_env,
 )
 from satrap.core.utils.paths import MediaSourcePermissionError, ensure_allowed_media_path, file_uri_to_path, get_media_storage_root, normalize_media_source
@@ -117,6 +116,8 @@ async def download_file(
     返回:
     - str: 异步下载文件到指定路径
     """
+    from satrap.core.utils.outbound import safe_async_get
+
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     response = await safe_async_get(
         url,
