@@ -1,63 +1,60 @@
-import { isValidElement, memo, type ComponentPropsWithoutRef, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
-import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import { CopyButton } from '@/components/ui/CopyButton';
-import 'katex/dist/katex.min.css';
+import { MARKDOWN_COMPONENTS } from './MarkdownComponents';
+import { hasMathSyntax, splitStreamingMarkdownBlocks } from './markdownBlocks';
 
-const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkMath];
-const MARKDOWN_REHYPE_PLUGINS = [rehypeKatex];
+const PLAIN_REMARK_PLUGINS = [remarkGfm];
+const LazyMarkdownMathContent = lazy(() => import('./MarkdownMathContent'));
 
-function extractNodeText(node: ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(extractNodeText).join('');
-  if (isValidElement<{ children?: ReactNode }>(node)) return extractNodeText(node.props.children);
-  return '';
-}
-
-function MarkdownCodeBlock({ children, ...props }: ComponentPropsWithoutRef<'pre'>) {
-  const text = extractNodeText(children).replace(/\n$/, '');
+const PlainMarkdown = memo(function PlainMarkdown({ content }: { content: string }) {
   return (
-    <div className="markdown-code-block">
-      <CopyButton
-        text={text}
-        title="复制代码"
-        className="markdown-code-copy p-1.5"
-      />
-      <pre {...props}>{children}</pre>
-    </div>
-  );
-}
-
-function MarkdownLink({ href, children, node: _node, ...props }: ComponentPropsWithoutRef<'a'> & { node?: unknown }) {
-  const openNewTab = typeof href === 'string' && href.trim().length > 0 && !href.startsWith('#');
-  return (
-    <a
-      href={href}
-      {...(openNewTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
-      {...props}
+    <ReactMarkdown
+      remarkPlugins={PLAIN_REMARK_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
     >
-      {children}
-    </a>
+      {content}
+    </ReactMarkdown>
   );
-}
+});
 
-const MARKDOWN_COMPONENTS = {
-  pre: MarkdownCodeBlock,
-  a: MarkdownLink,
-};
+const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
+  if (!hasMathSyntax(content)) {
+    return <PlainMarkdown content={content} />;
+  }
+  return (
+    <Suspense fallback={<PlainMarkdown content={content} />}>
+      <LazyMarkdownMathContent content={content} />
+    </Suspense>
+  );
+});
 
-const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+const MarkdownContent = memo(function MarkdownContent({
+  content,
+  streaming = false,
+}: {
+  content: string;
+  streaming?: boolean;
+}) {
+  const split = useMemo(
+    () => (streaming ? splitStreamingMarkdownBlocks(content) : null),
+    [content, streaming],
+  );
+
+  if (split && split.stable.length > 0) {
+    return (
+      <div className="markdown-body">
+        {split.stable.map((block, index) => (
+          <MarkdownBlock key={index} content={block} />
+        ))}
+        <MarkdownBlock content={split.tail} />
+      </div>
+    );
+  }
+
   return (
     <div className="markdown-body">
-      <ReactMarkdown
-        remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-        rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {content}
-      </ReactMarkdown>
+      <MarkdownBlock content={content} />
     </div>
   );
 });

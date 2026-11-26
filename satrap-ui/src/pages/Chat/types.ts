@@ -55,5 +55,17 @@ export interface ChatMessage {
   contextStats?: ContextTurnStats | null;
 }
 
+// 聊天设置
+export interface ChatSettings {
+  model: string;   // 模型配置名
+  think: string;   // 思考强度, default 不发送思考参数
+  temperature: number | null;   // 会话温度覆盖, null 跟随模型配置
+  requestTemperature?: number | null;   // 后端解析的下一轮拟发送温度, null 表示不发送
+  commandHistoryEnabled: boolean;   // 是否将已执行命令及回复写入模型上下文
+  defaultAgentPromptEnabled: boolean;   // 是否在本会话补充内置 Agent 提示
+  maxIterations?: number;   // 最大工具迭代次数, undefined 沿用会话定义默认
+  systemPrompt: string;   // 系统提示词
+}
+
 // 一个会话
 export type Conversation = ConversationState<ChatMessage>;

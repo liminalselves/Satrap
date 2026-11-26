@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { ToolCall } from '@/api/chat';
 import { CopyButton } from '@/components/ui/CopyButton';
+import { Button } from '@/components/ui/Button';
 import { Logo } from '@/components/common/Logo';
 import { cn } from '@/utils/cn';
 import { MediaAttachment } from './MediaAttachment';
@@ -24,10 +25,16 @@ import type { ChatMessage } from './types';
 
 const LazyMarkdownContent = lazy(() => import('./MarkdownContent'));
 
-const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+const MarkdownContent = memo(function MarkdownContent({
+  content,
+  streaming,
+}: {
+  content: string;
+  streaming?: boolean;
+}) {
   return (
     <Suspense fallback={<div className="markdown-body whitespace-pre-wrap">{content}</div>}>
-      <LazyMarkdownContent content={content} />
+      <LazyMarkdownContent content={content} streaming={streaming} />
     </Suspense>
   );
 });
@@ -310,7 +317,7 @@ export const MessageBubble = memo(function MessageBubble({
               const isLastGroup = group.index === message.segments!.length - 1;
               return (
                 <div key={`content-${group.index}`} className="min-w-0 max-w-full text-[14.5px] leading-7 text-fg break-words">
-                  <MarkdownContent content={group.content} />
+                  <MarkdownContent content={group.content} streaming={Boolean(message.streaming && isLastGroup)} />
                   {message.streaming && isLastGroup && <span className="chat-caret" aria-hidden />}
                 </div>
               );
@@ -327,7 +334,7 @@ export const MessageBubble = memo(function MessageBubble({
             )}
             {hasContent && (
               <div className="min-w-0 max-w-full text-[14.5px] leading-7 text-fg break-words">
-                <MarkdownContent content={message.content} />
+                <MarkdownContent content={message.content} streaming={Boolean(message.streaming)} />
                 {message.streaming && <span className="chat-caret" aria-hidden />}
               </div>
             )}
@@ -355,6 +362,45 @@ export const MessageBubble = memo(function MessageBubble({
   );
 });
 
+export const ChatMessageList = memo(function ChatMessageList({
+  messages,
+  conversationId,
+  hasOlder,
+  onLoadOlder,
+  onRetry,
+  onFork,
+  onSelectVariant,
+}: {
+  messages: ChatMessage[];
+  conversationId: string;
+  hasOlder?: boolean;
+  onLoadOlder: () => void;
+  onRetry: () => void;
+  onFork: (turnIndex: number) => void;
+  onSelectVariant: (turnIndex: number, variantIndex: number) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-6 md:gap-7">
+      {hasOlder && (
+        <div className="flex justify-center">
+          <Button variant="ghost" size="sm" onClick={onLoadOlder}>加载更早消息</Button>
+        </div>
+      )}
+      {messages.map((msg, idx) => (
+        <MessageBubble
+          key={msg.renderKey ?? msg.id}
+          message={msg}
+          conversationId={conversationId}
+          isLast={idx === messages.length - 1}
+          onRetry={onRetry}
+          onFork={onFork}
+          onSelectVariant={onSelectVariant}
+        />
+      ))}
+    </div>
+  );
+});
+
 const SUGGESTIONS: { title: string; desc: string; tint: 'accent' | 'orange' | 'purple' | 'teal' }[] = [
   { title: '解释一段代码', desc: '粘贴代码, 逐行说明它做了什么', tint: 'accent' },
   { title: '排查一个报错', desc: '附上堆栈, 定位可能原因', tint: 'orange' },
@@ -363,7 +409,7 @@ const SUGGESTIONS: { title: string; desc: string; tint: 'accent' | 'orange' | 'p
 ];
 
 // 空会话欢迎页 (对齐预览)
-export function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) => void }) {
+export const EmptyWelcome = memo(function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) => void }) {
   return (
     <div className="mx-auto flex h-full max-w-2xl flex-col items-center justify-center px-4 pb-8 text-center md:px-6">
       <div className="relative mb-6 animate-rise">
@@ -388,4 +434,4 @@ export function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) 
       </div>
     </div>
   );
-}
+});

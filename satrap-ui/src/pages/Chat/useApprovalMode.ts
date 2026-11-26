@@ -7,7 +7,7 @@ export function useApprovalMode(conversationId: string, draft?: {
   available: boolean;
   pending: boolean;
   onChange: (mode: ApprovalMode) => void;
-}) {
+}, autoLoad = true) {
   const [state, setState] = useState<ApprovalState | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -44,9 +44,9 @@ export function useApprovalMode(conversationId: string, draft?: {
     setError('');
     setSaving(false);
     const controller = new AbortController();
-    void refresh(controller.signal);
+    if (autoLoad) void refresh(controller.signal);
     return () => { invalidate(); controller.abort(); };
-  }, [refresh, invalidate]);
+  }, [refresh, invalidate, autoLoad]);
 
   const save = async (mode: ApprovalMode) => {
     if (!conversationId && draft) {

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ArrowLeft, Moon, PanelLeft, Settings2, Sun } from 'lucide-react';
 import { Badge } from '@/components/kit/Badge';
 import { Logo } from '@/components/common/Logo';
@@ -5,7 +6,7 @@ import { cn } from '@/utils/cn';
 
 export type ChatTheme = 'dark' | 'light';
 
-export function ChatHeader({
+export const ChatHeader = memo(function ChatHeader({
   theme,
   title,
   subtitle,
@@ -83,4 +84,4 @@ export function ChatHeader({
       </div>
     </header>
   );
-}
+});
