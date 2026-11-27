@@ -23,11 +23,16 @@ from satrap.core.storage.persist import atomic_write_json
 from dataclasses import asdict
 from satrap.core.type.plugin.compatibility import PluginEnvironment
 
+from collections import OrderedDict
+from collections.abc import Iterable
+import copy
+import os
 import threading
 from pathlib import Path
 from typing import Any, cast
 import json
 from satrap.core.storage.file_lock import FileLock
+from satrap.core.utils.file_snapshot import file_fingerprint
 from satrap.core.config.document import ConfigRevisionConflict, config_document_revision
 
 from satrap.edictum.plugin.catalog import PluginCatalog
@@ -64,6 +69,19 @@ def _default_state_path() -> Path:
     """
 
     return get_config_path("chat_plugins.json")
+
+
+_CHAT_STATE_CACHE: OrderedDict[tuple[str, object, str], dict[str, dict[str, Any]]] = OrderedDict()
+_CHAT_STATE_CACHE_LOCK = threading.RLock()
+_CHAT_STATE_CACHE_MAX = 16
+
+
+def _invalidate_chat_state_cache(state_path: Path) -> None:
+    """清理指定状态路径的所有只读解析缓存"""
+    norm_path = os.path.normcase(os.path.abspath(state_path))
+    with _CHAT_STATE_CACHE_LOCK:
+        for key in [k for k in _CHAT_STATE_CACHE if k[0] == norm_path]:
+            _CHAT_STATE_CACHE.pop(key, None)
 
 
 class ChatPluginRegistry:
@@ -103,7 +121,23 @@ class ChatPluginRegistry:
             previous = self._states
             self._states = {}
             if not self.state_path.is_file():
+                if strict:
+                    _invalidate_chat_state_cache(self.state_path)
                 return
+            if strict:
+                _invalidate_chat_state_cache(self.state_path)
+            else:
+                signature = file_fingerprint(self.state_path, missing_ok=True)
+                if signature is None:
+                    return
+                norm_path = os.path.normcase(os.path.abspath(self.state_path))
+                cache_key = (norm_path, signature, self.catalog.snapshot_token())
+                with _CHAT_STATE_CACHE_LOCK:
+                    cached = _CHAT_STATE_CACHE.get(cache_key)
+                    if cached is not None:
+                        _CHAT_STATE_CACHE.move_to_end(cache_key)
+                        self._states = copy.deepcopy(cached)
+                        return
             try:
                 raw = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if strict and not isinstance(raw, dict):
@@ -121,6 +155,12 @@ class ChatPluginRegistry:
                 from satrap.edictum.approval_migration import migrate_approval_specs
                 migrated = migrate_approval_specs([{"name": name, **state} for name, state in self._states.items()], self.catalog)
                 self._states = {item["name"]: {key: value for key, value in item.items() if key != "name"} for item in migrated}
+                if not strict:
+                    with _CHAT_STATE_CACHE_LOCK:
+                        _CHAT_STATE_CACHE[cache_key] = copy.deepcopy(self._states)
+                        _CHAT_STATE_CACHE.move_to_end(cache_key)
+                        while len(_CHAT_STATE_CACHE) > _CHAT_STATE_CACHE_MAX:
+                            _CHAT_STATE_CACHE.popitem(last=False)
             except (OSError, ValueError) as e:
                 if strict:
                     self._states = previous
@@ -151,6 +191,31 @@ class ChatPluginRegistry:
     def _save(self) -> None:
         """写 json 启用状态 (调用方需已持有锁)"""
         atomic_write_json(self.state_path, self._states, indent=2)
+        _invalidate_chat_state_cache(self.state_path)
+
+    def summary_states(self, names: Iterable[str]) -> dict[str, tuple[bool, bool]]:
+        """
+        轻量批量查询插件在 Chat 侧的 (enabled, configured) 状态, 避免构建完整能力列表
+
+        参数:
+        - names: 插件名称集合
+
+        返回:
+        - 插件名称到 (enabled, configured) 的映射
+        """
+        result: dict[str, tuple[bool, bool]] = {}
+        with self._lock:
+            for name in names:
+                configured = name in self._states
+                state = self._states.get(name)
+                if state is None:
+                    result[name] = (name == "debug_logger", False)
+                    continue
+                if name == "friend_manager":
+                    from satrap.edictum.friend_migration import migrate_friend_switch_specs
+                    state = migrate_friend_switch_specs([{"name": name, **state}], PluginConfigManager())[0]
+                result[name] = (bool(state.get("enabled", False)), configured)
+        return result
 
     # ---------- 扫描 ----------
 

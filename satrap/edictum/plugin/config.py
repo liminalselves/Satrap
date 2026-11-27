@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from satrap.core.storage.persist import atomic_write_json
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, cast
 import hashlib
@@ -359,6 +360,29 @@ class PluginConfigManager:
         """
         states, _ = self._host_snapshot()
         return {name: PluginHostState(**state) for name, state in states.items()}
+
+    def host_states_for(self, names: Iterable[str]) -> dict[str, PluginHostState]:
+        """
+        批量查询一组插件的宿主状态, 仅读取一次 .host-state.json 快照
+
+        参数:
+        - names: 插件名称集合
+
+        返回:
+        - 插件名称到独立宿主状态副本的映射
+        """
+        requested = list(names)
+        for name in requested:
+            if not is_valid_plugin_name(name):
+                raise ValueError(f"非法插件名称: {name}")
+        states, degraded = self._host_snapshot()
+        default_state = _disabled_host_state() if degraded else PluginHostState(
+            execution_enabled=True, revision=0, updated_at=None, execution_updated_at=None
+        )
+        return {
+            name: PluginHostState(**states[name]) if name in states else PluginHostState(**default_state)
+            for name in requested
+        }
 
     def host_state(self, name: str) -> PluginHostState:
         """

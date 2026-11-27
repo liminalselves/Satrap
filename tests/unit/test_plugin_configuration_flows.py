@@ -1176,3 +1176,55 @@ async def test_plugin_snapshot_request_falls_back_from_404_runtime_endpoint_and_
         control_server._invalidate_runtime_probe_caches()
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_plugin_catalog_snapshot_includes_health_and_payloads_are_isolated(tmp_path, monkeypatch):
+    """GET /config/snapshot?resource=plugin_catalog&include=health 一次返回目录、健康与版本, list_payloads 返回深拷贝隔离"""
+    import asyncio
+    from satrap.core.backend import control_server
+    from satrap.core.server_auth import ServerAuth
+
+    plugin_dir = tmp_path / "user" / "probe"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "meta.yaml").write_text("name: probe\nversion: '1.0.0'\ndescription: test\n", encoding="utf-8")
+    catalog = PluginCatalog(tmp_path / "builtin", tmp_path / "user").snapshot()
+
+    payloads_one = catalog.list_payloads()
+    payloads_one[0]["description"] = "mutated-outside"
+    payloads_one[0]["interop"]["mutated"] = True
+    payloads_two = catalog.list_payloads()
+    assert payloads_two[0]["description"] == "test"
+    assert "mutated" not in payloads_two[0]["interop"]
+
+    monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
+    main = tmp_path / "config.yaml"
+    main.write_text("platforms: []\n", encoding="utf-8")
+    monkeypatch.setattr(control_server, "CONFIG_PATH", main)
+    monkeypatch.setattr(control_server, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(control_server, "_CONFIG_VERSION_SERVICES", {})
+    monkeypatch.setattr("satrap.core.config.versions.PLUGINS_PRESET_DIR", tmp_path / "builtin")
+    monkeypatch.setattr("satrap.core.config.versions.USER_PLUGINS_DIR", tmp_path / "user")
+    monkeypatch.setattr("satrap.core.config.versions.CONFIG_DIR", tmp_path / "plugin-defaults")
+    monkeypatch.setattr(control_server.PluginCatalog, "snapshot", lambda _: catalog)
+    monkeypatch.setattr("satrap.edictum.plugin.config.CONFIG_DIR", tmp_path / "plugin-defaults")
+    monkeypatch.setattr(control_server, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "plugin-defaults"))
+    monkeypatch.setattr(control_server, "ChatPluginRegistry", lambda: ChatPluginRegistry(tmp_path / "chat.json"))
+    monkeypatch.setattr(control_server, "_plugin_runtime_targets", lambda *args: [("Chat", "http://chat/reconcile"), ("Edictum", "http://backend/api/edictum/plugins/reconcile")])
+    monkeypatch.setattr(control_server, "_plugin_snapshot_request", lambda target, url, name: {"target": target, "status": "stopped", "instances": []})
+    token = "snapshot-health-token-at-least-thirty-two-characters"
+    monkeypatch.setattr(control_server, "_CONTROL_AUTH", ServerAuth.create("127.0.0.1", 0, token=token))
+
+    raw = "/config/snapshot?resource=plugin_catalog&include=health"
+    response = await control_server._handle_route_dispatch(
+        control_server._RouteContext("GET", "/config/snapshot", raw, asyncio.StreamReader(), b"")
+    ) if hasattr(control_server, "_handle_route_dispatch") else await control_server._route_config_document(
+        control_server._RouteContext("GET", "/config/snapshot", raw, asyncio.StreamReader(), b"")
+    )
+    assert response is not None and response[0] == 200
+    body = response[1]
+    assert set(body["versions"]) == {"plugin_catalog", "edictum_configs", "chat_plugins"}
+    assert len(body["data"]) == 1
+    assert body["data"][0]["name"] == "probe"
+    assert "health" in body["data"][0]
+    assert body["data"][0]["health"]["state"] == "disabled"

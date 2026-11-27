@@ -907,6 +907,34 @@ def _session_class_config_service() -> SessionClassConfigService:
     )
 
 
+_DEFAULT_EDICTUM_TYPE_REGISTRY_FACTORY = create_default_edictum_type_registry
+_CACHED_EDICTUM_TYPE_REGISTRY: Any = None
+_EDICTUM_REGISTRY_LOCK = threading.Lock()
+
+
+def _edictum_type_registry():
+    """在默认类型注册表构造器未被替换时复用只读 EdictumTypeRegistry"""
+    global _CACHED_EDICTUM_TYPE_REGISTRY
+    if create_default_edictum_type_registry is not _DEFAULT_EDICTUM_TYPE_REGISTRY_FACTORY:
+        return create_default_edictum_type_registry()
+    if _CACHED_EDICTUM_TYPE_REGISTRY is None:
+        with _EDICTUM_REGISTRY_LOCK:
+            if _CACHED_EDICTUM_TYPE_REGISTRY is None:
+                _CACHED_EDICTUM_TYPE_REGISTRY = create_default_edictum_type_registry()
+    return _CACHED_EDICTUM_TYPE_REGISTRY
+
+
+def _edictum_storage_path(config_data: dict[str, Any]) -> Path | None:
+    """从主配置解析 Edictum 命名配置存储路径"""
+    raw_path = config_data.get("edictum_config_path")
+    if not raw_path:
+        return None
+    storage_path = Path(str(raw_path))
+    if not storage_path.is_absolute():
+        storage_path = PROJECT_ROOT / storage_path
+    return storage_path
+
+
 def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConfigService:
     """
     根据当前后端配置创建共享 Edictum 冷配置服务
@@ -920,16 +948,11 @@ def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConf
     timings = PhaseTimings()
     with timings.phase('main_config_read_ms'):
         config_data = load_config_document(CONFIG_PATH)
-    raw_path = config_data.get("edictum_config_path")
-    storage_path: Path | None = None
-    if raw_path:
-        storage_path = Path(str(raw_path))
-        if not storage_path.is_absolute():
-            storage_path = PROJECT_ROOT / storage_path
+    storage_path = _edictum_storage_path(config_data)
     with timings.phase('dependencies_ms'):
         models = _model_config_service().manager
     with timings.phase('edictum_read_ms'):
-        registry = create_default_edictum_type_registry()
+        registry = _edictum_type_registry()
         manager = EdictumConfigManager(registry, storage_path=storage_path, plugin_catalog=catalog, models=models)
         service = EdictumConfigService(
             manager, registry, models=models, rag=RagService(_configured_storage_layout(config_data), models, "local"),
@@ -937,6 +960,9 @@ def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConf
         )
     logger.debug(f"[Edictum 配置] 服务读取完成, timings_ms={timings.to_payload()}")
     return service
+
+
+_DEFAULT_EDICTUM_CONFIG_SERVICE = _edictum_config_service
 
 
 def _configured_storage_path(config_data: dict[str, Any], key: str) -> Path | None:
@@ -2334,7 +2360,7 @@ def _read_config_snapshot(resource: str, model_type: str = 'llm') -> dict[str, o
         elif resource == 'edictum_configs':
             data = _edictum_config_service(PluginCatalog().snapshot()).list_configs()
         else:
-            data = _plugin_management_service(PluginCatalog().snapshot()).list_plugins()
+            data = _list_plugins_readonly(PluginCatalog().snapshot())
         after = _config_versions(resources[resource], False)['resources']
         if before == after:
             return {'data': data, 'versions': after}
@@ -2376,7 +2402,11 @@ async def _route_config_document(ctx: _RouteContext) -> ControlResponse | None:
             if ctx.path == '/config/overview':
                 return 200, await RAG_WORKERS.run(_read_config_overview)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
-            return 200, await RAG_WORKERS.run(_read_config_snapshot, query.get('resource', [''])[0], query.get('type', ['llm'])[0])
+            resource = query.get('resource', [''])[0]
+            snapshot = await RAG_WORKERS.run(_read_config_snapshot, resource, query.get('type', ['llm'])[0])
+            if resource == 'plugin_catalog' and 'health' in query.get('include', [''])[0].split(','):
+                snapshot = {'data': await _plugin_health(cast(list[dict[str, Any]], snapshot['data'])), 'versions': snapshot['versions']}
+            return 200, snapshot
         except WorkerBusyError as error:
             return 503, {'error': str(error)}
         except RuntimeError as error:
@@ -3375,10 +3405,34 @@ def _plugin_management_service(catalog: PluginCatalog | None = None) -> PluginMa
     """
     catalog = catalog or PluginCatalog().snapshot()
     service = _edictum_config_service(catalog)
-    models = _model_config_service().manager
     return PluginManagementService(catalog, service.list_configs(), ChatPluginRegistry(),
-                                   manager=PluginConfigManager(), models=models,
-                                   rag=RagService(_configured_storage_layout(), models, "local"), edictum=service)
+                                   manager=PluginConfigManager(), models=service.models,
+                                   rag=service.rag, edictum=service)
+
+
+_DEFAULT_PLUGIN_MANAGEMENT_SERVICE = _plugin_management_service
+
+
+def _list_plugins_readonly(catalog: PluginCatalog | None = None) -> list[dict[str, Any]]:
+    """仅用于只读插件列表, 跳过与列表无关的 RagService 和 ModelConfigManager 构造"""
+    resolved_catalog = catalog or PluginCatalog().snapshot()
+    if (
+        _plugin_management_service is not _DEFAULT_PLUGIN_MANAGEMENT_SERVICE
+        or _edictum_config_service is not _DEFAULT_EDICTUM_CONFIG_SERVICE
+    ):
+        return _plugin_management_service(resolved_catalog).list_plugins()
+    config_data = load_config_document(CONFIG_PATH)
+    manager = EdictumConfigManager(
+        _edictum_type_registry(),
+        storage_path=_edictum_storage_path(config_data),
+        plugin_catalog=resolved_catalog,
+    )
+    return PluginManagementService(
+        resolved_catalog,
+        manager.list_configs(),
+        ChatPluginRegistry(),
+        manager=PluginConfigManager(),
+    ).list_plugins()
 
 
 def _read_plugin_global_config(name: str, catalog: PluginCatalog) -> dict[str, Any]:
@@ -4129,7 +4183,7 @@ async def _route_edictum_metadata(ctx: _RouteContext) -> ControlResponse | None:
     if ctx.method == "GET" and ctx.path == "/config/plugins":
         try:
             catalog = await PluginCatalog().snapshot_async()
-            items = await RAG_WORKERS.run(lambda: _plugin_management_service(catalog).list_plugins())
+            items = await RAG_WORKERS.run(_list_plugins_readonly, catalog)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
             if "health" in query.get("include", [""])[0].split(","):
                 items = await _plugin_health(items)

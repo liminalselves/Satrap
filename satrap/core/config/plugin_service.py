@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 import hashlib
+import json
 
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.edictum.plugin.catalog import PluginCatalog
@@ -214,26 +215,45 @@ class PluginManagementService:
         返回:
         - 插件列表, 使用数量包含已配置的 Chat 和所有引用该插件的命名配置
         """
-        chat_states = {item["name"]: item for item in self.chat.scan()}
+        refs_by_plugin: dict[str, list[str]] = {}
+        for config_name, config in self.configs.items():
+            seen: set[str] = set()
+            for item in config.get("plugins", []):
+                plugin_name = item if isinstance(item, str) else item.get("name") if isinstance(item, dict) else None
+                if isinstance(plugin_name, str) and plugin_name not in seen:
+                    seen.add(plugin_name)
+                    refs_by_plugin.setdefault(plugin_name, []).append(config_name)
+
+        if hasattr(self.catalog, "_payload_records_readonly"):
+            records = list(self.catalog._payload_records_readonly())
+        else:
+            preset_root = self.catalog.preset_dir.resolve()
+            records = [(entry, "", entry.path.resolve().is_relative_to(preset_root)) for entry in self.catalog.scan()]
+
+        names = [entry.name for entry, _, _ in records]
+        if hasattr(self.chat, "summary_states"):
+            chat_summary = self.chat.summary_states(names)
+        else:
+            chat_summary = {
+                item["name"]: (bool(item.get("enabled", False)), bool(item.get("configured", False)))
+                for item in self.chat.scan()
+            }
+        if hasattr(self.manager, "host_states_for"):
+            host_states = self.manager.host_states_for(names)
+        else:
+            host_states = {name: self.manager.host_state(name) for name in names}
+
         result: list[dict[str, Any]] = []
-        for entry in self.catalog.scan():
-            references = [
-                name for name, config in self.configs.items()
-                if any(
-                    (item if isinstance(item, str) else item.get("name")) == entry.name
-                    for item in config.get("plugins", [])
-                    if isinstance(item, (str, dict))
-                )
-            ]
-            chat_enabled = bool(chat_states.get(entry.name, {}).get("enabled", False))
-            chat_configured = bool(chat_states.get(entry.name, {}).get("configured", False))
-            payload = entry.to_payload()
-            host = self.manager.host_state(entry.name)
+        for entry, raw_json, is_builtin in records:
+            references = refs_by_plugin.get(entry.name, [])
+            chat_enabled, chat_configured = chat_summary.get(entry.name, (False, False))
+            payload = json.loads(raw_json) if raw_json else entry.to_payload()
+            host = host_states[entry.name]
             payload.update(
-                source="builtin" if entry.path.resolve().is_relative_to(self.catalog.preset_dir.resolve()) else "user",
+                source="builtin" if is_builtin else "user",
                 # Chat 默认启用的插件未写入配置也算使用位置, 与健康判定口径一致
                 usage_count=len(references) + int(chat_configured or chat_enabled),
-                edictum_configs=references,
+                edictum_configs=list(references),
                 chat_enabled=chat_enabled,
                 execution_enabled=host["execution_enabled"],
                 host_revision=host["revision"],

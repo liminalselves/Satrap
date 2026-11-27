@@ -45,6 +45,8 @@ class _CatalogSnapshot:
     entries: dict[str, PluginCatalogEntry]
     errors: list[dict[str, str]]
     fingerprint: tuple[object, ...]
+    payload_json: dict[str, str]
+    builtin_names: frozenset[str]
 
 
 _SNAPSHOTS: SnapshotCache[_CatalogSnapshot] = SnapshotCache()
@@ -244,6 +246,9 @@ class PluginCatalog:
         started = time.perf_counter()
         source_fingerprint = self.fingerprint()
         found: dict[str, PluginCatalogEntry] = {}
+        payload_json: dict[str, str] = {}
+        builtin_names: set[str] = set()
+        preset_root = self.preset_dir.resolve()
         failures: list[dict[str, str]] = []
         for base in (self.preset_dir, self.user_dir):
             if not base.is_dir():
@@ -253,19 +258,32 @@ class PluginCatalog:
                     continue
                 try:
                     entry = self._load_entry(plugin_dir)
-                    json.dumps(entry.to_payload(), allow_nan=False)
+                    serialized = json.dumps(entry.to_payload(), allow_nan=False, ensure_ascii=False)
                 except (OSError, ValueError, TypeError, yaml.YAMLError, RecursionError) as error:
                     logger.warning(f"[插件目录] 元数据加载失败, 目录={plugin_dir.name}, 原因={error}")
                     failures.append({"name": plugin_dir.name, "error": str(error)})
                     continue
                 if entry.name not in found:   # 官方目录先扫描, 同名用户插件不覆盖
                     found[entry.name] = entry
+                    payload_json[entry.name] = serialized
+                    if entry.path.resolve().is_relative_to(preset_root):
+                        builtin_names.add(entry.name)
         logger.debug(f"[插件目录] 快照加载完成, 插件={len(found)}, 失败={len(failures)}, elapsed_ms={(time.perf_counter() - started) * 1000:.2f}")
-        return _CatalogSnapshot(dict(sorted(found.items())), failures, source_fingerprint)
+        ordered_entries = dict(sorted(found.items()))
+        ordered_payloads = {name: payload_json[name] for name in ordered_entries}
+        return _CatalogSnapshot(ordered_entries, failures, source_fingerprint, ordered_payloads, frozenset(builtin_names))
 
     def _scan_readonly(self) -> tuple[PluginCatalogEntry, ...]:
         """内部只读遍历快照条目, 调用方不得修改返回对象以省去深拷贝开销。"""
         return tuple(self._read_snapshot().entries.values())
+
+    def _payload_records_readonly(self) -> tuple[tuple[PluginCatalogEntry, str, bool], ...]:
+        """内部只读返回 (条目, 预序列化JSON, 是否内置) 元组, 供管理列表零深拷贝组装。"""
+        snapshot = self._read_snapshot()
+        return tuple(
+            (entry, snapshot.payload_json[name], name in snapshot.builtin_names)
+            for name, entry in snapshot.entries.items()
+        )
 
     def _get_readonly(self, name: str) -> PluginCatalogEntry | None:
         """内部只读查询单个快照条目, 调用方不得修改返回对象。"""
@@ -306,4 +324,4 @@ class PluginCatalog:
         返回:
         - list[dict[str, Any]]: 插件元数据列表
         """
-        return [entry.to_payload() for entry in self.scan()]
+        return [json.loads(raw) for raw in self._read_snapshot().payload_json.values()]

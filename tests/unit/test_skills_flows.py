@@ -845,3 +845,43 @@ async def test_exporter_preserves_combined_root_schema_and_original_arguments():
         with pytest.raises(ToolError):
             await server.call_tool("contract", invalid)
         assert len(calls) == count
+
+
+def test_plugin_skill_catalog_caches_by_fingerprint_and_invalidates_on_edit(tmp_path: Path, monkeypatch):
+    """plugin_skill_catalog 按文件指纹缓存扫描结果, 返回隔离深拷贝并在 SKILL.md 变化后立即失效"""
+    from satrap.edictum.plugin.catalog import PluginCatalog
+    from satrap.expend.plugins.skills import catalog as skill_catalog_mod
+
+    skill_dir = tmp_path / "user" / "demo_plugin" / "skills" / "hello"
+    skill_dir.mkdir(parents=True)
+    (tmp_path / "user" / "demo_plugin" / "meta.yaml").write_text("name: demo_plugin\nversion: '1.0.0'\n", encoding="utf-8")
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: hello\ndescription: first-desc\ntools: search\n---\nbody one\n", encoding="utf-8")
+
+    catalog = PluginCatalog(tmp_path / "builtin", tmp_path / "user")
+    skill_catalog_mod._SKILL_CATALOG_CACHE.invalidate()
+
+    builds = 0
+    original_builder = skill_catalog_mod._build_plugin_skill_catalog
+
+    def counting_builder(cat: PluginCatalog):
+        nonlocal builds
+        builds += 1
+        return original_builder(cat)
+
+    monkeypatch.setattr(skill_catalog_mod, "_build_plugin_skill_catalog", counting_builder)
+
+    first = skill_catalog_mod.plugin_skill_catalog(catalog)
+    second = skill_catalog_mod.plugin_skill_catalog(catalog)
+    assert builds == 1
+    assert first == second and first["items"][0]["description"] == "first-desc"
+
+    first["items"][0]["description"] = "mutated-outside"
+    third = skill_catalog_mod.plugin_skill_catalog(catalog)
+    assert builds == 1
+    assert third["items"][0]["description"] == "first-desc"
+
+    skill_md.write_text("---\nname: hello\ndescription: updated-desc-v2\n---\nbody two\n", encoding="utf-8")
+    fourth = skill_catalog_mod.plugin_skill_catalog(catalog)
+    assert builds == 2
+    assert fourth["items"][0]["description"] == "updated-desc-v2"

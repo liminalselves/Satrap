@@ -6,40 +6,50 @@
 """
 from __future__ import annotations
 
+import copy
 from typing import TypedDict, cast
 
+from satrap.core.utils.file_snapshot import file_fingerprint
+from satrap.core.utils.snapshot_cache import SnapshotCache
 from satrap.expend.plugins.skills.store import MAX_MARKDOWN_BYTES
 from satrap.core.utils.skills.utils import _parse_front_matter
 from satrap.edictum.plugin.catalog import PluginCatalog
 
 from satrap.core.log import logger
 
-
-class PluginSkillPreview(TypedDict):
-    """插件目录中的技能资料, 正文为空时需到实际会话查看"""
-
-    plugin: str
-    name: str
-    description: str
-    source: str
-    instructions: str | None
-    tools: list[str]
+_SKILL_CATALOG_CACHE: SnapshotCache[dict[str, object]] = SnapshotCache(capacity=8)
 
 
-def plugin_skill_catalog(catalog: PluginCatalog | None = None) -> dict[str, object]:
-    """
-    汇总插件自带技能的只读预览, 不创建运行会话或执行技能工厂
+def _skill_catalog_fingerprint(catalog: PluginCatalog) -> tuple[object, ...]:
+    """收集插件目录版本及每个插件 skills/ 下的 MD/skills.py 文件指纹"""
+    records: list[object] = [catalog.snapshot_token()]
+    for plugin in catalog._scan_readonly():
+        if plugin.name == "skills":
+            continue
+        root = plugin.path
+        skill_dir = root / "skills"
+        dir_entries: list[object] = []
+        if skill_dir.is_dir():
+            try:
+                children = sorted(skill_dir.iterdir())
+            except OSError as error:
+                dir_entries.append(("dir_error", type(error).__name__))
+            else:
+                for child in children:
+                    if not child.is_dir():
+                        continue
+                    path = child / "SKILL.md" if (child / "SKILL.md").is_file() else child / "skill.md"
+                    dir_entries.append((child.name, file_fingerprint(path, missing_ok=True)))
+        records.append((plugin.name, (root / "skills.py").is_file(), tuple(dir_entries)))
+    return tuple(records)
 
-    参数:
-    - catalog: 已登记插件目录, 默认使用内置和用户插件目录
 
-    返回:
-    - items 为技能资料, notices 为动态来源或未能读取条目的说明
-    """
+def _build_plugin_skill_catalog(catalog: PluginCatalog) -> dict[str, object]:
+    """在缓存未命中时实际扫描插件目录与 Markdown 技能文件"""
     items: list[PluginSkillPreview] = []
     notices: list[str] = []
     total = 0
-    for plugin in (catalog or PluginCatalog()).scan():
+    for plugin in catalog._scan_readonly():
         if len(items) >= 512:
             notices.append("插件技能预览已达到 512 条上限")
             break
@@ -95,3 +105,33 @@ def plugin_skill_catalog(catalog: PluginCatalog | None = None) -> dict[str, obje
         if (root / "skills.py").is_file():
             notices.append(f"{plugin.name} 还可通过代码提供技能, 实际目录和正文请在启用该插件的会话中使用 /skill list 和 /skill show 查看")
     return {"items": items, "notices": notices}
+
+
+class PluginSkillPreview(TypedDict):
+    """插件目录中的技能资料, 正文为空时需到实际会话查看"""
+
+    plugin: str
+    name: str
+    description: str
+    source: str
+    instructions: str | None
+    tools: list[str]
+
+
+def plugin_skill_catalog(catalog: PluginCatalog | None = None) -> dict[str, object]:
+    """
+    汇总插件自带技能的只读预览, 不创建运行会话或执行技能工厂
+
+    参数:
+    - catalog: 已登记插件目录, 默认使用内置和用户插件目录
+
+    返回:
+    - items 为技能资料, notices 为动态来源或未能读取条目的说明
+    """
+    resolved = (catalog or PluginCatalog()).snapshot()
+    cached = _SKILL_CATALOG_CACHE.get(
+        resolved._resource_key(),
+        lambda: _skill_catalog_fingerprint(resolved),
+        lambda: _build_plugin_skill_catalog(resolved),
+    )
+    return copy.deepcopy(cached)
