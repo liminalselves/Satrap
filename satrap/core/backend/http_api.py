@@ -1067,8 +1067,30 @@ class BackendHTTPServer(MiniHTTPServer):
         return None
 
     async def _route_edictum_runtime_plugins(self, method: str, path: str, body: bytes) -> RouteResponse | None:
-        """Edictum 插件与运行时配置的热更预览/协调 (精确路径)"""
+        """Edictum 插件与运行时配置的热更预览/协调/只读运行态 (精确路径)"""
         backend = self.backend
+
+        if method == "GET" and path == "/api/edictum/plugins/runtime":
+            sessions: list[dict[str, Any]] = []
+            for platform_id, (session_manager, _) in _platform_runtimes(backend).items():
+                pool = getattr(session_manager, "pool", None)
+                list_entries = getattr(pool, "list_entries", None)
+                if not callable(list_entries):
+                    continue
+                for session_id, entry in list_entries().items():
+                    if getattr(entry, "retiring", False):
+                        continue
+                    runtime = session_manager.get_session_runtime_metadata(session_id)
+                    plugins = runtime.get("plugins") if isinstance(runtime, dict) else None
+                    if plugins:
+                        sessions.append({
+                            "platform_id": platform_id,
+                            "session_id": session_id,
+                            "session_type_name": getattr(entry, "session_type", ""),
+                            "plugins": plugins,
+                        })
+            return 200, {"ok": True, "sessions": sessions}
+        # 接口: GET /api/edictum/plugins/runtime
 
         if method == "POST" and path == "/api/edictum/plugins/preview":
             try:

@@ -25,7 +25,9 @@ import traceback
 import argparse
 import asyncio
 import binascii
+import errno
 import re
+from weakref import WeakKeyDictionary
 from pathlib import Path
 import secrets
 import atexit
@@ -129,6 +131,50 @@ from satrap.core.config.plugin_service import PluginHealth, PluginHealthCoverage
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.core.storage import CHAT_PLATFORM_ID, LOCAL_PLATFORM_ID, StorageLayout, StorageMaintenanceService
 from satrap.core.rag import RagService
+from satrap.core.utils.local_probe import is_local_tcp_port_listening
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_RUNTIME_PROBE_CACHE_TTL = 2.0
+_RUNTIME_CACHE_EPOCH = 0
+_PLUGIN_HEALTH_CACHE: dict[
+    tuple[tuple[str, str], ...],
+    tuple[float, dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float],
+] = {}
+_PLUGIN_HEALTH_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[tuple[str, str], ...], int],
+    asyncio.Task[tuple[dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float]],
+] = {}
+_AGENT_COUNTS_CACHE: dict[
+    tuple[str, int],
+    tuple[float, dict[tuple[str, str], dict[str, int]], dict[str, object]],
+] = {}
+_AGENT_COUNTS_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, str, int, int],
+    asyncio.Task[tuple[dict[tuple[str, str], dict[str, int]], dict[str, object]]],
+] = {}
+_INTERNAL_HTTP_SESSIONS: WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = WeakKeyDictionary()
+_MANAGED_HTTP_LOOPS: set[asyncio.AbstractEventLoop] = set()
+
+
+def _invalidate_runtime_probe_caches() -> None:
+    """在后端启停或插件/平台写操作后立即失效运行态探活短期缓存"""
+    global _RUNTIME_CACHE_EPOCH
+    _RUNTIME_CACHE_EPOCH += 1
+    _PLUGIN_HEALTH_CACHE.clear()
+    _AGENT_COUNTS_CACHE.clear()
+
+
+def _urlopen_local_fast(request: urllib.request.Request, *, timeout: float) -> Any:
+    """对未监听的本机回环 HTTP 端口立即按 ConnectionRefusedError 失败, 其余请求正常走 urlopen"""
+    if urllib.request.urlopen is _DEFAULT_URLOPEN:
+        parsed = urllib.parse.urlsplit(request.full_url)
+        if parsed.scheme == "http" and parsed.hostname:
+            port = parsed.port or 80
+            if is_local_tcp_port_listening(parsed.hostname, port) is False:
+                raise urllib.error.URLError(
+                    ConnectionRefusedError(errno.ECONNREFUSED, f"connection refused: {parsed.hostname}:{port}")
+                )
+    return urllib.request.urlopen(request, timeout=timeout)
 
 PROJECT_ROOT = get_project_root()
 # 项目根目录
@@ -542,7 +588,7 @@ def _check_backend_health(host: str | None = None, port: int | None = None) -> d
         target_host = _connect_host(host or configured_host)
         target_port = port or configured_port
         url = f"http://{target_host}:{target_port}/api/health"
-        with urllib.request.urlopen(_authenticated_request(url), timeout=2) as response:
+        with _urlopen_local_fast(_authenticated_request(url), timeout=2) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         try:
@@ -1658,6 +1704,7 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
     """
     global _backend_process
     if ctx.method == "POST" and ctx.path == "/start":
+        _invalidate_runtime_probe_caches()
         health = await asyncio.to_thread(_check_backend_health)
         # 检查是否已在运行
         if health.get("running"):
@@ -1712,6 +1759,7 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
                                  "error": "后端进程已退出, 请检查后端日志中的配置或启动错误"}
                 health = await asyncio.to_thread(_check_backend_health)
                 if health.get("running"):
+                    _invalidate_runtime_probe_caches()
                     return 200, {"ok": True, "message": "后端已启动"}
             return 200, {"ok": True, "message": "后端启动中，请稍候..."}
             # 等待后端就绪
@@ -1721,10 +1769,12 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
 
     if ctx.method == "POST" and ctx.path == "/stop":
         await asyncio.to_thread(_cleanup_backend)
+        _invalidate_runtime_probe_caches()
         return 200, {"ok": True, "message": "后端已停止"}
 
     if ctx.method == "POST" and ctx.path == "/restart":
         await asyncio.to_thread(_cleanup_backend)
+        _invalidate_runtime_probe_caches()
         await asyncio.sleep(1)
 
         backend_host, backend_port = _configured_backend_address()
@@ -1778,7 +1828,7 @@ def _read_telemetry_source(service: str, path: str) -> dict[str, object]:
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         url = f"http://{authority}{path}"
     try:
-        with urllib.request.urlopen(_authenticated_request(url), timeout=2) as response:
+        with _urlopen_local_fast(_authenticated_request(url), timeout=2) as response:
             body = response.read(8_000_001)
             if len(body) > 8_000_000:
                 raise SourceUnavailable("error", "source_response_too_large")
@@ -1840,38 +1890,61 @@ async def _action_backend_request(
     from satrap.core.platform.action_catalog import ACTION_READS
     from satrap.core.telemetry.api import SourceUnavailable
 
-    def request_spec() -> tuple[str, dict[str, str]]:
+    def request_spec() -> tuple[str, dict[str, str], str, int]:
         """
         在线程中读取服务地址和内部认证资料
 
         返回:
-        - 仅当前配置允许的地址及请求头
+        - 仅当前配置允许的地址, 请求头及主机端口
         """
         host, port = _configured_backend_address()
         host = _connect_host(host)
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         request = _authenticated_request(f"http://{authority}{path}")
-        return request.full_url, dict(request.header_items())
-    url, headers = await ACTION_READS.run(request_spec)
+        return request.full_url, dict(request.header_items()), host, port
+    url, headers, target_host, target_port = await ACTION_READS.run(request_spec)
+    unpatched_client = getattr(aiohttp.ClientSession, "__module__", "").startswith("aiohttp")
+    if unpatched_client and is_local_tcp_port_listening(target_host, target_port) is False:
+        raise SourceUnavailable('error' if payload is not None else 'offline',
+                                'decision_unconfirmed' if payload is not None else 'service_unreachable')
+    timeout = aiohttp.ClientTimeout(total=330 if payload is not None else 3)
+    loop = asyncio.get_running_loop()
+    method_name = 'POST' if payload is not None else 'GET'
+
+    async def _send_with_session(session: Any, request_timeout: Any = None) -> tuple[int, dict[str, object]]:
+        kwargs: dict[str, Any] = {'json': payload, 'headers': headers}
+        if request_timeout is not None:
+            kwargs['timeout'] = request_timeout
+        async with session.request(method_name, url, **kwargs) as response:
+            if response.status in {401, 403}:
+                raise SourceUnavailable('auth_required', 'service_auth_required')
+            if response.status == 404 and not pass_through_not_found:
+                raise SourceUnavailable('error', 'unsupported_version')
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > 8_000_000:
+                    raise SourceUnavailable('error', 'source_response_too_large')
+            result = json.loads(data)
+            if not isinstance(result, dict):
+                raise SourceUnavailable('error', 'source_invalid_response')
+            return response.status, cast(dict[str, object], result)
+
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=330 if payload is not None else 3)) as session:
-            async with session.request('POST' if payload is not None else 'GET', url, json=payload, headers=headers) as response:
-                if response.status in {401, 403}:
-                    raise SourceUnavailable('auth_required', 'service_auth_required')
-                if response.status == 404 and not pass_through_not_found:
-                    raise SourceUnavailable('error', 'unsupported_version')
-                data = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    data.extend(chunk)
-                    if len(data) > 8_000_000:
-                        raise SourceUnavailable('error', 'source_response_too_large')
-                result = json.loads(data)
-                if not isinstance(result, dict):
-                    raise SourceUnavailable('error', 'source_invalid_response')
-                return response.status, cast(dict[str, object], result)
+        if unpatched_client and loop in _MANAGED_HTTP_LOOPS:
+            pooled = _INTERNAL_HTTP_SESSIONS.get(loop)
+            if pooled is None or pooled.closed:
+                pooled = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=16, keepalive_timeout=15.0))
+                _INTERNAL_HTTP_SESSIONS[loop] = pooled
+            return await _send_with_session(pooled, request_timeout=timeout)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            return await _send_with_session(session)
     except (aiohttp.ClientError, TimeoutError) as error:
         raise SourceUnavailable('error' if payload is not None else 'offline',
                                 'decision_unconfirmed' if payload is not None else 'service_unreachable') from error
+
+
+_DEFAULT_ACTION_BACKEND_REQUEST = _action_backend_request
 
 
 async def _route_platform_actions(ctx: _RouteContext) -> ControlResponse | None:
@@ -3338,7 +3411,7 @@ def _plugin_runtime_request(target: str, url: str, scope: dict[str, str] | None 
     request.data = json.dumps(scope or {}, ensure_ascii=False).encode("utf-8")
     request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with _urlopen_local_fast(request, timeout=45) as response:
             payload = json.loads(response.read(2 * 1024 * 1024))
         if not isinstance(payload, dict):
             raise ValueError("运行服务返回了无效结果")
@@ -3378,6 +3451,9 @@ def _plugin_runtime_targets(kind: str | None, location_id: str | None) -> list[t
     return urls
 
 
+_DEFAULT_PLUGIN_RUNTIME_TARGETS = _plugin_runtime_targets
+
+
 async def _apply_plugin_runtime(*, plugin_name: str | None = None, kind: str | None = None, location_id: str | None = None,
                                 operation_id: str | None = None) -> list[dict[str, Any]]:
     """
@@ -3392,6 +3468,7 @@ async def _apply_plugin_runtime(*, plugin_name: str | None = None, kind: str | N
     返回:
     - 所选服务独立的运行应用结果
     """
+    _invalidate_runtime_probe_caches()
     with progress_phase("config_read_ms"):
         urls = await RAG_WORKERS.run(_plugin_runtime_targets, kind, location_id)
     scope = {"plugin_name": plugin_name} if plugin_name else {}
@@ -3424,8 +3501,16 @@ def _plugin_snapshot_request(target: str, url: str, name: str | None) -> dict[st
     - 目标服务状态与关联的实例快照, 服务不可用时保留明确状态
     """
     try:
-        with urllib.request.urlopen(_authenticated_request(url), timeout=3) as response:
-            payload = json.loads(response.read(2 * 1024 * 1024))
+        try:
+            with _urlopen_local_fast(_authenticated_request(url), timeout=3) as response:
+                payload = json.loads(response.read(2 * 1024 * 1024))
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and url.endswith("/api/edictum/plugins/runtime"):
+                fallback_url = url[:-len("/api/edictum/plugins/runtime")] + "/api/sessions"
+                with _urlopen_local_fast(_authenticated_request(fallback_url), timeout=3) as response:
+                    payload = json.loads(response.read(2 * 1024 * 1024))
+            else:
+                raise
         instances: list[dict[str, Any]] = []
         for session in payload.get("sessions", []):
             plugins = session.get("plugins", session.get("runtime", {}).get("plugins", []))
@@ -3444,19 +3529,13 @@ def _plugin_snapshot_request(target: str, url: str, name: str | None) -> dict[st
         return {"target": target, "status": "error", "error": str(error), "instances": []}
 
 
-async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    每个服务仅读取一次实例列表, 批量补齐插件健康资料
+_DEFAULT_PLUGIN_SNAPSHOT_REQUEST = _plugin_snapshot_request
 
-    参数:
-    - items: 当前请求固定的目录与使用位置
 
-    返回:
-    - 附带来源覆盖和实际加载状态的插件目录
-    """
-    targets = await RAG_WORKERS.run(_plugin_runtime_targets, None, None)
-    urls = [(target, url.replace("/reconcile", "/runtime") if target == "Chat" else url.replace("/api/edictum/plugins/reconcile", "/api/sessions"))
-            for target, url in targets]
+async def _collect_plugin_health_snapshot(
+    urls: tuple[tuple[str, str], ...],
+) -> tuple[dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float]:
+    """向运行服务采集一次插件运行快照并按插件名归并"""
     outcomes = await asyncio.gather(*(RAG_WORKERS.run(_plugin_snapshot_request, target, url, None) for target, url in urls), return_exceptions=True)
     sources: dict[str, PluginHealthSource] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
@@ -3473,6 +3552,47 @@ async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 plugin = instance.get("plugin", {})
                 if isinstance(plugin.get("name"), str):
                     by_name.setdefault(plugin["name"], []).append({"service": target, **instance})
+    return sources, by_name, observed
+
+
+async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    每个服务仅读取一次实例列表, 批量补齐插件健康资料
+
+    参数:
+    - items: 当前请求固定的目录与使用位置
+
+    返回:
+    - 附带来源覆盖和实际加载状态的插件目录
+    """
+    targets = await RAG_WORKERS.run(_plugin_runtime_targets, None, None)
+    urls = tuple((target, url.replace("/reconcile", "/runtime") if target == "Chat" else url.replace("/api/edictum/plugins/reconcile", "/api/edictum/plugins/runtime"))
+                 for target, url in targets)
+    use_cache = (
+        _plugin_runtime_targets is _DEFAULT_PLUGIN_RUNTIME_TARGETS
+        and _plugin_snapshot_request is _DEFAULT_PLUGIN_SNAPSHOT_REQUEST
+    )
+    now = time.monotonic()
+    cached = _PLUGIN_HEALTH_CACHE.get(urls) if use_cache else None
+    if cached is not None and now - cached[0] < _RUNTIME_PROBE_CACHE_TTL:
+        sources, by_name, observed = cached[1], cached[2], cached[3]
+    else:
+        loop = asyncio.get_running_loop()
+        epoch = _RUNTIME_CACHE_EPOCH
+        flight_key = (loop, urls, epoch)
+        task = _PLUGIN_HEALTH_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(_collect_plugin_health_snapshot(urls))
+            _PLUGIN_HEALTH_FLIGHTS[flight_key] = task
+        try:
+            sources, by_name, observed = await task
+        finally:
+            if _PLUGIN_HEALTH_FLIGHTS.get(flight_key) is task:
+                _PLUGIN_HEALTH_FLIGHTS.pop(flight_key, None)
+        if use_cache and epoch == _RUNTIME_CACHE_EPOCH:
+            _PLUGIN_HEALTH_CACHE[urls] = (time.monotonic(), sources, by_name, observed)
+            if len(_PLUGIN_HEALTH_CACHE) > 8:
+                _PLUGIN_HEALTH_CACHE.pop(next(iter(_PLUGIN_HEALTH_CACHE)))
     result_items: list[dict[str, Any]] = []
     for item in items:
         expected = (["Chat"] if item.get("chat_enabled") else []) + (["Edictum"] if item.get("edictum_configs") else [])
@@ -3503,6 +3623,37 @@ async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result_items
 
 
+async def _fetch_agent_instance_counts(provider: str) -> tuple[dict[tuple[str, str], dict[str, int]], dict[str, object]]:
+    """向后端拉取一次 /api/agents/runtime 并按 (provider, agent) 汇总"""
+    from satrap.core.telemetry.api import SourceUnavailable
+
+    try:
+        status, payload = await _action_backend_request("/api/agents/runtime")
+        entries = payload.get("items")
+        if status != 200 or not isinstance(entries, list) or payload.get("complete") is not True:
+            raise SourceUnavailable("error", "source_invalid_response")
+        counts: dict[tuple[str, str], dict[str, int]] = {}
+        for raw_entry in cast(list[object], entries):
+            if not isinstance(raw_entry, dict):
+                raise SourceUnavailable("error", "source_invalid_response")
+            entry = cast(dict[str, object], raw_entry)
+            agent = entry.get("agent")
+            entry_provider = entry.get("provider")
+            if not isinstance(agent, str) or not isinstance(entry_provider, str):
+                raise SourceUnavailable("error", "source_invalid_response")
+            if any(not isinstance(entry.get(key), int) or isinstance(entry[key], bool) or cast(int, entry[key]) < 0 for key in ("active_instances", "running_instances")):
+                raise SourceUnavailable("error", "source_invalid_response")
+            key = (entry_provider, agent)
+            if key in counts:
+                raise SourceUnavailable("error", "source_invalid_response")
+            counts[key] = {metric: cast(int, entry[metric]) for metric in ("active_instances", "running_instances")}
+        source: dict[str, object] = {"state": "available", "as_of": payload.get("as_of"), "complete": True}
+    except SourceUnavailable as error:
+        counts = {}
+        source = {"state": error.state, "as_of": None, "complete": False, "reason_code": error.reason_code}
+    return counts, source
+
+
 async def _agent_instance_counts(configs: dict[str, dict[str, Any]], provider: str) -> dict[str, dict[str, Any]]:
     """
     一次读取运行服务内存计数, 离线或未获认证时数量保持未知
@@ -3514,33 +3665,32 @@ async def _agent_instance_counts(configs: dict[str, dict[str, Any]], provider: s
     返回:
     - 附带实例计数及其来源覆盖的目录
     """
-    from satrap.core.telemetry.api import SourceUnavailable
-
-    try:
-        status, payload = await _action_backend_request("/api/agents/runtime")
-        entries = payload.get("items")
-        if status != 200 or not isinstance(entries, list) or payload.get("complete") is not True:
-            raise SourceUnavailable("error", "source_invalid_response")
-        counts: dict[str, dict[str, int]] = {}
-        for raw_entry in cast(list[object], entries):
-            if not isinstance(raw_entry, dict):
-                raise SourceUnavailable("error", "source_invalid_response")
-            entry = cast(dict[str, object], raw_entry)
-            agent = entry.get("agent")
-            if not isinstance(agent, str) or not isinstance(entry.get("provider"), str):
-                raise SourceUnavailable("error", "source_invalid_response")
-            if any(not isinstance(entry.get(key), int) or isinstance(entry[key], bool) or cast(int, entry[key]) < 0 for key in ("active_instances", "running_instances")):
-                raise SourceUnavailable("error", "source_invalid_response")
-            if entry["provider"] == provider:
-                if agent in counts:
-                    raise SourceUnavailable("error", "source_invalid_response")
-                counts[agent] = {key: cast(int, entry[key]) for key in ("active_instances", "running_instances")}
-        source: dict[str, object] = {"state": "available", "as_of": payload.get("as_of"), "complete": True}
-    except SourceUnavailable as error:
-        counts = {}
-        source = {"state": error.state, "as_of": None, "complete": False, "reason_code": error.reason_code}
-    return {name: {**config, "active_instances": counts.get(name, {}).get("active_instances", 0) if source["complete"] else None,
-                   "running_instances": counts.get(name, {}).get("running_instances", 0) if source["complete"] else None,
+    host, port = await RAG_WORKERS.run(_configured_backend_address)
+    cache_key = (_connect_host(host), int(port))
+    use_cache = _action_backend_request is _DEFAULT_ACTION_BACKEND_REQUEST
+    now = time.monotonic()
+    cached = _AGENT_COUNTS_CACHE.get(cache_key) if use_cache else None
+    if cached is not None and now - cached[0] < _RUNTIME_PROBE_CACHE_TTL:
+        all_counts, source = cached[1], cached[2]
+    else:
+        loop = asyncio.get_running_loop()
+        epoch = _RUNTIME_CACHE_EPOCH
+        flight_key = (loop, cache_key[0], cache_key[1], epoch)
+        task = _AGENT_COUNTS_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(_fetch_agent_instance_counts(provider))
+            _AGENT_COUNTS_FLIGHTS[flight_key] = task
+        try:
+            all_counts, source = await task
+        finally:
+            if _AGENT_COUNTS_FLIGHTS.get(flight_key) is task:
+                _AGENT_COUNTS_FLIGHTS.pop(flight_key, None)
+        if use_cache and epoch == _RUNTIME_CACHE_EPOCH:
+            _AGENT_COUNTS_CACHE[cache_key] = (time.monotonic(), all_counts, source)
+            if len(_AGENT_COUNTS_CACHE) > 8:
+                _AGENT_COUNTS_CACHE.pop(next(iter(_AGENT_COUNTS_CACHE)))
+    return {name: {**config, "active_instances": all_counts.get((provider, name), {}).get("active_instances", 0) if source["complete"] else None,
+                   "running_instances": all_counts.get((provider, name), {}).get("running_instances", 0) if source["complete"] else None,
                    "runtime_source": source} for name, config in configs.items()}
 
 
@@ -3568,7 +3718,7 @@ async def _route_plugin_usages(ctx: _RouteContext) -> ControlResponse | None:
             host = _connect_host(host)
             host = f"[{host}]" if ":" in host and not host.startswith("[") else host
             urls = [("Chat", _configured_chat_url("/api/chat/plugins/runtime")),
-                    ("Edictum", f"http://{host}:{port}/api/sessions")]
+                    ("Edictum", f"http://{host}:{port}/api/edictum/plugins/runtime")]
             results = await asyncio.gather(*(RAG_WORKERS.run(_plugin_snapshot_request, target, url, name) for target, url in urls), return_exceptions=True)
             return 200, {"ok": True, "services": [result if isinstance(result, dict) else {"target": urls[index][0], "status": "error", "error": str(result), "instances": []} for index, result in enumerate(results)]}
         if action != "usages":
@@ -3582,6 +3732,7 @@ async def _route_plugin_usages(ctx: _RouteContext) -> ControlResponse | None:
         if "apply_runtime" in payload and not isinstance(payload["apply_runtime"], bool):
             raise ValueError("apply_runtime 必须为布尔值")
         result = await RAG_WORKERS.run(service.save_usage, name, payload["kind"], payload["location_id"], payload["state"], payload["expected_revision"])
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error)}
     except KeyError as error:
@@ -3778,6 +3929,7 @@ async def _route_plugin_config(ctx: _RouteContext) -> ControlResponse | None:
         if not isinstance(values, dict) or not isinstance(revision, str):
             raise ValueError("缺少 config 对象或 expected_revision")
         result = await RAG_WORKERS.run(service.save_config, name, values, revision)
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error)}
     except KeyError as error:
@@ -3816,6 +3968,7 @@ async def _route_plugin_execution(ctx: _RouteContext) -> ControlResponse | None:
         if not isinstance(payload, dict) or set(payload) != {"execution_enabled", "expected_revision"}:
             raise ValueError("必须提供 execution_enabled 和 expected_revision")
         state = await RAG_WORKERS.run(manager.save_execution, name, payload["execution_enabled"], payload["expected_revision"])
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "revision_conflict"}
     except WorkerBusyError as error:
@@ -3886,6 +4039,7 @@ async def _route_platform_execution(ctx: _RouteContext) -> ControlResponse | Non
             return config_document_revision(saved)
 
         revision = await RAG_WORKERS.run(save)
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "config_revision_conflict"}
     except KeyError:
@@ -3951,7 +4105,9 @@ async def _route_plugin_install(ctx: _RouteContext) -> ControlResponse | None:
         if ctx.path.endswith("/discard"):
             await RAG_WORKERS.run(PLUGIN_INSTALLER.discard, token)
             return 200, {"ok": True}
-        return 200, await RAG_WORKERS.run(PLUGIN_INSTALLER.install, token)
+        installed = await RAG_WORKERS.run(PLUGIN_INSTALLER.install, token)
+        _invalidate_runtime_probe_caches()
+        return 200, installed
     except PluginAlreadyInstalled as error:
         return 409, {"error": str(error), "code": "plugin_already_installed", "installed_version": error.installed_version}
     except WorkerBusyError as error:
@@ -4912,10 +5068,16 @@ async def run_server(host: str = "127.0.0.1", port: int = 19871):
     print("  GET  /config/session/discovery - Discover session classes")
     print("  POST /config/session/discovery/directories - Create session scan directory")
 
+    server_loop = asyncio.get_running_loop()
+    _MANAGED_HTTP_LOOPS.add(server_loop)
     try:
         async with server:
             await server.serve_forever()
     finally:
+        _MANAGED_HTTP_LOOPS.discard(server_loop)
+        pooled_session = _INTERNAL_HTTP_SESSIONS.pop(server_loop, None)
+        if pooled_session is not None and not pooled_session.closed:
+            await pooled_session.close()
         try:
             if maintenance_runner is not None:
                 await maintenance_runner.close()

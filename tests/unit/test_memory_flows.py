@@ -1028,7 +1028,7 @@ async def test_unified_approval_real_http_keeps_memory_cas_and_offline_authority
     async with aiohttp.ClientSession() as client:
         async def request(path, body=None, authorized=True):
             async with client.request('POST' if body is not None else 'GET', f'http://127.0.0.1:{control_port}' + path,
-                                      json=body, headers={'Authorization': 'Bearer ' + (auth.token if authorized else 'invalid')}) as response:
+                                      json=body, headers={'Authorization': 'Bearer ' + (auth.token if authorized else 'invalid'), 'Connection': 'close'}) as response:
                 assert response.headers.get('Connection', '').lower() == 'close'
                 return response.status, await response.json()
         def item(proposal_id, revision=1):

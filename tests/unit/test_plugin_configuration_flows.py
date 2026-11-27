@@ -1099,3 +1099,80 @@ def test_parse_and_validate_structured_schema_llms_object_list():
         )
         with pytest.raises(ValueError, match="模型配置不存在"):
             validate_plugin_settings("demo", schema, {"group_models": ["missing"]}, models=models)
+
+
+@pytest.mark.asyncio
+async def test_plugin_snapshot_request_falls_back_from_404_runtime_endpoint_and_plugin_health_caches(monkeypatch):
+    """_plugin_snapshot_request 对 404 的轻量运行态端点回退 /api/sessions, 且 _plugin_health 支持并发单飞与写失效"""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+    from satrap.core.backend import control_server
+
+    hits: list[str] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                hits.append(self.path)
+            if self.path == "/legacy/api/edictum/plugins/runtime":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/legacy/api/sessions":
+                body = json.dumps({"sessions": [{"platform_id": "qq", "session_id": "s1", "session_type_name": "worker", "runtime": {"plugins": [{"name": "probe", "enabled": True, "status": "loaded", "error": ""}]}}]}).encode("utf-8")
+            elif self.path == "/api/edictum/plugins/runtime":
+                time.sleep(0.02)
+                body = json.dumps({"ok": True, "sessions": [{"platform_id": "qq", "session_id": "s1", "session_type_name": "worker", "plugins": [{"name": "probe", "enabled": True, "status": "loaded", "error": ""}]}]}).encode("utf-8")
+            elif self.path == "/api/chat/plugins/runtime":
+                body = json.dumps({"ok": True, "sessions": []}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        legacy = await asyncio.to_thread(
+            control_server._plugin_snapshot_request,
+            "Edictum",
+            f"http://127.0.0.1:{port}/legacy/api/edictum/plugins/runtime",
+            "probe",
+        )
+        assert legacy["status"] == "available" and len(legacy["instances"]) == 1
+        assert "/legacy/api/sessions" in hits
+
+        hits.clear()
+        monkeypatch.setattr(control_server, "_configured_backend_address", lambda: ("127.0.0.1", port))
+        monkeypatch.setattr(control_server, "_configured_chat_url", lambda path="": f"http://127.0.0.1:{port}{path}")
+        control_server._invalidate_runtime_probe_caches()
+        items = [{"name": "probe", "execution_enabled": True, "chat_enabled": False, "edictum_configs": ["worker"]}]
+
+        concurrent = await asyncio.gather(*(control_server._plugin_health(items) for _ in range(4)))
+        assert all(batch[0]["health"]["state"] == "healthy" for batch in concurrent)
+        assert hits.count("/api/edictum/plugins/runtime") == 1
+        assert hits.count("/api/chat/plugins/runtime") == 1
+
+        await control_server._plugin_health(items)
+        assert hits.count("/api/edictum/plugins/runtime") == 1
+
+        control_server._invalidate_runtime_probe_caches()
+        await control_server._plugin_health(items)
+        assert hits.count("/api/edictum/plugins/runtime") == 2
+    finally:
+        control_server._invalidate_runtime_probe_caches()
+        srv.shutdown()
+        srv.server_close()

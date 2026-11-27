@@ -1056,3 +1056,101 @@ async def test_control_rag_sqlite_startup_failure_is_degraded(monkeypatch, tmp_p
     await control_server.run_server("127.0.0.1", 0)
     assert server.served
     assert control_server._RAG_JOBS is None
+
+
+@pytest.mark.asyncio
+async def test_agent_instance_counts_singleflight_and_ttl_cache_invalidation(monkeypatch):
+    """_agent_instance_counts 合并并发请求并复用短期 TTL 缓存, 写失效后重新采集"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    hits: list[str] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                hits.append(self.path)
+            if self.path != "/api/agents/runtime":
+                self.send_response(404)
+                self.end_headers()
+                return
+            time.sleep(0.02)
+            body = json.dumps({
+                "items": [
+                    {"provider": "edictum", "agent": "demo", "active_instances": 3, "running_instances": 1},
+                    {"provider": "session_class", "agent": "cls", "active_instances": 2, "running_instances": 0},
+                ],
+                "as_of": 1234.0,
+                "complete": True,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(control_server, "_configured_backend_address", lambda: ("127.0.0.1", port))
+        control_server._invalidate_runtime_probe_caches()
+        results = await asyncio.gather(*(control_server._agent_instance_counts({"demo": {}}, "edictum") for _ in range(4)))
+        assert all(item["demo"]["active_instances"] == 3 and item["demo"]["running_instances"] == 1 for item in results)
+        assert len(hits) == 1
+
+        cls_counts = await control_server._agent_instance_counts({"cls": {}}, "session_class")
+        assert cls_counts["cls"]["active_instances"] == 2
+        assert len(hits) == 1
+
+        control_server._invalidate_runtime_probe_caches()
+        await control_server._agent_instance_counts({"demo": {}}, "edictum")
+        assert len(hits) == 2
+    finally:
+        control_server._invalidate_runtime_probe_caches()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_backend_http_edictum_plugins_runtime_skips_cold_sessions(tmp_path):
+    """Backend GET /api/edictum/plugins/runtime 仅返回活跃会话插件态, 不读取冷持久化会话"""
+    from satrap.core.backend import http_api
+    from satrap.core.backend.BackendManager import BackendConfig, BackendManager
+
+    backend = BackendManager(BackendConfig(data_root=str(tmp_path / "data"), platforms=[{"id": "qq", "type": "onebot"}], session_scan_paths=[]))
+    active_entries = {
+        "active-1": SimpleNamespace(session_type="worker", retiring=False),
+        "retiring-1": SimpleNamespace(session_type="worker", retiring=True),
+    }
+
+    def forbid_cold_list():
+        raise AssertionError("不得查询冷会话列表")
+
+    manager = SimpleNamespace(
+        pool=SimpleNamespace(list_entries=lambda: active_entries),
+        list_session_configs=forbid_cold_list,
+        get_session_runtime_metadata=lambda sid: (
+            {"plugins": [{"name": "debug_logger", "enabled": True, "status": "loaded", "error": ""}]}
+            if sid == "active-1"
+            else {}
+        ),
+    )
+    backend.list_platform_runtimes = lambda: {"qq": (manager, None)}  # type: ignore[method-assign]
+    status, payload = await http_api.BackendHTTPServer(backend, static_dir=tmp_path)._route("GET", "/api/edictum/plugins/runtime", b"")
+    assert status == 200
+    assert payload == {
+        "ok": True,
+        "sessions": [
+            {
+                "platform_id": "qq",
+                "session_id": "active-1",
+                "session_type_name": "worker",
+                "plugins": [{"name": "debug_logger", "enabled": True, "status": "loaded", "error": ""}],
+            }
+        ],
+    }
