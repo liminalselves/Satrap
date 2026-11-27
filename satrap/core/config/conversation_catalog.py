@@ -14,7 +14,7 @@ import sqlite3
 import json
 
 from satrap.core.storage.layout import StorageLayout, CHAT_PLATFORM_ID, LOCAL_PLATFORM_ID
-from satrap.core.platform import registry
+from satrap.core.platform import PlatformAdapter, registry
 from satrap.core.log import logger
 
 
@@ -242,15 +242,73 @@ def conversation_records(connection: sqlite3.Connection, platform: dict[str, Any
         if not explicit and owner != context:
             inferred.add(owner)
         owners.setdefault(owner, []).append(context)
+    platform_type = str((platform or {}).get("type", ""))
+    adapter = registry.get(platform_type)
+    field_names = getattr(adapter, "conversation_catalog_fields", {}) if adapter else {}
+    if not isinstance(field_names, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in field_names.items()):
+        logger.warning(f"[对话目录] 适配器分类字段名称无效: {(platform or {}).get('type')}")
+        field_names = {}
+    selected_owners = [
+        (identity, contexts)
+        for identity, contexts in owners.items()
+        if not requested or requested == identity or requested in contexts
+    ]
+    decoded_routes = {
+        identity: [_route_metadata(row) for row in routes.get(identity, [])]
+        for identity, _ in selected_owners
+    }
+    route_extras: dict[str, list[dict[str, str]]] = {
+        identity: [{} for _ in route_list]
+        for identity, route_list in decoded_routes.items()
+    }
+    route_failed: set[str] = set()
+    batch_method = getattr(adapter, "conversation_catalog_metadata_batch", None) if adapter else None
+    single_method = getattr(adapter, "conversation_catalog_metadata", None) if adapter else None
+    base_batch = getattr(PlatformAdapter.conversation_catalog_metadata_batch, "__func__", None)
+    base_single = getattr(PlatformAdapter.conversation_catalog_metadata, "__func__", None)
+    use_batch = callable(batch_method) and getattr(batch_method, "__func__", None) is not base_batch
+    use_single = callable(single_method) and getattr(single_method, "__func__", None) is not base_single
+    if adapter and use_batch:
+        flat_refs: list[tuple[str, int]] = []
+        flat_routes: list[dict[str, str]] = []
+        for identity, _ in selected_owners:
+            for idx, route in enumerate(decoded_routes[identity]):
+                flat_refs.append((identity, idx))
+                flat_routes.append(route)
+        if flat_routes:
+            try:
+                batch_labels = batch_method(connection, flat_routes)
+                if not isinstance(batch_labels, list) or len(batch_labels) != len(flat_routes):
+                    raise ValueError("适配器批量标签必须与路由一一对应")
+                for (identity, idx), extra in zip(flat_refs, batch_labels):
+                    if not isinstance(extra, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in extra.items()):
+                        logger.error(f"[对话目录] 适配器标签读取失败: {identity}, 适配器目录标签必须为文本映射")
+                        route_failed.add(identity)
+                    else:
+                        route_extras[identity][idx] = dict(extra)
+            except Exception as error:
+                logger.error(f"[对话目录] 适配器批量标签读取失败: {platform_type}, {error}\n{traceback.format_exc()}")
+                for identity, _ in flat_refs:
+                    route_failed.add(identity)
+    elif adapter and use_single:
+        for identity, _ in selected_owners:
+            for idx, route in enumerate(decoded_routes[identity]):
+                try:
+                    extra = single_method(connection, route)
+                    if not isinstance(extra, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in extra.items()):
+                        raise ValueError("适配器目录标签必须为文本映射")
+                    route_extras[identity][idx] = dict(extra)
+                except Exception as error:
+                    logger.error(f"[对话目录] 适配器标签读取失败: {identity}, {error}\n{traceback.format_exc()}")
+                    route_failed.add(identity)
+
     items = []
-    for identity, contexts in owners.items():
-        if requested and requested != identity and requested not in contexts:
-            continue
+    for identity, contexts in selected_owners:
         contexts.sort(key=lambda value: (counts.get(value, 0) == 0, value != identity + "_main", catalog.get(value, {}).get("context_kind") != "main", value))
         config = configs.get(identity, {})
         meta = chat.get(identity, {})
         facets: dict[str, list[str]] = {}
-        tags: list[str] = []
+        tags: list[str] = ["部分标签读取失败"] if identity in route_failed else []
         labels: dict[str, str] = {}
         def add(key: str, value: object, label: str | None = None) -> None:
             if value is None or value == "":
@@ -268,19 +326,7 @@ def conversation_records(connection: sqlite3.Connection, platform: dict[str, Any
             add("model", meta.get("model") or settings.get("model_name") or settings.get("llm_config_name"))
         except (ValueError, TypeError, AttributeError) as error:
             logger.warning(f"[对话目录] 会话配置无法读取: {identity}, {error}")
-        for row in routes.get(identity, []):
-            route = _route_metadata(row)
-            extra: dict[str, str] = {}
-            adapter = registry.get(str((platform or {}).get("type", "")))
-            if adapter:
-                try:
-                    extra = adapter.conversation_catalog_metadata(connection, route)
-                    if not isinstance(extra, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in extra.items()):
-                        raise ValueError("适配器目录标签必须为文本映射")
-                except Exception as error:
-                    extra = {}
-                    logger.error(f"[对话目录] 适配器标签读取失败: {identity}, {error}\n{traceback.format_exc()}")
-                    tags.append("部分标签读取失败")
+        for route, extra in zip(decoded_routes[identity], route_extras[identity]):
             scope = route["scope"]
             add("scope", scope, {"legacy_user": "旧版用户共享", "group": "群共享", "group_member": "群成员独立", "private": "私聊独立", "conversation": "对话共享", "unknown": "范围未知"}.get(scope, scope))
             kind = route.get("conversation_kind")
@@ -317,11 +363,6 @@ def conversation_records(connection: sqlite3.Connection, platform: dict[str, Any
                 break
         times = [config.get("last_used_at"), *[row.get("created_at") for row in history], *[catalog[value].get("last_message_at") for value in contexts if value in catalog]]
         last_activity = max((value for value in times if isinstance(value, (int, float)) and value > 0), default=None)
-        adapter = registry.get(str((platform or {}).get("type", "")))
-        field_names = getattr(adapter, "conversation_catalog_fields", {}) if adapter else {}
-        if not isinstance(field_names, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in field_names.items()):
-            logger.warning(f"[对话目录] 适配器分类字段名称无效: {(platform or {}).get('type')}")
-            field_names = {}
         items.append({"conversation_id": identity, "title": title, "message_count": sum(counts.get(value, 0) for value in contexts), "history_count": int(history[0]["turn_count"]) if history else 0, "context_ids": contexts or [identity], "platform_id": (platform or {}).get("id", ""), "platform_type": (platform or {}).get("type", "unknown"), "supports_history": "display_turns" in tables, "facets": facets, "facet_labels": labels, "facet_names": field_names, "tags": tags, "last_activity_at": last_activity, "contexts": [{"id": value, "kind": catalog.get(value, {}).get("context_kind", "unknown"), "name": catalog.get(value, {}).get("workflow_name")} for value in contexts]})
     items.sort(key=lambda item: (-(item["last_activity_at"] or 0), item["platform_id"], item["conversation_id"]))
     return items
@@ -340,15 +381,21 @@ def filter_records(items: list[dict[str, Any]], query: str = "", filters: dict[s
     - 保持原排序的匹配记录
     """
     filters = filters or {}
+    needle = query.casefold()
+    hide_legacy = not filters.get("kind")
+    active_filters = [(key, value) for key, value in filters.items() if value and value != "all"]
     matched = []
     for item in items:
         facets = item["facets"]
-        if not filters.get("kind") and "legacy_child" in facets.get("kind", []):
+        if hide_legacy and "legacy_child" in facets.get("kind", []):
             continue
-        if any(value and value != "all" and value not in facets.get(key, []) for key, value in filters.items()):
+        if any(value not in facets.get(key, []) for key, value in active_filters):
+            continue
+        if not needle:
+            matched.append(item)
             continue
         text = f"{item['conversation_id']} {item['title']} {' '.join(item['context_ids'])} {json.dumps(facets, ensure_ascii=False)} {json.dumps(item['facet_labels'], ensure_ascii=False)}"
-        if query.casefold() in text.casefold():
+        if needle in text.casefold():
             matched.append(item)
     return matched
 

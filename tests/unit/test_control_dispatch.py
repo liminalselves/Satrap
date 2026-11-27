@@ -1154,3 +1154,46 @@ async def test_backend_http_edictum_plugins_runtime_skips_cold_sessions(tmp_path
             }
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_storage_audit_singleflight_ttl_cache_and_invalidation(tmp_path, monkeypatch):
+    """GET /storage/audit 合并并发扫描并复用 5s 缓存, 支持 ?refresh=1 与 cleanup 失效"""
+    from satrap.core.storage import StorageLayout, maintenance
+
+    _use_config(monkeypatch, tmp_path)
+    layout = StorageLayout(tmp_path / "data")
+    layout.ensure_platform("chat")
+    monkeypatch.setattr(control_server, "_configured_storage_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(control_server, "_require_backend_stopped", lambda: None)
+
+    scans = 0
+    orig_scan = control_server._DEFAULT_STORAGE_MAINTENANCE_SERVICE.scan
+
+    def spy_scan(self, configured_platforms):
+        nonlocal scans
+        time.sleep(0.03)
+        scans += 1
+        return orig_scan(self, configured_platforms)
+
+    monkeypatch.setattr(control_server._DEFAULT_STORAGE_MAINTENANCE_SERVICE, "scan", spy_scan)
+    monkeypatch.setattr(maintenance.StorageMaintenanceService, "cleanup", lambda self, item_ids: [{"id": i, "ok": True} for i in item_ids])
+    control_server._invalidate_storage_audit_cache()
+    try:
+        responses = await asyncio.gather(*(_request("/storage/audit") for _ in range(4)))
+        assert all(b"200 OK" in r for r in responses)
+        assert scans == 1
+
+        warm = _json_body(await _request("/storage/audit"))
+        assert "summary" in warm and "items" in warm
+        assert scans == 1
+
+        _ = _json_body(await _request("/storage/audit?refresh=1"))
+        assert scans == 2
+
+        cleaned = await _request("/storage/cleanup", "POST", json.dumps({"item_ids": []}).encode("utf-8"))
+        assert b"200 OK" in cleaned
+        _ = _json_body(await _request("/storage/audit"))
+        assert scans == 3
+    finally:
+        control_server._invalidate_storage_audit_cache()

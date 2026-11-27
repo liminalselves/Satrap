@@ -35,6 +35,7 @@ import ctypes
 import signal
 from typing import Any, Literal, cast
 import base64
+import copy
 import json
 import hashlib
 import sys
@@ -130,12 +131,21 @@ from satrap.core.type.plugin.frontend import FRONTEND_SLOTS, FrontendViewContext
 from satrap.core.config.plugin_service import PluginHealth, PluginHealthCoverage, PluginHealthSource, PluginManagementService
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.core.storage import CHAT_PLATFORM_ID, LOCAL_PLATFORM_ID, StorageLayout, StorageMaintenanceService
+from satrap.core.config.conversation_data import invalidate_conversation_catalog_cache
 from satrap.core.rag import RagService
 from satrap.core.utils.local_probe import is_local_tcp_port_listening
 
 _DEFAULT_URLOPEN = urllib.request.urlopen
+_DEFAULT_STORAGE_MAINTENANCE_SERVICE = StorageMaintenanceService
 _RUNTIME_PROBE_CACHE_TTL = 2.0
+_STORAGE_AUDIT_CACHE_TTL = 5.0
 _RUNTIME_CACHE_EPOCH = 0
+_STORAGE_AUDIT_CACHE_EPOCH = 0
+_STORAGE_AUDIT_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
+_STORAGE_AUDIT_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[str, tuple[str, ...]], int],
+    asyncio.Task[dict[str, Any]],
+] = {}
 _PLUGIN_HEALTH_CACHE: dict[
     tuple[tuple[str, str], ...],
     tuple[float, dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float],
@@ -162,6 +172,58 @@ def _invalidate_runtime_probe_caches() -> None:
     _RUNTIME_CACHE_EPOCH += 1
     _PLUGIN_HEALTH_CACHE.clear()
     _AGENT_COUNTS_CACHE.clear()
+
+
+def _invalidate_storage_audit_cache() -> None:
+    """在清理、回收站恢复/彻底删除或历史变动后立即失效存储审计短期缓存"""
+    global _STORAGE_AUDIT_CACHE_EPOCH
+    _STORAGE_AUDIT_CACHE_EPOCH += 1
+    _STORAGE_AUDIT_CACHE.clear()
+
+
+def _run_storage_audit(layout: StorageLayout, configured_platforms: set[str]) -> dict[str, Any]:
+    """在工作线程中扫描存储占用并汇总审计报告"""
+    items = StorageMaintenanceService(layout).scan(configured_platforms)
+    return {
+        "items": [item.to_dict() for item in items],
+        "summary": StorageMaintenanceService.audit_summary(items),
+    }
+
+
+async def _storage_audit_snapshot(config_data: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    """按单飞并发合并与短期 TTL 返回存储审计报告"""
+    layout = _configured_storage_layout(config_data)
+    configured_platforms = {
+        CHAT_PLATFORM_ID,
+        *_configured_platform_ids(config_data),
+    }
+    cache_key = (str(layout.platforms_root.resolve()), tuple(sorted(configured_platforms)))
+    can_cache = StorageMaintenanceService is _DEFAULT_STORAGE_MAINTENANCE_SERVICE
+    now = time.monotonic()
+    if can_cache and not force:
+        cached = _STORAGE_AUDIT_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _STORAGE_AUDIT_CACHE_TTL:
+            return copy.deepcopy(cached[1])
+    epoch = _STORAGE_AUDIT_CACHE_EPOCH
+    if force:
+        result = await asyncio.to_thread(_run_storage_audit, layout, configured_platforms)
+    else:
+        loop = asyncio.get_running_loop()
+        flight_key = (loop, cache_key, epoch)
+        task = _STORAGE_AUDIT_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(_run_storage_audit, layout, configured_platforms))
+            _STORAGE_AUDIT_FLIGHTS[flight_key] = task
+        try:
+            result = await task
+        finally:
+            if _STORAGE_AUDIT_FLIGHTS.get(flight_key) is task:
+                _STORAGE_AUDIT_FLIGHTS.pop(flight_key, None)
+    if can_cache and epoch == _STORAGE_AUDIT_CACHE_EPOCH:
+        _STORAGE_AUDIT_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+        if len(_STORAGE_AUDIT_CACHE) > 8:
+            _STORAGE_AUDIT_CACHE.pop(next(iter(_STORAGE_AUDIT_CACHE)))
+    return copy.deepcopy(result)
 
 
 def _urlopen_local_fast(request: urllib.request.Request, *, timeout: float) -> Any:
@@ -1630,6 +1692,9 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
                         "conversation_id": conversation_id,
                         "error": str(error),
                     })
+            if any(item.get("ok", False) for item in results):
+                _invalidate_storage_audit_cache()
+                invalidate_conversation_catalog_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "deleted_count": sum(1 for item in results if item.get("ok", False)),
@@ -1662,11 +1727,14 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
             archive_id = str(payload.get("archive_id") or "").strip()
             if not archive_id:
                 raise ValueError("archive_id 不能为空")
-            return 200, await asyncio.to_thread(
+            restored = await asyncio.to_thread(
                 StorageMaintenanceService(_configured_storage_layout()).restore_archive,
                 CHAT_PLATFORM_ID,
                 archive_id,
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
+            return 200, restored
         except RuntimeError as e:
             return 409, {"error": str(e)}
         except (OSError, TypeError, ValueError) as e:
@@ -1679,12 +1747,14 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
             archive_id = str(payload.get("archive_id") or "").strip()
             if not archive_id:
                 raise ValueError("archive_id 不能为空")
+            purged = await asyncio.to_thread(
+                StorageMaintenanceService(_configured_storage_layout()).purge_archive,
+                CHAT_PLATFORM_ID,
+                archive_id,
+            )
+            _invalidate_storage_audit_cache()
             return 200, {
-                "ok": await asyncio.to_thread(
-                    StorageMaintenanceService(_configured_storage_layout()).purge_archive,
-                    CHAT_PLATFORM_ID,
-                    archive_id,
-                ),
+                "ok": purged,
                 "archive_id": archive_id,
             }
         except RuntimeError as e:
@@ -2743,21 +2813,13 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
     """
     if ctx.method == "GET" and ctx.path == "/storage/audit":
         try:
-            config_data = load_config_document(CONFIG_PATH)
-            configured_platforms = {
-                CHAT_PLATFORM_ID,
-                *_configured_platform_ids(config_data),
-            }
-            items = await asyncio.to_thread(
-                StorageMaintenanceService(
-                    _configured_storage_layout(config_data)
-                ).scan,
-                configured_platforms,
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
+            force_refresh = (
+                str(query.get("refresh", [""])[0]).lower() in {"1", "true"}
+                or str(query.get("force", [""])[0]).lower() in {"1", "true"}
             )
-            return 200, {
-                "items": [item.to_dict() for item in items],
-                "summary": StorageMaintenanceService.audit_summary(items),
-            }
+            config_data = load_config_document(CONFIG_PATH)
+            return 200, await _storage_audit_snapshot(config_data, force=force_refresh)
         except (OSError, TypeError, ValueError) as e:
             return 400, {"error": str(e)}
 
@@ -2772,6 +2834,8 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 StorageMaintenanceService(_configured_storage_layout()).cleanup,
                 [str(item) for item in cast(list[object], raw_ids)],
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "results": results,
@@ -2785,11 +2849,14 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
         try:
             await asyncio.to_thread(_require_backend_stopped)
             payload = await _read_json_body(ctx.reader, ctx.raw_request)
-            return 200, await asyncio.to_thread(
+            restored = await asyncio.to_thread(
                 StorageMaintenanceService(_configured_storage_layout()).restore_archive,
                 str(payload.get("platform_id", "")).strip(),
                 str(payload.get("archive_id", "")).strip(),
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
+            return 200, restored
         except RuntimeError as e:
             return 409, {"error": str(e)}
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
@@ -2804,6 +2871,7 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 str(payload.get("platform_id", "")).strip(),
                 str(payload.get("archive_id", "")).strip(),
             )
+            _invalidate_storage_audit_cache()
             return 200, {"ok": deleted}
         except RuntimeError as e:
             return 409, {"error": str(e)}
@@ -2829,6 +2897,7 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 older_than_days=(float(raw_days) if raw_days is not None else None),
                 platform_id=str(payload.get("platform_id", "")).strip() or None,
             )
+            _invalidate_storage_audit_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "results": results,
@@ -2866,7 +2935,9 @@ async def _route_validation_maintenance(ctx: _RouteContext) -> ControlResponse |
             if ctx.method == "GET":
                 return 200, dict(await RAG_WORKERS.run(settings.read))
             if ctx.method == "PUT":
-                return 200, dict(await RAG_WORKERS.run(settings.save, await _read_json_body(ctx.reader, ctx.raw_request)))
+                saved_settings = dict(await RAG_WORKERS.run(settings.save, await _read_json_body(ctx.reader, ctx.raw_request)))
+                _invalidate_storage_audit_cache()
+                return 200, saved_settings
         return 405, {"error": "该入口不支持此方法", "code": "method_not_allowed"}
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "revision_conflict"}
@@ -3373,9 +3444,16 @@ async def _route_conversation_data(ctx: _RouteContext) -> ControlResponse | None
         if response is not None:
             if response[0] >= 400:
                 logger.warning(f"[对话数据] 运行服务拒绝操作: {platform}/{conversation}, HTTP {response[0]}, {response[1].get('error', '')}")
+            elif payload.get("action") not in {None, "read"}:
+                _invalidate_storage_audit_cache()
+                invalidate_conversation_catalog_cache(layout.platform_db(platform))
             return response
         logger.info(f"[对话数据] 服务未运行, 使用冷管理: {platform}/{conversation}")
-        return 200, await RAG_WORKERS.run(perform_data_operation, str(layout.platform_db(platform)), conversation, str(payload.get("layer", "context")), payload)
+        cold_result = await RAG_WORKERS.run(perform_data_operation, str(layout.platform_db(platform)), conversation, str(payload.get("layer", "context")), payload)
+        if payload.get("action") not in {None, "read"}:
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache(layout.platform_db(platform))
+        return 200, cold_result
     except ConversationDataConflict as error:
         logger.warning(f"[对话数据] 编辑冲突: {platform}/{conversation}, {error}")
         return 409, {"error": str(error)}

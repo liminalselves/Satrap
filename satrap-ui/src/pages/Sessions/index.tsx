@@ -88,13 +88,14 @@ function AgentsPage() {
   const openedLink = useRef<string | null>(null);
 
   const {
-    sessionClasses, edictumConfigs, llmConfigs, fetchSessionClasses, fetchEdictumConfigs, acceptEdictumConfig,
+    sessionClasses, edictumConfigs, llmConfigs, fetchSessionClasses, fetchEdictumConfigs, fetchWatchedConfigs, acceptEdictumConfig,
   } = useConfigStore(useShallow((state) => ({
     sessionClasses: state.sessionClasses,
     edictumConfigs: state.edictumConfigs,
     llmConfigs: state.llmConfigs,
     fetchSessionClasses: state.fetchSessionClasses,
     fetchEdictumConfigs: state.fetchEdictumConfigs,
+    fetchWatchedConfigs: state.fetchWatchedConfigs,
     acceptEdictumConfig: state.acceptEdictumConfig,
   })));
   const { isRunning, health, reloadConfig } = useBackendStore(useShallow((state) => ({
@@ -163,18 +164,18 @@ function AgentsPage() {
         edictumApi.listTypes(),
         edictumApi.listPlugins(),
         controlApi.listPlatforms(),
+        fetchWatchedConfigs(['sessions', 'edictum', 'llm']),
       ]);
       setTypes(availableTypes);
       setAvailablePlugins(plugins);
       setPlatforms(platformResult.platforms || []);
-      await Promise.all([fetchSessionClasses(), fetchEdictumConfigs()]);
     } catch (error) {
       toast.error('读取 Agent 配置失败', errorMessage(error));
     } finally {
       setRefreshing(false);
       setBooting(false);
     }
-  }, [fetchEdictumConfigs, fetchSessionClasses]);
+  }, [fetchWatchedConfigs]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 

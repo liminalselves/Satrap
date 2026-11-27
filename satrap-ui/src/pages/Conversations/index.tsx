@@ -8,7 +8,6 @@ import { Button, IconButton } from '@/components/kit/Button';
 import { Badge } from '@/components/kit/Badge';
 import { PageHeader, EmptyState } from '@/components/kit/Feedback';
 import { controlApi } from '@/api/control';
-import { historyApi } from '@/api/contracts';
 import type { ConversationAggregates } from '@/api/contracts';
 import type { ConversationCatalog, ConversationPlatform, ConversationRecord } from '@/api/types';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
@@ -113,34 +112,29 @@ export function Conversations() {
     return () => { disposed = true; };
   }, [setSearch]);
 
+  // 目录与聚合在同一请求内返回 (include=aggregates); aggregates_complete=false 时明确只覆盖成功来源
   useEffect(() => {
-    if (view !== 'threads') { setLoading(false); return; }
+    if (view !== 'threads') { setLoading(false); setAggregates(null); return; }
     let disposed = false;
     setLoading(true); setError('');
-    controlApi.listConversationRecords(platform, submitted, offset, { type: platformType, filters: JSON.parse(filtersKey) })
-      .then((data) => { if (!disposed) setResult({ ...data, items: data.items.map((item) => ({ ...item, platform_id: item.platform_id || platform })) }); })
-      .catch((reason) => { if (!disposed) setError(errorText(reason)); })
+    controlApi.listConversationRecords(platform, submitted, offset, {
+      type: platformType,
+      filters: JSON.parse(filtersKey),
+      include: 'aggregates',
+    })
+      .then((data) => {
+        if (disposed) return;
+        setResult({ ...data, items: data.items.map((item) => ({ ...item, platform_id: item.platform_id || platform })) });
+        setAggregates({ counts: data.aggregates, complete: data.aggregates_complete });
+      })
+      .catch((reason) => {
+        if (disposed) return;
+        setError(errorText(reason));
+        setAggregates({ counts: undefined, complete: false });
+      })
       .finally(() => { if (!disposed) setLoading(false); });
     return () => { disposed = true; };
   }, [platform, platformType, submitted, offset, filtersKey, refresh, view]);
-
-  // 目录聚合: 覆盖全部匹配结果; aggregates_complete=false 时明确只覆盖成功来源
-  useEffect(() => {
-    if (view !== 'threads') { setAggregates(null); return; }
-    let disposed = false;
-    const params: Record<string, string | number | undefined> = {
-      platform_id: platform || undefined,
-      scope: platform ? undefined : 'all',
-      platform_type: platformType || undefined,
-      q: submitted || undefined,
-    };
-    const parsedFilters = JSON.parse(filtersKey) as Record<string, string>;
-    Object.entries(parsedFilters).forEach(([key, value]) => { if (value) params[`filter.${key}`] = value; });
-    historyApi.aggregates(params).then((data) => {
-      if (!disposed) setAggregates({ counts: data.aggregates, complete: data.aggregates_complete });
-    }).catch(() => { if (!disposed) setAggregates({ counts: undefined, complete: false }); });
-    return () => { disposed = true; };
-  }, [view, platform, platformType, submitted, filtersKey]);
 
   useEffect(() => {
     if (view === 'archive' || !selected || !recordPlatform) return;

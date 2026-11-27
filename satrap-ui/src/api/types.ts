@@ -808,6 +808,8 @@ export interface ConversationCatalog {
   warnings?: string[];
   facet_names?: Record<string, string>;
   facets_scope?: 'platform' | 'result';
+  aggregates?: { platforms: number; conversations: number; contexts: number; display_turns: number };
+  aggregates_complete?: boolean;
 }
 
 export interface ConversationDataItem {
