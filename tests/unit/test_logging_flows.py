@@ -445,7 +445,7 @@ async def test_advanced_debug_http_auth_settings_export_and_source_isolation(tmp
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         raw_body = json.dumps(payload).encode() if payload is not None else b""
         try:
-            writer.write(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {len(raw_body)}\r\n\r\n".encode() + raw_body)
+            writer.write(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {len(raw_body)}\r\n\r\n".encode() + raw_body)
             await writer.drain()
             raw = await asyncio.wait_for(reader.read(), 10)
             head, body = raw.split(b"\r\n\r\n", 1)
@@ -1089,7 +1089,7 @@ async def test_http_dispatch_keeps_logging_api_authenticated(tmp_path, monkeypat
         for authorized in (False, True):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             token = control._CONTROL_AUTH.token if authorized else "invalid"
-            writer.write(f"GET /config/logging HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n".encode("utf-8"))
+            writer.write(f"GET /config/logging HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("utf-8"))
             await writer.drain()
             response = await asyncio.wait_for(reader.read(), timeout=5)
             writer.close()
@@ -1124,7 +1124,7 @@ async def test_independent_log_http_sources_authentication_and_incremental_queri
         async def request(port, token, path="/api/logs"):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             try:
-                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n".encode("utf-8"))
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("utf-8"))
                 await writer.drain()
                 raw = await asyncio.wait_for(reader.read(), 5)
                 head, body = raw.split(b"\r\n\r\n", 1)
@@ -1615,3 +1615,126 @@ async def test_websocket_logs_use_standard_stream_without_log_file(
 
     assert sent[0]["data"] == {"content": history, "level": "INFO"}
     assert sent[1]["data"] == {"content": live, "level": "WARNING"}
+
+
+def test_advanced_debug_delta_tree_batch_sql_and_gc_isolation(tmp_path):
+    """增量树写入控制深度上限、O(1) 批量解码读、并允许过期前缀正常回收"""
+    from dataclasses import replace
+    from satrap.core.log.debug.codec import DebugBodyCodec, MAX_DELTA_DEPTH
+    from satrap.core.log.debug.store import DebugStore
+    from satrap.core.type.debug import DebugEvent, DebugObject
+
+    store = DebugStore(tmp_path / "tree.sqlite", "backend")
+    obj = DebugObject("qq", "bot", "group", "room")
+    now = time.time()
+    messages = [{"role": "system", "content": "稳定系统规范"}, *({"role": "user" if i % 2 == 0 else "assistant", "content": f"旧历史-{i}"} for i in range(98))]
+    expected_turns = []
+    # 25 次连续递增模型调用（跨越 MAX_DELTA_DEPTH=16 边界, 触发一次 keyframe 重置）
+    for step in range(25):
+        current_msgs = [*messages, *({"role": "assistant", "content": f"第{k}步"} for k in range(step + 1))]
+        payload = {"model": "m-tree", "messages": current_msgs}
+        expected_turns.append(payload)
+        ev = DebugEvent(
+            "req-tree", obj, "ctx-tree", "树测试", f"ev-{step}", step,
+            "model", "start", f"sp-{step}", "flow", now - (10 * 86400 if step == 0 else 0), "",
+            {}, {"input": payload}, "v1",
+        )
+        store.append([ev])
+
+    with store.connect() as db:
+        kinds = dict(db.execute("SELECT kind, count(*) FROM debug_bodies GROUP BY kind").fetchall())
+        assert kinds.get("seq_delta", 0) >= 20
+        assert kinds.get("sequence_leaf", 0) <= 20
+
+        # 统计 100+ 条消息还原与 read_delta 的 SQL 次数（消除 N+1）
+        last_key = db.execute("SELECT body_key FROM debug_event_bodies WHERE event_id='ev-24'").fetchone()[0]
+        prev_key = db.execute("SELECT body_key FROM debug_event_bodies WHERE event_id='ev-23'").fetchone()[0]
+        codec = DebugBodyCodec(db)
+        queries: list[str] = []
+        db.set_trace_callback(queries.append)
+        try:
+            restored = codec.read(last_key)
+            assert len(queries) <= 5
+            queries.clear()
+            delta = codec.read_delta(last_key, prev_key)
+            assert len(queries) <= 6
+        finally:
+            db.set_trace_callback(None)
+        assert restored == expected_turns[-1]
+        assert delta["basis"] == "previous_model_input"
+        assert delta["hidden_prefix_messages"] == len(expected_turns[-2]["messages"])
+        assert delta["messages"] == [expected_turns[-1]["messages"][-1]]
+
+    # 混合旧格式 sequence_leaf + 新格式 seq_delta 与 GC 隔离
+    old_req = DebugEvent("expired-req", obj, "ctx-tree", "旧树", "old-ev", 0, "model", "start", "s0", "flow",
+                         now - 10 * 86400, "", {}, {"input": {"model": "old", "messages": [{"role": "user", "content": "很早的孤立提问"}]}}, "v1")
+    store.append([old_req, replace(old_req, event_id="old-end", sequence=1, category="request", phase="end", status="success", bodies={})])
+    assert store.cleanup(retention_days=1, target_bytes=500_000_000)["deleted_requests"] == 1
+    assert store.body("req-tree", "ev-24", "input") == expected_turns[-1]
+
+
+@pytest.mark.asyncio
+async def test_advanced_debug_lineage_tree_backward_trace_and_http_endpoint(tmp_path, monkeypatch):
+    """GET /api/debug/lineage 一次查询返回向上溯源链与分支树, 不触发正文解码并受认证保护"""
+    from dataclasses import replace
+    from satrap.core.log.debug.capture import debug_store
+    from satrap.core.log.debug.codec import DebugBodyCodec
+    from satrap.core.server_auth import ServerAuth
+    from satrap.core.type.debug import DebugEvent, DebugObject
+    from satrap.core.utils.minihttp import MiniHTTPServer
+
+    monkeypatch.setenv("SATRAP_LOG_ROOT", str(tmp_path / "logs"))
+    store = debug_store("backend")
+    obj = DebugObject("qq", "bot", "group", "room")
+    t0 = time.time() - 100
+    events = [
+        DebugEvent("root-req", obj, "ctx-lin", "谱系", "r0", 0, "request", "end", "", "", t0, "success", {}, {}, "v1"),
+        DebugEvent("mid-req", obj, "ctx-lin", "谱系", "r1", 0, "request", "end", "", "", t0 + 1, "success", {}, {}, "v1", parent_request_id="root-req"),
+        DebugEvent("fork-a", obj, "ctx-lin", "谱系", "r2a", 0, "request", "end", "", "", t0 + 2, "failed", {}, {}, "v1", parent_request_id="mid-req"),
+        DebugEvent("fork-b", obj, "ctx-lin", "谱系", "r2b", 0, "request", "end", "", "", t0 + 3, "success", {}, {}, "v1", parent_request_id="mid-req"),
+        DebugEvent("leaf-req", obj, "ctx-lin", "谱系", "r3", 0, "request", "end", "", "", t0 + 4, "success", {}, {}, "v1", parent_request_id="fork-b"),
+    ]
+    store.append(events)
+
+    monkeypatch.setattr(DebugBodyCodec, "read", lambda *args, **kwargs: pytest.fail("谱系查询不得解码正文"))
+    lineage = store.lineage("leaf-req")
+    assert lineage["root_request_id"] == "root-req"
+    assert lineage["ancestor_chain"] == ["root-req", "mid-req", "fork-b", "leaf-req"]
+    assert lineage["missing_parent_id"] == ""
+    assert {node["request_id"] for node in lineage["nodes"]} == {"root-req", "mid-req", "fork-a", "fork-b", "leaf-req"}
+
+    listed = {item["request_id"]: item for item in store.requests()["requests"]}
+    assert listed["mid-req"]["child_count"] == 2
+    assert listed["leaf-req"]["child_count"] == 0
+
+    # 验证父请求被清理后仍保留断链溯源提示
+    old_leaf = replace(events[0], request_id="orphan-leaf", event_id="ro", parent_request_id="missing-ancestor", recorded_at=t0 + 5)
+    store.append([old_leaf])
+    orphan_lin = store.lineage("orphan-leaf")
+    assert orphan_lin["ancestor_chain"] == ["orphan-leaf"]
+    assert orphan_lin["missing_parent_id"] == "missing-ancestor"
+
+    token = "lineage-debug-token-at-least-32-chars"
+    http = MiniHTTPServer("127.0.0.1", 0, session_namespace="backend", auth=ServerAuth.create("127.0.0.1", 0, token=token))
+    server = await asyncio.start_server(http._handle_connection, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        async def get_raw(auth_token: str, path: str):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth_token}\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+                raw = await asyncio.wait_for(reader.read(), 10)
+                head, body = raw.split(b"\r\n\r\n", 1)
+                return int(head.split()[1]), json.loads(body)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        assert (await get_raw("bad-token", "/api/debug/lineage?request_id=leaf-req"))[0] == 401
+        st, payload = await get_raw(token, "/api/debug/lineage?request_id=leaf-req")
+        assert st == 200
+        assert payload["ancestor_chain"] == ["root-req", "mid-req", "fork-b", "leaf-req"]
+    finally:
+        server.close()
+        await server.wait_closed()

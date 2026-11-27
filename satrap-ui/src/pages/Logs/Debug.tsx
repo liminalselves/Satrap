@@ -9,13 +9,16 @@ import {
 } from '@/components/kit';
 import { Select } from '@/components/ui/Select';
 import {
-  debugLoggingApi, debugMode, withDebugMode, type DebugContext, type DebugEvent, type DebugMode,
+  debugLoggingApi, debugMode, withDebugMode, type DebugContext, type DebugEvent, type DebugLineage, type DebugMode,
   type DebugObject, type DebugObjectSummary, type DebugPolicy, type DebugPolicySnapshot, type DebugRequest,
 } from '@/api/debugLogging';
 import { logServices } from '@/api/logging';
 import { errorText } from '@/utils/errorText';
 import { cn } from '@/utils/cn';
-import { diagnosticBorders, diagnosticTints, diagnosticTone, eventPresentation, inputDeltaPresentation, requestHint } from './debugPresentation';
+import {
+  buildLineageTree, buildSpanTree, diagnosticBorders, diagnosticTints, diagnosticTone, eventPresentation,
+  groupRequestLineages, inputDeltaPresentation, requestHint,
+} from './debugPresentation';
 
 const time = (value: number) => new Date(value * 1000).toLocaleString();
 const statusNames: Record<string, string> = { running: '执行中', success: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消', skipped: '未执行', unknown: '结果未确认', partial: '部分完成', interrupted: '未确认中断' };
@@ -754,6 +757,8 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
     } catch (reason) { if (mounted.current && current === generation.current) setError(errorText(reason)); }
     finally { if (mounted.current && current === generation.current) setBusy(false); }
   }
+  const [viewMode, setViewMode] = useState<'tree' | 'list'>('tree');
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const counts = summarizeRequestCounts(items);
   const fullView = status === '' || status === 'issue';
   const allCount = fullView ? counts.all : baseCounts?.all;
@@ -762,6 +767,8 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
   const shown = status === 'issue'
     ? items.filter((item) => item.diagnostic_level === 'warning' || item.diagnostic_level === 'error')
     : items;
+  const lineageGrouped = useMemo(() => groupRequestLineages(shown), [shown]);
+  const groupedMode = lineageGrouped.hasLinkedRequests && viewMode === 'tree';
   const statusItems = [
     { value: '', label: '全部', count: allCount },
     { value: 'issue', label: '有问题', count: issueCount },
@@ -771,6 +778,98 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
       .map(([value, label]) => ({ value, label })),
     { value: 'success', label: '已完成' },
   ];
+  const renderRequestCard = (item: DebugRequest, index: number, related: DebugRequest[] = []) => {
+    const tone = diagnosticTone(item.diagnostic_level, item.status, !!item.incomplete);
+    const open = expanded.has(item.request_id);
+    const hint = requestHint(item);
+    const StatusIcon = statusIcons[item.status] ?? CircleDashed;
+    const totalMs = Math.max(0, (item.updated_at - item.started_at) * 1000);
+    const percent = Math.min(100, Math.max(2, (totalMs / 30000) * 100));
+    const groupOpen = expandedGroups.has(item.request_id);
+    return (
+      <Card
+        key={item.request_id}
+        data-debug-request={item.request_id}
+        data-diagnostic-tone={tone}
+        padding="none"
+        tint={tone === 'normal' ? 'accent' : tone === 'warning' ? 'orange' : tone === 'error' ? 'red' : undefined}
+        style={{ '--i': Math.min(index, 12) } as CSSProperties}
+        className={cn('relative overflow-hidden !rounded-2xl', diagnosticBorders[tone])}
+      >
+        <button
+          type="button"
+          className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left transition-colors hover:bg-glass-hover/60"
+          onClick={() => toggle(item.request_id)}
+          aria-label={`${statusNames[item.status] || item.status} ${hint} ${item.request_id}`}
+          aria-expanded={open}
+        >
+          <span aria-hidden className={cn(
+            'grid h-7 w-7 flex-none place-items-center rounded-lg',
+            diagnosticTints[tone] ? 'bg-[rgb(var(--tint)/0.14)] text-[var(--tint-fg)]' : 'bg-glass-hover text-fg-3',
+          )}>
+            <StatusIcon className={cn('h-4 w-4', item.status === 'running' && 'animate-spin')} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2">
+              <strong className="text-sm text-fg">{statusNames[item.status] || item.status}</strong>
+              {hint && <span className={cn('chip', diagnosticTints[tone])}>{hint}</span>}
+              {!!item.incomplete && <span className="chip tint-orange">记录不完整</span>}
+              {(item.parent_request_id || (item.child_count ?? 0) > 0) && (
+                <span className="chip tint-teal">
+                  <GitBranch aria-hidden className="mr-1 h-3 w-3" />
+                  {related.length > 0 ? `溯源 ${related.length + 1} 条` : item.parent_request_id ? '可溯源' : `${item.child_count} 衍生`}
+                </span>
+              )}
+            </span>
+            <span className="mt-0.5 block truncate font-mono text-[11.5px] text-fg-3">{item.request_id}</span>
+          </span>
+          <span className="hidden w-24 flex-none sm:block">
+            <span className="block h-1.5 overflow-hidden rounded-full bg-glass-hover">
+              <span className={cn(
+                'block h-full rounded-full',
+                tone === 'neutral' || tone === 'unknown' ? 'bg-[var(--text-4)]' : 'bg-[linear-gradient(90deg,rgb(var(--tint)/0.5),rgb(var(--tint)))]',
+                item.status === 'running' && 'animate-pulse',
+              )} style={{ width: `${percent}%` }} />
+            </span>
+            <span className="num mt-1 block text-right font-mono text-[10.5px] text-fg-4">
+              {totalMs >= 1000 ? `${(totalMs / 1000).toFixed(2)}s` : `${Math.round(totalMs)}ms`}
+            </span>
+          </span>
+          <span className="flex w-20 flex-none flex-col items-end">
+            <span className="num font-mono text-[11px] text-fg-2">{time(item.started_at)}</span>
+            <span className="num font-mono text-[10px] text-fg-4">{item.request_id.slice(0, 12)}</span>
+          </span>
+          <ChevronDown className={cn('h-4 w-4 flex-none text-fg-4 transition-transform duration-300', open && 'rotate-180')} />
+        </button>
+        {groupedMode && related.length > 0 && (
+          <div className="border-t border-line/60 bg-glass/40 px-4 py-1.5 text-xs">
+            <button
+              type="button"
+              className="flex items-center gap-1.5 text-tint"
+              aria-expanded={groupOpen}
+              onClick={() => setExpandedGroups((current) => {
+                const next = new Set(current);
+                if (next.has(item.request_id)) next.delete(item.request_id); else next.add(item.request_id);
+                return next;
+              })}
+            >
+              <GitBranch aria-hidden className="h-3 w-3" />
+              {groupOpen ? '收起' : '展开'}同组关联请求 ({related.length})
+            </button>
+            {groupOpen && (
+              <div className="mt-2 space-y-2 border-l-2 border-[rgb(var(--rgb-teal)/0.35)] pl-3">
+                {related.map((sub, subIdx) => renderRequestCard(sub, subIdx))}
+              </div>
+            )}
+          </div>
+        )}
+        {/* 首次展开后保留时间线, 再次展开不重新请求 */}
+        {mountedIds.has(item.request_id) && (
+          <Collapse open={open}><div className="px-4 pb-4"><Timeline base={base} request={item} onState={updateRequest} /></div></Collapse>
+        )}
+      </Card>
+    );
+  };
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-3 animate-rise" style={{ animationDelay: '160ms' } as CSSProperties}>
@@ -788,6 +887,12 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
         <p className="mr-auto self-center text-sm font-semibold text-fg">
           请求记录{items.length > 0 && <span className="num ml-2 text-xs text-fg-4">{items.length}{cursor ? '+' : ''}</span>}
         </p>
+        {lineageGrouped.hasLinkedRequests && (
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-glass p-0.5 text-xs">
+            <Button size="sm" variant={viewMode === 'tree' ? 'tinted' : 'ghost'} onClick={() => setViewMode('tree')}>谱系分组</Button>
+            <Button size="sm" variant={viewMode === 'list' ? 'tinted' : 'ghost'} onClick={() => setViewMode('list')}>时间列表</Button>
+          </div>
+        )}
         <label className="text-[11px] text-fg-3">
           <span className="mb-1 block">开始时间</span>
           <Input type="datetime-local" value={from} onChange={(event) => setFrom(event.target.value)} />
@@ -807,69 +912,9 @@ function Requests({ base, context }: { base: string; context: DebugContext }) {
         <Card padding="none"><EmptyState tint="orange" icon={<Bug className="h-6 w-6" />} title="此上下文暂无请求记录" description="新请求产生后会出现在这里" /></Card>
       )}
       <div className="stagger space-y-2">
-        {shown.map((item, index) => {
-          const tone = diagnosticTone(item.diagnostic_level, item.status, !!item.incomplete);
-          const open = expanded.has(item.request_id);
-          const hint = requestHint(item);
-          const StatusIcon = statusIcons[item.status] ?? CircleDashed;
-          const totalMs = Math.max(0, (item.updated_at - item.started_at) * 1000);
-          const percent = Math.min(100, Math.max(2, (totalMs / 30000) * 100));
-          return (
-            <Card
-              key={item.request_id}
-              data-debug-request={item.request_id}
-              data-diagnostic-tone={tone}
-              padding="none"
-              tint={tone === 'normal' ? 'accent' : tone === 'warning' ? 'orange' : tone === 'error' ? 'red' : undefined}
-              style={{ '--i': Math.min(index, 12) } as CSSProperties}
-              className={cn('relative overflow-hidden !rounded-2xl', diagnosticBorders[tone])}
-            >
-              <button
-                type="button"
-                className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left transition-colors hover:bg-glass-hover/60"
-                onClick={() => toggle(item.request_id)}
-                aria-label={`${statusNames[item.status] || item.status} ${hint} ${item.request_id}`}
-                aria-expanded={open}
-              >
-                <span aria-hidden className={cn(
-                  'grid h-7 w-7 flex-none place-items-center rounded-lg',
-                  diagnosticTints[tone] ? 'bg-[rgb(var(--tint)/0.14)] text-[var(--tint-fg)]' : 'bg-glass-hover text-fg-3',
-                )}>
-                  <StatusIcon className={cn('h-4 w-4', item.status === 'running' && 'animate-spin')} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex flex-wrap items-center gap-2">
-                    <strong className="text-sm text-fg">{statusNames[item.status] || item.status}</strong>
-                    {hint && <span className={cn('chip', diagnosticTints[tone])}>{hint}</span>}
-                    {!!item.incomplete && <span className="chip tint-orange">记录不完整</span>}
-                  </span>
-                  <span className="mt-0.5 block truncate font-mono text-[11.5px] text-fg-3">{item.request_id}</span>
-                </span>
-                <span className="hidden w-24 flex-none sm:block">
-                  <span className="block h-1.5 overflow-hidden rounded-full bg-glass-hover">
-                    <span className={cn(
-                      'block h-full rounded-full',
-                      tone === 'neutral' || tone === 'unknown' ? 'bg-[var(--text-4)]' : 'bg-[linear-gradient(90deg,rgb(var(--tint)/0.5),rgb(var(--tint)))]',
-                      item.status === 'running' && 'animate-pulse',
-                    )} style={{ width: `${percent}%` }} />
-                  </span>
-                  <span className="num mt-1 block text-right font-mono text-[10.5px] text-fg-4">
-                    {totalMs >= 1000 ? `${(totalMs / 1000).toFixed(2)}s` : `${Math.round(totalMs)}ms`}
-                  </span>
-                </span>
-                <span className="flex w-20 flex-none flex-col items-end">
-                  <span className="num font-mono text-[11px] text-fg-2">{time(item.started_at)}</span>
-                  <span className="num font-mono text-[10px] text-fg-4">{item.request_id.slice(0, 12)}</span>
-                </span>
-                <ChevronDown className={cn('h-4 w-4 flex-none text-fg-4 transition-transform duration-300', open && 'rotate-180')} />
-              </button>
-              {/* 首次展开后保留时间线, 再次展开不重新请求 */}
-              {mountedIds.has(item.request_id) && (
-                <Collapse open={open}><div className="px-4 pb-4"><Timeline base={base} request={item} onState={updateRequest} /></div></Collapse>
-              )}
-            </Card>
-          );
-        })}
+        {groupedMode
+          ? lineageGrouped.groups.map((group, index) => renderRequestCard(group.head, index, group.related))
+          : shown.map((item, index) => renderRequestCard(item, index))}
       </div>
       {cursor && <Button variant="ghost" className="w-full" disabled={busy} onClick={() => void more()}>加载更多请求</Button>}
     </div>
@@ -896,7 +941,9 @@ function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
   );
 }
 
-function Timeline({ base, request, depth = 0, onState }: { base: string; request: DebugRequest; depth?: number; onState?: (summary: DebugRequest) => void }) {
+function Timeline({ base, request, onState, hideLineage = false }: {
+  base: string; request: DebugRequest; onState?: (summary: DebugRequest) => void; hideLineage?: boolean;
+}) {
   const [events, setEvents] = useState<DebugEvent[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState('');
@@ -904,6 +951,7 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
   const [body, setBody] = useState<{ key: string; text: string; summary?: string }>();
   const [openBody, setOpenBody] = useState<string>();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [eventView, setEventView] = useState<'tree' | 'flat'>('tree');
   const mounted = useRef(true);
   const controller = useRef<AbortController>();
   const onStateRef = useRef(onState);
@@ -980,15 +1028,30 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
     } catch (reason) { if (mounted.current) setError(errorText(reason)); }
     finally { if (mounted.current) setBusy(false); }
   }
+  const spanTree = useMemo(() => buildSpanTree(events), [events]);
+  const renderedEvents = useMemo(
+    () => (spanTree.hasNestedSpans && eventView === 'tree'
+      ? spanTree.items
+      : events.map((event) => ({ event, depth: 0, childCount: 0 }))),
+    [events, eventView, spanTree],
+  );
   const lastRecorded = events.length ? Math.max(...events.map((event) => event.recorded_at)) : request.started_at;
   const totalSeconds = Math.max(1, lastRecorded - request.started_at);
 
   return (
     <div className="space-y-3 border-t border-line pt-3">
-      {request.parent_request_id && <SourceRequest base={base} requestId={request.parent_request_id} depth={depth} />}
+      {!hideLineage && (request.parent_request_id || (request.child_count ?? 0) > 0) && (
+        <LineagePanel base={base} focusRequest={request} onState={onState} />
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={!events.length} onClick={() => setExpanded(new Set(events.map((event) => event.event_id)))}>展开全部节点</Button>
         <Button size="sm" disabled={!expanded.size} onClick={() => { setExpanded(new Set()); setOpenBody(undefined); }}>全部收起</Button>
+        {spanTree.hasNestedSpans && (
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-glass p-0.5 text-xs">
+            <Button size="sm" variant={eventView === 'tree' ? 'tinted' : 'ghost'} onClick={() => setEventView('tree')}>树形步骤</Button>
+            <Button size="sm" variant={eventView === 'flat' ? 'tinted' : 'ghost'} onClick={() => setEventView('flat')}>时间平铺</Button>
+          </div>
+        )}
         <Button size="sm" variant="ghost" className="ml-auto" disabled={busy} onClick={() => void exportRequest()}>导出本次链路</Button>
       </div>
       <p className="text-xs text-fg-4">本次请求的动作按发生顺序列出。模型输入默认隐藏重复历史; 首次调用从最近一条用户消息开始, 后续调用显示相对上次输入的变更。</p>
@@ -1002,14 +1065,15 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
       </details>
       {error && <p role="alert" className="text-sm text-error">{error}</p>}
       <ol className="relative space-y-2 pl-5 before:absolute before:bottom-2 before:left-[7px] before:top-2 before:w-px before:bg-[var(--glass-border-strong)]">
-        {events.map((event) => {
+        {renderedEvents.map(({ event, depth, childCount }) => {
           const presentation = eventPresentation(event);
           const open = expanded.has(event.event_id);
           const tint = diagnosticTints[presentation.tone];
           const offset = Math.max(0, event.recorded_at - request.started_at);
           const left = Math.min(96, (offset / totalSeconds) * 100);
+          const indentPx = Math.min(depth, 4) * 14;
           return (
-            <li key={event.event_id} className="relative">
+            <li key={event.event_id} className="relative min-w-0" style={indentPx ? { marginLeft: `${indentPx}px` } : undefined}>
               <span aria-hidden className={cn('dot absolute -left-[16.5px] top-[15px]', tint)} />
               <div
                 data-debug-event={event.event_id}
@@ -1026,6 +1090,7 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
                   <span className="num text-xs text-fg-4">#{event.sequence}</span>
                   <strong className="break-all font-medium text-fg">{presentation.title}</strong>
                   {!presentation.title.endsWith(presentation.label) && <span className={cn('chip', tint)}>{presentation.label}</span>}
+                  {childCount > 0 && <span className="chip">{childCount} 子步骤</span>}
                   <span aria-hidden className="ml-auto hidden h-1.5 w-20 flex-none overflow-hidden rounded-full bg-glass-hover sm:block">
                     <span className={cn('block h-full rounded-full', tint ? 'bg-tint' : 'bg-[var(--text-4)]')} style={{ marginLeft: `${left}%`, width: '4%', minWidth: 3 }} />
                   </span>
@@ -1079,29 +1144,122 @@ function Timeline({ base, request, depth = 0, onState }: { base: string; request
   );
 }
 
-function SourceRequest({ base, requestId, depth }: { base: string; requestId: string; depth: number }) {
+/** 从末尾/当前请求向前回溯完整祖先链与分支树, 避免多级跳转套娃 */
+function LineagePanel({ base, focusRequest, onState }: {
+  base: string; focusRequest: DebugRequest; onState?: (summary: DebugRequest) => void;
+}) {
   const [open, setOpen] = useState(false);
-  const [request, setRequest] = useState<DebugRequest>();
+  const [lineage, setLineage] = useState<DebugLineage>();
+  const [selectedId, setSelectedId] = useState<string>('');
   const [error, setError] = useState('');
+
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
-    void debugLoggingApi.request(base, requestId, controller.signal).then((item) => {
-      if (!controller.signal.aborted) { setRequest(item); setError(''); }
-    }).catch((reason: unknown) => { if (!controller.signal.aborted) setError(errorText(reason)); });
+    const loadFallback = async (): Promise<DebugLineage> => {
+      const collected: DebugRequest[] = [focusRequest];
+      const chain = [focusRequest.request_id];
+      const seen = new Set(chain);
+      let cursorParent = focusRequest.parent_request_id;
+      let missingParent = '';
+      for (let step = 0; step < 16 && cursorParent && !seen.has(cursorParent); step += 1) {
+        try {
+          const item = await debugLoggingApi.request(base, cursorParent, controller.signal);
+          collected.unshift(item);
+          chain.unshift(item.request_id);
+          seen.add(item.request_id);
+          cursorParent = item.parent_request_id;
+        } catch {
+          missingParent = cursorParent;
+          break;
+        }
+      }
+      return {
+        focus_request_id: focusRequest.request_id,
+        root_request_id: chain[0],
+        ancestor_chain: chain,
+        missing_parent_id: missingParent,
+        truncated: false,
+        nodes: collected,
+      };
+    };
+
+    void debugLoggingApi.lineage(base, focusRequest.request_id, controller.signal)
+      .catch(async () => loadFallback())
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setLineage(result);
+        setError('');
+        setSelectedId((current) => current && result.nodes.some((n) => n.request_id === current)
+          ? current
+          : result.ancestor_chain.find((id) => id !== focusRequest.request_id) ?? focusRequest.request_id);
+      })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) setError(errorText(reason));
+      });
     return () => controller.abort();
-  }, [base, requestId, open]);
+  }, [base, focusRequest, open]);
+
+  const treeRows = useMemo(() => (lineage ? buildLineageTree(lineage) : []), [lineage]);
+  const selectedNode = useMemo(
+    () => lineage?.nodes.find((node) => node.request_id === selectedId),
+    [lineage, selectedId],
+  );
+
   return (
     <div className="space-y-2 rounded-xl border border-dashed border-[rgb(var(--rgb-teal)/0.45)] bg-[rgb(var(--rgb-teal)/0.06)] p-3 tint-teal">
-      <button type="button" className="flex items-center gap-1.5 break-all text-sm text-tint disabled:opacity-50" disabled={depth >= 8} aria-expanded={open} onClick={() => setOpen(!open)}>
-        <GitBranch aria-hidden className="h-3.5 w-3.5 flex-none" />{open ? '收起' : '展开'}来源链路: {requestId}
+      <button type="button" className="flex flex-wrap items-center gap-1.5 break-all text-sm text-tint" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <GitBranch aria-hidden className="h-3.5 w-3.5 flex-none" />
+        <span>{open ? '收起溯源树' : '查看溯源树'}</span>
+        {focusRequest.parent_request_id && <span className="font-mono text-xs text-fg-3">← {focusRequest.parent_request_id}</span>}
       </button>
       {error && <p role="alert" className="text-sm text-warning">来源链路不可用或已清理: {error}</p>}
-      {open && request && (
-        <>
-          <p className="text-xs text-fg-2">{statusNames[request.status] || request.status} · {time(request.started_at)} · {request.context_id}</p>
-          <Timeline base={base} request={request} depth={depth + 1} onState={setRequest} />
-        </>
+      {open && lineage && (
+        <div className="space-y-2.5 pt-1">
+          {lineage.missing_parent_id && (
+            <p className="text-xs text-warning">更早来源已按保留策略清理: {lineage.missing_parent_id}</p>
+          )}
+          <div className="space-y-1">
+            {treeRows.map((row) => {
+              const active = row.request.request_id === selectedId;
+              return (
+                <button
+                  key={row.request.request_id}
+                  type="button"
+                  style={row.depth > 0 ? { marginLeft: `${Math.min(row.depth, 5) * 14}px` } : undefined}
+                  onClick={() => setSelectedId(row.request.request_id)}
+                  className={cn(
+                    'flex w-full max-w-full flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors',
+                    active
+                      ? 'border-[rgb(var(--rgb-teal)/0.55)] bg-[rgb(var(--rgb-teal)/0.14)] text-fg'
+                      : row.onAncestorPath
+                        ? 'border-line bg-glass text-fg-2 hover:bg-glass-hover'
+                        : 'border-line/70 bg-glass/40 text-fg-3 hover:bg-glass-hover',
+                  )}
+                >
+                  <span className="font-mono">{row.request.request_id}</span>
+                  <span className="chip">{statusNames[row.request.status] || row.request.status}</span>
+                  {row.isFocus && <span className="chip tint-accent">当前请求</span>}
+                  {!row.isFocus && row.onAncestorPath && <span className="chip tint-teal">{row.isRoot ? '起点' : '溯源祖先'}</span>}
+                  {!row.onAncestorPath && <span className="chip">分支</span>}
+                  <span className="ml-auto font-mono text-[11px] text-fg-4">{time(row.request.started_at)}</span>
+                </button>
+              );
+            })}
+          </div>
+          {lineage.truncated && <p className="text-[11px] text-fg-4">谱系树节点超过上限, 已优先保留当前溯源路径。</p>}
+          {selectedNode && selectedNode.request_id !== focusRequest.request_id && (
+            <div className="rounded-xl border border-line bg-glass/50 p-2.5">
+              <p className="mb-1 text-xs text-fg-2">
+                正在检视 {selectedNode.request_id} · {statusNames[selectedNode.status] || selectedNode.status} · {time(selectedNode.started_at)}
+              </p>
+              <Timeline base={base} request={selectedNode} hideLineage onState={(updated) => {
+                setLineage((prev) => prev ? { ...prev, nodes: prev.nodes.map((n) => n.request_id === updated.request_id ? updated : n) } : prev);
+                onState?.(updated);
+              }} />
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

@@ -49,6 +49,15 @@ export interface DebugRequest {
   started_at: number;
   settings_revision: string;
   diagnostic_level?: DiagnosticLevel;
+  child_count?: number;
+}
+export interface DebugLineage {
+  focus_request_id: string;
+  root_request_id: string;
+  ancestor_chain: string[];
+  missing_parent_id: string;
+  truncated: boolean;
+  nodes: DebugRequest[];
 }
 export interface DebugEvent {
   event_id: string;
@@ -119,6 +128,24 @@ export const debugLoggingApi = {
     const data = await response.json() as { request?: DebugRequest };
     if (!data.request || data.request.request_id !== requestId || typeof data.request.status !== 'string') throw new Error('来源请求响应格式无效');
     return data.request;
+  },
+  lineage: async (base: string, requestId: string, signal?: AbortSignal): Promise<DebugLineage> => {
+    const response = await debugFetch(base, `/api/debug/lineage?${new URLSearchParams({ request_id: requestId })}`, signal);
+    const data = await response.json() as Partial<DebugLineage>;
+    if (
+      !data || typeof data.focus_request_id !== 'string' || typeof data.root_request_id !== 'string'
+      || !Array.isArray(data.ancestor_chain) || !Array.isArray(data.nodes)
+    ) {
+      throw new Error('诊断谱系响应格式无效');
+    }
+    return {
+      focus_request_id: data.focus_request_id,
+      root_request_id: data.root_request_id,
+      ancestor_chain: data.ancestor_chain,
+      missing_parent_id: typeof data.missing_parent_id === 'string' ? data.missing_parent_id : '',
+      truncated: Boolean(data.truncated),
+      nodes: data.nodes,
+    };
   },
   events: (base: string, query: Record<string, string>, signal?: AbortSignal) => readPage<EventPage>(base, 'events', 'events', query, signal),
   body: async (base: string, query: Record<string, string>, signal?: AbortSignal, full = false): Promise<unknown> => {
