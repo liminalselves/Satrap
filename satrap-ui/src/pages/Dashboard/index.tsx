@@ -418,20 +418,15 @@ export function Dashboard() {
   useEffect(() => {
     const poll = startVisiblePoll(async (signal) => {
       const now = Math.floor(Date.now() / 1000);
-      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels] = await Promise.all([
+      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels, configOverviewResult] = await Promise.all([
         statsApi.overview({}, signal).catch(() => null),
         statsApi.overview({ from: now - 14 * 60, to: now, bucket: 'minute' }, signal).catch(() => null),
         activityApi.list({ limit: 12 }, signal).catch(() => null),
         approvalsApi.summary({}, signal).catch(() => null),
         statsApi.models({ limit: 100 }, signal).catch(() => null),
+        controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal })
+          .then((res) => ({ ok: true as const, data: res.data }), () => ({ ok: false as const })),
       ]);
-      let nextCounts: { model: number | null; session: number | null } | null = null;
-      try {
-        const { data } = await controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal });
-        nextCounts = { model: countModelConfigs(data?.model_counts), session: finite(data?.session_count) };
-      } catch {
-        if (!signal.aborted) setConfigError(true);
-      }
       if (signal.aborted) return;
       if (nextOverview) setOverview(nextOverview);
       if (nextMinute) setMinuteOverview(nextMinute);
@@ -441,7 +436,15 @@ export function Dashboard() {
       }
       if (nextSummary) setPendingApprovals(finite(nextSummary.pending_count));
       if (nextModels) setModels(Array.isArray(nextModels.models) ? nextModels.models : []);
-      if (nextCounts) { setCounts(nextCounts); setConfigError(false); }
+      if (configOverviewResult.ok) {
+        setCounts({
+          model: countModelConfigs(configOverviewResult.data?.model_counts),
+          session: finite(configOverviewResult.data?.session_count),
+        });
+        setConfigError(false);
+      } else {
+        setConfigError(true);
+      }
     }, { interval: 30000 });
     return () => poll.stop();
   }, [setOverview, setMinuteOverview, setActivities, setActivityMeta, setPendingApprovals, setModels, setCounts]);

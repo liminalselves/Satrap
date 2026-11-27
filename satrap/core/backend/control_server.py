@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 import urllib.request
 import urllib.error
@@ -103,9 +104,14 @@ from satrap.core.utils.minihttp import (
     DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
     HTTPRequestError,
+    KEEPALIVE_IDLE_TIMEOUT,
+    KEEPALIVE_MAX_REQUESTS,
     MAX_HEADER_BYTES,
+    encode_json_response,
+    parse_content_length,
     read_request_body,
     read_request_headers,
+    should_keep_alive,
 )
 from satrap.core.server_auth import ServerAuth, is_loopback_host
 from satrap.core.runtime_paths import get_runtime_path
@@ -622,9 +628,12 @@ async def _send_control_json(
     body: Mapping[str, object],
     origin: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    *,
+    request_headers: Mapping[str, str] | None = None,
+    keep_alive: bool = False,
 ) -> None:
     """
-    发送控制服务 JSON 响应并按请求来源附加精确 CORS 头
+    发送控制服务 JSON 响应并按请求来源附加精确 CORS 与可选压缩/长连接头
 
     参数:
     - writer: 流写入器
@@ -632,14 +641,24 @@ async def _send_control_json(
     - body: JSON 响应对象
     - origin: 请求来源
     - extra_headers: 额外响应头
+    - request_headers: 小写键名的请求头
+    - keep_alive: 是否保留 TCP 长连接
     """
-    response_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    response_body, headers = encode_json_response(
+        body,
+        request_headers,
+        base_headers={**_CONTROL_AUTH.cors_headers(origin), **(extra_headers or {})},
+    )
     status_text = "OK" if status == 200 else "Error"
-    headers = {**_CONTROL_AUTH.cors_headers(origin), **(extra_headers or {})}
+    connection_headers = (
+        f"Connection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+        if keep_alive
+        else "Connection: close\r\n"
+    )
     response = (
         f"HTTP/1.1 {status} {status_text}\r\n"
         "Content-Type: application/json\r\n"
-        "Connection: close\r\n"
+        f"{connection_headers}"
         f"Content-Length: {len(response_body)}\r\n"
     )
     response += "".join(f"{key}: {value}\r\n" for key, value in headers.items())
@@ -762,6 +781,34 @@ def _named_group_references(target: str, name: str) -> list[dict[str, str]]:
                                  session_classes=classes)
 
 
+_MODEL_CONFIG_MANAGERS: OrderedDict[tuple[str, int], ModelConfigManager] = OrderedDict()
+_MODEL_MANAGER_LOCK = threading.RLock()
+_SESSION_CLASS_MANAGERS: OrderedDict[tuple[str, tuple[str, ...], int], SessionClassConfigManager] = OrderedDict()
+_SESSION_MANAGER_LOCK = threading.RLock()
+_MANAGER_CACHE_MAX = 8
+
+
+def _cached_model_config_manager(storage_path: Path | None) -> ModelConfigManager:
+    """按解析后的存储路径复用 ModelConfigManager, 内部事务锁仍按文件指纹校验一致性"""
+    resolved = storage_path if storage_path is not None else ModelConfigManager._default_storage_path()
+    key = (os.path.normcase(os.path.abspath(resolved)), id(ModelConfigManager))
+    with _MODEL_MANAGER_LOCK:
+        manager = _MODEL_CONFIG_MANAGERS.get(key)
+        if manager is None:
+            manager = ModelConfigManager(
+                storage_path=storage_path,
+                asr_in_use_checker=lambda name: _asr_in_use_checker(name),
+                llm_in_use_checker=lambda name: _llm_in_use_checker(name),
+                img_in_use_checker=lambda name: _img_in_use_checker(name),
+            )
+            _MODEL_CONFIG_MANAGERS[key] = manager
+            while len(_MODEL_CONFIG_MANAGERS) > _MANAGER_CACHE_MAX:
+                _MODEL_CONFIG_MANAGERS.popitem(last=False)
+        else:
+            _MODEL_CONFIG_MANAGERS.move_to_end(key)
+        return manager
+
+
 def _model_config_service() -> ModelConfigService:
     """
     根据当前后端配置创建共享模型配置服务
@@ -776,10 +823,7 @@ def _model_config_service() -> ModelConfigService:
         storage_path = Path(str(raw_path))
         if not storage_path.is_absolute():
             storage_path = PROJECT_ROOT / storage_path
-    return ModelConfigService(ModelConfigManager(
-        storage_path=storage_path, asr_in_use_checker=_asr_in_use_checker,
-        llm_in_use_checker=_llm_in_use_checker, img_in_use_checker=_img_in_use_checker,
-    ))
+    return ModelConfigService(_cached_model_config_manager(storage_path))
 
 
 def _session_class_config_service() -> SessionClassConfigService:
@@ -796,10 +840,22 @@ def _session_class_config_service() -> SessionClassConfigService:
         storage_path = Path(str(raw_path))
         if not storage_path.is_absolute():
             storage_path = PROJECT_ROOT / storage_path
-    manager = SessionClassConfigManager(
-        storage_path=storage_path,
-        session_scan_paths=_configured_session_scan_paths(config_data),
-    )
+    scan_paths = _configured_session_scan_paths(config_data)
+    resolved = storage_path if storage_path is not None else SessionClassConfigManager._default_storage_path()
+    key = (os.path.normcase(os.path.abspath(resolved)), tuple(scan_paths), id(SessionClassConfigManager))
+    with _SESSION_MANAGER_LOCK:
+        manager = _SESSION_CLASS_MANAGERS.get(key)
+        if manager is None:
+            manager = SessionClassConfigManager(
+                storage_path=storage_path,
+                session_scan_paths=scan_paths,
+            )
+            _SESSION_CLASS_MANAGERS[key] = manager
+            while len(_SESSION_CLASS_MANAGERS) > _MANAGER_CACHE_MAX:
+                _SESSION_CLASS_MANAGERS.popitem(last=False)
+        else:
+            _SESSION_CLASS_MANAGERS.move_to_end(key)
+            manager.refresh_if_changed()
     return SessionClassConfigService(
         manager, reference_checker=lambda name: _named_group_references("session_class", name),
     )
@@ -830,7 +886,7 @@ def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConf
         registry = create_default_edictum_type_registry()
         manager = EdictumConfigManager(registry, storage_path=storage_path, plugin_catalog=catalog, models=models)
         service = EdictumConfigService(
-            manager, registry, models=models, rag=RagService(_configured_storage_layout(), models, "local"),
+            manager, registry, models=models, rag=RagService(_configured_storage_layout(config_data), models, "local"),
             reference_checker=lambda name: _named_group_references("edictum", name),
         )
     logger.debug(f"[Edictum 配置] 服务读取完成, timings_ms={timings.to_payload()}")
@@ -1349,6 +1405,39 @@ async def _route_group_directory(ctx: _RouteContext) -> ControlResponse | None:
     return None
 
 
+_STATUS_PROBE_TASK: asyncio.Task[tuple[dict[str, Any], ServiceProbe]] | None = None
+
+
+async def _run_status_probe() -> tuple[dict[str, Any], ServiceProbe]:
+    """向后端发起单次健康探测并返回响应与探针度量"""
+    measured_at, started = time.time(), time.monotonic()
+    health = await asyncio.to_thread(_check_backend_health)
+    reachable = bool(health.get("running")) or "healthy" in health
+    probe: ServiceProbe = {
+        "target_service": "backend",
+        "measured_at": measured_at,
+        "latency_ms": (time.monotonic() - started) * 1000 if reachable else None,
+        "state": "available" if reachable else "auth_required" if str(health.get("error")) in {"HTTP 401", "HTTP 403"} else "offline",
+    }
+    return health, probe
+
+
+async def _probe_backend_status_singleflight() -> tuple[dict[str, Any], ServiceProbe]:
+    """合并同一事件循环内的并发 /status 健康探测, 避免重复打到后端"""
+    global _STATUS_PROBE_TASK
+    loop = asyncio.get_running_loop()
+    task = _STATUS_PROBE_TASK
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return await task
+    task = asyncio.create_task(_run_status_probe())
+    _STATUS_PROBE_TASK = task
+    try:
+        return await task
+    finally:
+        if _STATUS_PROBE_TASK is task:
+            _STATUS_PROBE_TASK = None
+
+
 async def _route_ui_config_status(ctx: _RouteContext) -> ControlResponse | None:
     """
     ui-config 与后端状态区段: GET /ui-config.json, GET /status
@@ -1393,12 +1482,7 @@ async def _route_ui_config_status(ctx: _RouteContext) -> ControlResponse | None:
         return 200, dict(_CONTROL_RUNTIME.snapshot())
 
     if ctx.method == "GET" and ctx.path == "/status":
-        measured_at, started = time.time(), time.monotonic()
-        health = await asyncio.to_thread(_check_backend_health)
-        reachable = bool(health.get("running")) or "healthy" in health
-        probe: ServiceProbe = {"target_service": "backend", "measured_at": measured_at,
-                               "latency_ms": (time.monotonic() - started) * 1000 if reachable else None,
-                               "state": "available" if reachable else "auth_required" if str(health.get("error")) in {"HTTP 401", "HTTP 403"} else "offline"}
+        health, probe = await _probe_backend_status_singleflight()
         return 200, {
             "running": health.get("running", False),
             "managed": _backend_process is not None and _backend_process.poll() is None,
@@ -4442,245 +4526,303 @@ async def _handle_request(
 
     _CONTROL_ACTIVE_CONNECTIONS += 1
     try:
-        raw_request = await read_request_headers(
-            reader,
-            max_bytes=MAX_HEADER_BYTES,
-            timeout=DEFAULT_HEADER_TIMEOUT,
-        )
-        first_line = raw_request.split(b"\r\n")[0].decode()
-        parts = first_line.split(" ")
-        method = parts[0]
-        raw_path = parts[1] if len(parts) > 1 else "/"
-        path = urllib.parse.urlsplit(raw_path).path
-        headers = _request_headers(raw_request)
-        origin = headers.get("origin")
-
-        if not _CONTROL_AUTH.origin_allowed(origin):
-            await _send_control_json(writer, 403, {"error": "origin not allowed"})
-            return
-
-        if method == "OPTIONS":
-            response = "HTTP/1.1 204 No Content\r\n"
-            response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
-            for k, v in response_headers.items():
-                response += f"{k}: {v}\r\n"
-            response += "\r\n"
-            writer.write(response.encode())
-            await writer.drain()
-            return
-        # CORS 预检
-
-        if method == "POST" and path == "/auth/session":
-            peer: tuple[object, ...] | None = writer.get_extra_info("peername")
-            peer_host = str(peer[0]) if isinstance(peer, tuple) and peer else ""
-            restored = await asyncio.to_thread(_CONTROL_AUTH.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
-            if restored is None:
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                restored,
-            )
-            return
-
-        if method == "POST" and path == "/auth/logout":
-            await asyncio.to_thread(_CONTROL_AUTH.revoke_cookie, headers)
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                {"Set-Cookie": _CONTROL_AUTH.expired_session_cookie()},
-            )
-            return
-
-        if method == "GET" and path == "/auth/password/status":
-            from satrap.core.auth_password import dashboard_password_hash
+        for request_index in range(KEEPALIVE_MAX_REQUESTS):
+            timeout = DEFAULT_HEADER_TIMEOUT if request_index == 0 else KEEPALIVE_IDLE_TIMEOUT
             try:
-                required = await asyncio.to_thread(dashboard_password_hash) is not None
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            await _send_control_json(writer, 200, {"password_required": required}, origin)
-            return
+                raw_request = await read_request_headers(
+                    reader,
+                    max_bytes=MAX_HEADER_BYTES,
+                    timeout=timeout,
+                )
+            except HTTPRequestError as error:
+                if request_index > 0 and error.status in (400, 408) and error.message in (
+                    "incomplete request headers",
+                    "request header timeout",
+                ):
+                    break
+                raise
+            first_line = raw_request.split(b"\r\n")[0].decode()
+            parts = first_line.split(" ")
+            method = parts[0]
+            raw_path = parts[1] if len(parts) > 1 else "/"
+            http_version = parts[2].upper() if len(parts) > 2 else "HTTP/1.0"
+            path = urllib.parse.urlsplit(raw_path).path
+            headers = _request_headers(raw_request)
+            origin = headers.get("origin")
 
-        if method == "POST" and path == "/auth/password/login":
-            from satrap.core.auth_password import dashboard_password_hash, verify_dashboard_password
-            login_peer = writer.get_extra_info("peername")
-            login_host = str(login_peer[0]) if isinstance(login_peer, tuple) and login_peer else ""
-            now = time.monotonic()
-            failures = [stamp for stamp in _PASSWORD_LOGIN_FAILURES.get(login_host, []) if now - stamp < 60]
-            if len(failures) >= 5:
-                await _send_control_json(writer, 429, {"error": "尝试过于频繁, 请稍后重试"}, origin)
-                return
-            try:
-                login_payload = await _read_json_body(reader, raw_request)
-            except (HTTPRequestError, json.JSONDecodeError, ValueError):
-                await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin)
-                return
-            try:
-                stored = await asyncio.to_thread(dashboard_password_hash)
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, login_payload.get("password")):
-                failures.append(now)
-                _PASSWORD_LOGIN_FAILURES[login_host] = failures
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            _PASSWORD_LOGIN_FAILURES.pop(login_host, None)
-            try:
-                cookie = await asyncio.to_thread(_CONTROL_AUTH.session_cookie, stored is not None and login_payload.get('remember') is True, _CONTROL_AUTH.cookie_secure(origin, writer.get_extra_info('ssl_object') is not None))
-            except RuntimeError as error:
-                await _send_control_json(writer, 503, {'error': str(error)}, origin)
-                return
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                {"Set-Cookie": cookie},
-            )
-            return
-
-        if method == "PUT" and path == "/auth/password":
-            if not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            from satrap.core.auth_password import dashboard_password_hash, update_dashboard_password, verify_dashboard_password
-            try:
-                password_payload = await _read_json_body(reader, raw_request)
-            except (HTTPRequestError, json.JSONDecodeError, ValueError):
-                await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin)
-                return
-            if set(password_payload) != {"new_password", "current_password"}:
-                await _send_control_json(writer, 400, {"error": "参数必须是 current_password 与 new_password"}, origin)
-                return
-            try:
-                stored = await asyncio.to_thread(dashboard_password_hash)
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, password_payload.get("current_password")):
-                await _send_control_json(writer, 403, {"error": "当前密码不正确"}, origin)
-                return
-            new_password = password_payload.get("new_password")
-            try:
-                hashed = await asyncio.to_thread(update_dashboard_password, new_password if isinstance(new_password, str) else None)
-            except (OSError, ValueError) as error:
-                await _send_control_json(writer, 400, {"error": str(error)}, origin)
-                return
-            await _send_control_json(writer, 200, {"ok": True, "password_required": hashed is not None}, origin)
-            return
-
-        if method == "GET" and not _is_control_api_path(path) and path != "/ui-config.json" and await CONTROL_STATIC_UI.serve(
-            writer,
-            raw_path,
-            headers,
-        ):
-            await writer.drain()
-            return
-
-        if _is_control_api_path(path) and not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
-            await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-            return
-
-        from satrap.core.log.debug.api import stream_debug_export
-        if await stream_debug_export(writer, method, raw_path, headers, _CONTROL_AUTH, "control"):
-            return
-
-        status = 200
-        body: Mapping[str, object] = {}
-
-        if method == "POST" and path == "/shutdown":
-            body = {"ok": True, "message": "控制服务即将停止"}
-
-            response_body = json.dumps(body).encode()
-            # 发送响应后再停止
-            response = f"HTTP/1.1 {status} OK\r\n"
-            response += "Content-Type: application/json\r\n"
-            response += f"Content-Length: {len(response_body)}\r\n"
-            response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
-            for k, v in response_headers.items():
-                response += f"{k}: {v}\r\n"
-            response += "\r\n"
-
-            writer.write(response.encode() + response_body)
-            await writer.drain()
-            writer.close()
-
-            asyncio.get_event_loop().call_later(0.5, lambda: os._exit(0))
-            # 延迟停止
-            return
-
-        route_context = _RouteContext(method, path, raw_path, reader, raw_request)
-        for route_handler in (
-            _route_ui_config_status,
-            _route_chat_history,
-            _route_lifecycle,
-            _route_telemetry,
-            _route_platform_actions,
-            _route_logging,
-            _route_administrator_settings,
-            _route_config_document,
-            _route_group_directory,
-            _route_models,
-            _route_wake_dry_run,
-            _route_session_class_collection_get,
-            _route_storage,
-            _route_validation_maintenance,
-            _route_conversation_users,
-            _route_platform_archive,
-            _route_group_chat_content,
-            _route_memories,
-            _route_reminders,
-            _route_group_chat_media,
-            _route_skills,
-            _route_conversation_data,
-            _route_stored_messages,
-            _route_plugin_install,
-            _route_plugin_application,
-            _route_platform_execution,
-            _route_plugin_config,
-            _route_plugin_execution,
-            _route_plugin_usages,
-            _route_edictum_metadata,
-            _route_session_instances,
-            _route_session_plugin_config,
-            _route_rag,
-            _route_edictum_mutations,
-            _route_session_class_collection_post,
-            _route_discovery,
-            _route_session_class_details,
-        ):
-            route_response = await route_handler(route_context)
-            if route_response is not None:
-                status, body = route_response
+            if not _CONTROL_AUTH.origin_allowed(origin):
+                await _send_control_json(writer, 403, {"error": "origin not allowed"}, request_headers=headers)
                 break
-        else:
-            status = 404
-            body = {"error": "not found"}
-        # 接口: GET /status - 获取后端状态
-        # 接口: POST /start - 启动后端
-        # 接口: POST /stop - 停止后端
-        # 接口: POST /restart - 重启后端
-        # 接口: POST /shutdown - 停止控制服务和后端
-        # 接口: GET /config - 读取配置文件
-        # 接口: PUT /config - 保存配置文件
-        # 接口: POST /config/default - 创建默认配置文件
-        # 接口: POST /config/validate - 校验配置文件
-        # 接口: GET/POST/PUT/DELETE /config/platforms - 管理平台配置
-        # 接口: GET/POST/PATCH/DELETE /config/models - 管理模型配置
-        # 接口: GET/POST/PATCH/DELETE /config/session-classes - 冷管理会话类配置
-        # 接口: GET/POST/PATCH/DELETE /config/edictum - 冷管理 Edictum 命名配置
-        # 接口: GET/POST/DELETE /config/session-instances - 冷管理持久化会话实例
-        # 接口: GET /config/session/discovery - 冷扫描会话类
-        # 接口: POST /config/session/discovery/directories - 冷创建会话扫描目录
 
-        await _send_control_json(writer, status, body, origin)
+            keep_alive = (request_index + 1 < KEEPALIVE_MAX_REQUESTS) and should_keep_alive(http_version, headers)
+
+            if method == "OPTIONS":
+                response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n"
+                response += (
+                    f"Connection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+                    if keep_alive
+                    else "Connection: close\r\n"
+                )
+                response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
+                for k, v in response_headers.items():
+                    response += f"{k}: {v}\r\n"
+                response += "\r\n"
+                writer.write(response.encode())
+                await writer.drain()
+                if not keep_alive:
+                    break
+                continue
+            # CORS 预检
+
+            if method == "POST" and path == "/auth/session":
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                peer: tuple[object, ...] | None = writer.get_extra_info("peername")
+                peer_host = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+                restored = await asyncio.to_thread(_CONTROL_AUTH.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
+                if restored is None:
+                    await _send_control_json(
+                        writer, 401, {"error": "unauthorized"}, origin,
+                        request_headers=headers, keep_alive=effective_keep_alive,
+                    )
+                    if not effective_keep_alive:
+                        break
+                    continue
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    restored,
+                    request_headers=headers,
+                    keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            if method == "POST" and path == "/auth/logout":
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                await asyncio.to_thread(_CONTROL_AUTH.revoke_cookie, headers)
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    {"Set-Cookie": _CONTROL_AUTH.expired_session_cookie()},
+                    request_headers=headers,
+                    keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            if method == "GET" and path == "/auth/password/status":
+                from satrap.core.auth_password import dashboard_password_hash
+                try:
+                    required = await asyncio.to_thread(dashboard_password_hash) is not None
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer, 200, {"password_required": required}, origin,
+                    request_headers=headers, keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "POST" and path == "/auth/password/login":
+                from satrap.core.auth_password import dashboard_password_hash, verify_dashboard_password
+                login_peer = writer.get_extra_info("peername")
+                login_host = str(login_peer[0]) if isinstance(login_peer, tuple) and login_peer else ""
+                now = time.monotonic()
+                failures = [stamp for stamp in _PASSWORD_LOGIN_FAILURES.get(login_host, []) if now - stamp < 60]
+                if len(failures) >= 5:
+                    await _send_control_json(writer, 429, {"error": "尝试过于频繁, 请稍后重试"}, origin, request_headers=headers)
+                    break
+                try:
+                    login_payload = await _read_json_body(reader, raw_request)
+                except (HTTPRequestError, json.JSONDecodeError, ValueError):
+                    await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin, request_headers=headers)
+                    break
+                try:
+                    stored = await asyncio.to_thread(dashboard_password_hash)
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, login_payload.get("password")):
+                    failures.append(now)
+                    _PASSWORD_LOGIN_FAILURES[login_host] = failures
+                    await _send_control_json(writer, 401, {"error": "unauthorized"}, origin, request_headers=headers)
+                    break
+                _PASSWORD_LOGIN_FAILURES.pop(login_host, None)
+                try:
+                    cookie = await asyncio.to_thread(_CONTROL_AUTH.session_cookie, stored is not None and login_payload.get('remember') is True, _CONTROL_AUTH.cookie_secure(origin, writer.get_extra_info('ssl_object') is not None))
+                except RuntimeError as error:
+                    await _send_control_json(writer, 503, {'error': str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    {"Set-Cookie": cookie},
+                    request_headers=headers,
+                    keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "PUT" and path == "/auth/password":
+                has_unread_body = bool(parse_content_length(raw_request))
+                if not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
+                    await _send_control_json(
+                        writer, 401, {"error": "unauthorized"}, origin,
+                        request_headers=headers, keep_alive=keep_alive and not has_unread_body,
+                    )
+                    if not (keep_alive and not has_unread_body):
+                        break
+                    continue
+                from satrap.core.auth_password import dashboard_password_hash, update_dashboard_password, verify_dashboard_password
+                try:
+                    password_payload = await _read_json_body(reader, raw_request)
+                except (HTTPRequestError, json.JSONDecodeError, ValueError):
+                    await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin, request_headers=headers)
+                    break
+                if set(password_payload) != {"new_password", "current_password"}:
+                    await _send_control_json(writer, 400, {"error": "参数必须是 current_password 与 new_password"}, origin, request_headers=headers)
+                    break
+                try:
+                    stored = await asyncio.to_thread(dashboard_password_hash)
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, password_payload.get("current_password")):
+                    await _send_control_json(writer, 403, {"error": "当前密码不正确"}, origin, request_headers=headers)
+                    break
+                new_password = password_payload.get("new_password")
+                try:
+                    hashed = await asyncio.to_thread(update_dashboard_password, new_password if isinstance(new_password, str) else None)
+                except (OSError, ValueError) as error:
+                    await _send_control_json(writer, 400, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer, 200, {"ok": True, "password_required": hashed is not None}, origin,
+                    request_headers=headers, keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "GET" and not _is_control_api_path(path) and path != "/ui-config.json" and await CONTROL_STATIC_UI.serve(
+                writer,
+                raw_path,
+                headers,
+            ):
+                await writer.drain()
+                break
+
+            if _is_control_api_path(path) and not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                await _send_control_json(
+                    writer, 401, {"error": "unauthorized"}, origin,
+                    request_headers=headers, keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            from satrap.core.log.debug.api import stream_debug_export
+            if await stream_debug_export(writer, method, raw_path, headers, _CONTROL_AUTH, "control"):
+                break
+
+            status = 200
+            body: Mapping[str, object] = {}
+
+            if method == "POST" and path == "/shutdown":
+                body = {"ok": True, "message": "控制服务即将停止"}
+
+                response_body = json.dumps(body).encode()
+                # 发送响应后再停止
+                response = f"HTTP/1.1 {status} OK\r\n"
+                response += "Content-Type: application/json\r\n"
+                response += f"Content-Length: {len(response_body)}\r\n"
+                response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
+                for k, v in response_headers.items():
+                    response += f"{k}: {v}\r\n"
+                response += "\r\n"
+
+                writer.write(response.encode() + response_body)
+                await writer.drain()
+                writer.close()
+
+                asyncio.get_event_loop().call_later(0.5, lambda: os._exit(0))
+                # 延迟停止
+                return
+
+            route_context = _RouteContext(method, path, raw_path, reader, raw_request)
+            for route_handler in (
+                _route_ui_config_status,
+                _route_chat_history,
+                _route_lifecycle,
+                _route_telemetry,
+                _route_platform_actions,
+                _route_logging,
+                _route_administrator_settings,
+                _route_config_document,
+                _route_group_directory,
+                _route_models,
+                _route_wake_dry_run,
+                _route_session_class_collection_get,
+                _route_storage,
+                _route_validation_maintenance,
+                _route_conversation_users,
+                _route_platform_archive,
+                _route_group_chat_content,
+                _route_memories,
+                _route_reminders,
+                _route_group_chat_media,
+                _route_skills,
+                _route_conversation_data,
+                _route_stored_messages,
+                _route_plugin_install,
+                _route_plugin_application,
+                _route_platform_execution,
+                _route_plugin_config,
+                _route_plugin_execution,
+                _route_plugin_usages,
+                _route_edictum_metadata,
+                _route_session_instances,
+                _route_session_plugin_config,
+                _route_rag,
+                _route_edictum_mutations,
+                _route_session_class_collection_post,
+                _route_discovery,
+                _route_session_class_details,
+            ):
+                route_response = await route_handler(route_context)
+                if route_response is not None:
+                    status, body = route_response
+                    break
+            else:
+                status = 404
+                body = {"error": "not found"}
+
+            # 仅在路由处理完后仍不确定是否读完 body 时, 对报错/非读取路由保守关闭?
+            # 实际上只有未消费 body 的 POST/PUT/PATCH 返回了错误才可能残留 body,
+            # 对所有 2xx 或 GET 均安全复用; 非 GET 且 status >= 400 且带 Content-Length 时关闭连接
+            has_body = bool(parse_content_length(raw_request))
+            effective_keep_alive = keep_alive and not (has_body and status >= 400 and method not in {"GET", "HEAD"})
+            await _send_control_json(
+                writer, status, body, origin,
+                request_headers=headers, keep_alive=effective_keep_alive,
+            )
+            if not effective_keep_alive:
+                break
 
     except HTTPRequestError as error:
         await _send_control_json(writer, error.status, {"error": error.message}, origin)

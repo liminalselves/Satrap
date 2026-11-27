@@ -124,6 +124,12 @@ export interface BackendStatus {
     sessions?: number;
     users?: number;
   };
+  probe?: {
+    target_service?: 'backend';
+    measured_at?: number;
+    latency_ms?: number | null;
+    state?: string;
+  };
 }
 
 export interface ControlResult {

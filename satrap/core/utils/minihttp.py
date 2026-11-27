@@ -23,6 +23,7 @@ import time
 from typing import Any
 from typing import cast
 from http import HTTPStatus
+import gzip
 import json
 
 from satrap.core.server_auth import ServerAuth
@@ -68,6 +69,105 @@ DEFAULT_WEBSOCKET_PING_INTERVAL = 30.0
 
 DEFAULT_WEBSOCKET_MAX_FRAME_BYTES = 64 * 1024
 """WebSocket 客户端单帧载荷的默认上限"""
+
+JSON_GZIP_MIN_BYTES = 1024
+"""JSON 响应启用动态 gzip 压缩的最小字节阈值"""
+
+KEEPALIVE_IDLE_TIMEOUT = 15.0
+"""HTTP/1.1 持久连接在两次请求之间的空闲超时秒数"""
+
+KEEPALIVE_MAX_REQUESTS = 100
+"""单条持久连接最多复用的 HTTP 请求次数"""
+
+
+def accepts_gzip(headers: Mapping[str, str] | None) -> bool:
+    """
+    判断请求头 Accept-Encoding 是否允许使用 gzip 编码 (q > 0)
+
+    参数:
+    - headers: 小写键名的请求头
+
+    返回:
+    - 允许 gzip 时返回 True
+    """
+    if not headers:
+        return False
+    header_value = headers.get("accept-encoding", "")
+    if not header_value:
+        return False
+    for item in header_value.lower().split(","):
+        parts = [part.strip() for part in item.split(";") if part.strip()]
+        if not parts:
+            continue
+        if parts[0] not in {"gzip", "*"}:
+            continue
+        quality = 1.0
+        for parameter in parts[1:]:
+            if parameter.startswith("q="):
+                try:
+                    quality = float(parameter[2:])
+                except ValueError:
+                    quality = 0.0
+        if quality > 0:
+            return True
+    return False
+
+
+def should_keep_alive(http_version: str, headers: Mapping[str, str]) -> bool:
+    """
+    判断本次 HTTP 响应结束后是否保留 TCP 长连接
+
+    参数:
+    - http_version: HTTP 版本号 (如 HTTP/1.1)
+    - headers: 小写键名的请求头
+
+    返回:
+    - 满足复用条件时返回 True
+    """
+    tokens = {
+        token.strip().lower()
+        for token in headers.get("connection", "").split(",")
+        if token.strip()
+    }
+    if "close" in tokens:
+        return False
+    normalized_version = http_version.strip().upper()
+    if normalized_version == "HTTP/1.1":
+        return True
+    if normalized_version == "HTTP/1.0":
+        return "keep-alive" in tokens
+    return False
+
+
+def encode_json_response(
+    data: Mapping[str, object],
+    request_headers: Mapping[str, str] | None = None,
+    *,
+    base_headers: Mapping[str, str] | None = None,
+) -> tuple[bytes, dict[str, str]]:
+    """
+    序列化 JSON 响应体并在满足阈值与协商条件时压缩为 gzip
+
+    参数:
+    - data: JSON 响应对象
+    - request_headers: 小写键名的请求头
+    - base_headers: 需要保留的基础响应头
+
+    返回:
+    - (编码后字节体, 合并压缩与 Vary 后的响应头字典)
+    """
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    headers = dict(base_headers or {})
+    if len(raw) >= JSON_GZIP_MIN_BYTES and accepts_gzip(request_headers):
+        compressed = gzip.compress(raw, compresslevel=4)
+        if len(compressed) < len(raw):
+            headers["Content-Encoding"] = "gzip"
+            existing_vary = headers.get("Vary", "")
+            vary_tokens = [token.strip().lower() for token in existing_vary.split(",") if token.strip()]
+            if "accept-encoding" not in vary_tokens:
+                headers["Vary"] = f"{existing_vary}, Accept-Encoding" if existing_vary else "Accept-Encoding"
+            return compressed, headers
+    return raw, headers
 
 
 class HTTPRequestError(Exception):
@@ -343,96 +443,149 @@ class MiniHTTPServer:
         self._active_connections += 1
         origin: str | None = None
         try:
-            raw_request = await read_request_headers(
-                reader,
-                max_bytes=self._max_header_bytes,
-                timeout=self._header_timeout,
-            )
-            first_line = raw_request.split(b"\r\n")[0].decode()
-            parts = first_line.split(" ")
-            method = parts[0]
-            path = parts[1] if len(parts) > 1 else "/"
-            headers = self._parse_headers(raw_request)
-            origin = headers.get("origin")
+            for request_index in range(KEEPALIVE_MAX_REQUESTS):
+                timeout = self._header_timeout if request_index == 0 else KEEPALIVE_IDLE_TIMEOUT
+                try:
+                    raw_request = await read_request_headers(
+                        reader,
+                        max_bytes=self._max_header_bytes,
+                        timeout=timeout,
+                    )
+                except HTTPRequestError as error:
+                    if request_index > 0 and error.status in (400, 408) and error.message in (
+                        "incomplete request headers",
+                        "request header timeout",
+                    ):
+                        break
+                    raise
+                first_line = raw_request.split(b"\r\n")[0].decode()
+                parts = first_line.split(" ")
+                method = parts[0]
+                path = parts[1] if len(parts) > 1 else "/"
+                http_version = parts[2].upper() if len(parts) > 2 else "HTTP/1.0"
+                headers = self._parse_headers(raw_request)
+                origin = headers.get("origin")
 
-            if not self.auth.origin_allowed(origin):
-                self._send_json(writer, 403, {"error": "origin not allowed"})
-                return
+                if not self.auth.origin_allowed(origin):
+                    self._send_json(writer, 403, {"error": "origin not allowed"}, request_headers=headers)
+                    await writer.drain()
+                    break
 
-            if method == "OPTIONS":
-                self._send_cors_preflight(writer, origin)
-                return
-            # CORS 预检
+                keep_alive = (request_index + 1 < KEEPALIVE_MAX_REQUESTS) and should_keep_alive(http_version, headers)
 
-            if path.startswith("/ws/"):
-                await self._handle_websocket(reader, writer, raw_request, path)
-                return
-            # WebSocket 升级请求
+                if method == "OPTIONS":
+                    self._send_cors_preflight(writer, origin, keep_alive=keep_alive)
+                    await writer.drain()
+                    if not keep_alive:
+                        break
+                    continue
+                # CORS 预检
 
-            if method == "POST" and urlsplit(path).path == "/auth/session":
-                peer = writer.get_extra_info("peername")
-                peer_tuple = cast(tuple[object, ...], peer) if isinstance(peer, tuple) else ()
-                peer_host = str(peer_tuple[0]) if peer_tuple else ""
-                restored = await asyncio.to_thread(self.auth.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
-                if restored is None:
-                    self._send_json(writer, 401, {"error": "unauthorized"}, origin)
-                    return
-                self._send_json(
-                    writer,
-                    200,
-                    {"ok": True},
-                    origin,
-                    restored,
+                if path.startswith("/ws/"):
+                    await self._handle_websocket(reader, writer, raw_request, path)
+                    break
+                # WebSocket 升级请求
+
+                if method == "POST" and urlsplit(path).path == "/auth/session":
+                    has_unread_body = bool(parse_content_length(raw_request))
+                    effective_keep_alive = keep_alive and not has_unread_body
+                    peer = writer.get_extra_info("peername")
+                    peer_tuple = cast(tuple[object, ...], peer) if isinstance(peer, tuple) else ()
+                    peer_host = str(peer_tuple[0]) if peer_tuple else ""
+                    restored = await asyncio.to_thread(self.auth.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
+                    if restored is None:
+                        self._send_json(
+                            writer, 401, {"error": "unauthorized"}, origin,
+                            request_headers=headers, keep_alive=effective_keep_alive,
+                        )
+                        await writer.drain()
+                        if not effective_keep_alive:
+                            break
+                        continue
+                    self._send_json(
+                        writer,
+                        200,
+                        {"ok": True},
+                        origin,
+                        restored,
+                        request_headers=headers,
+                        keep_alive=effective_keep_alive,
+                    )
+                    await writer.drain()
+                    if not effective_keep_alive:
+                        break
+                    continue
+
+                if method == "POST" and urlsplit(path).path == "/auth/logout":
+                    has_unread_body = bool(parse_content_length(raw_request))
+                    effective_keep_alive = keep_alive and not has_unread_body
+                    await asyncio.to_thread(self.auth.revoke_cookie, headers)
+                    self._send_json(
+                        writer,
+                        200,
+                        {"ok": True},
+                        origin,
+                        {"Set-Cookie": self.auth.expired_session_cookie()},
+                        request_headers=headers,
+                        keep_alive=effective_keep_alive,
+                    )
+                    await writer.drain()
+                    if not effective_keep_alive:
+                        break
+                    continue
+
+                clean = urlsplit(path).path
+                if clean in {"/auth/password/status", "/auth/password/login", "/auth/password"}:
+                    peer = writer.get_extra_info("peername")
+                    peer_tuple = cast(tuple[object, ...], peer) if isinstance(peer, tuple) else ()
+                    peer_host = str(peer_tuple[0]) if peer_tuple else ""
+                    if await self._password_routes(writer, method, clean, reader, raw_request, headers, origin, peer_host):
+                        await writer.drain()
+                        break
+
+                if await self._serve_static(writer, path, headers):
+                    await writer.drain()
+                    break
+                # 静态文件 / SPA 钩子 (子类覆写, 默认不处理)
+
+                public_ui_config = method == "GET" and urlsplit(path).path == "/ui-config.json"
+                if not public_ui_config and not await asyncio.to_thread(self.auth.authorized, headers):
+                    has_unread_body = bool(parse_content_length(raw_request))
+                    effective_keep_alive = keep_alive and not has_unread_body
+                    self._send_json(
+                        writer, 401, {"error": "unauthorized"}, origin,
+                        request_headers=headers, keep_alive=effective_keep_alive,
+                    )
+                    await writer.drain()
+                    if not effective_keep_alive:
+                        break
+                    continue
+
+                from satrap.core.log.debug.api import stream_debug_export
+                if await stream_debug_export(writer, method, path, headers, self.auth, self._debug_service):
+                    break
+                if await self._stream_response(writer, method, path, headers):
+                    break
+
+                body = await read_request_body(
+                    reader,
+                    raw_request,
+                    max_bytes=self._request_body_limit(method, path),
+                    timeout=self._body_timeout,
                 )
-                return
 
-            if method == "POST" and urlsplit(path).path == "/auth/logout":
-                await asyncio.to_thread(self.auth.revoke_cookie, headers)
+                logs = log_response(method, path)
+                from satrap.core.log.debug.api import debug_response
+
+                advanced = await debug_response(method, path, self._debug_service)
+                status, data = advanced if advanced is not None else logs if logs is not None else await self._route(method, path, body)
                 self._send_json(
-                    writer,
-                    200,
-                    {"ok": True},
-                    origin,
-                    {"Set-Cookie": self.auth.expired_session_cookie()},
+                    writer, status, data, origin,
+                    request_headers=headers, keep_alive=keep_alive,
                 )
-                return
-
-            clean = urlsplit(path).path
-            if clean in {"/auth/password/status", "/auth/password/login", "/auth/password"}:
-                peer = writer.get_extra_info("peername")
-                peer_tuple = cast(tuple[object, ...], peer) if isinstance(peer, tuple) else ()
-                peer_host = str(peer_tuple[0]) if peer_tuple else ""
-                if await self._password_routes(writer, method, clean, reader, raw_request, headers, origin, peer_host):
-                    return
-
-            if await self._serve_static(writer, path, headers):
-                return
-            # 静态文件 / SPA 钩子 (子类覆写, 默认不处理)
-
-            public_ui_config = method == "GET" and urlsplit(path).path == "/ui-config.json"
-            if not public_ui_config and not await asyncio.to_thread(self.auth.authorized, headers):
-                self._send_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-
-            from satrap.core.log.debug.api import stream_debug_export
-            if await stream_debug_export(writer, method, path, headers, self.auth, self._debug_service):
-                return
-            if await self._stream_response(writer, method, path, headers):
-                return
-
-            body = await read_request_body(
-                reader,
-                raw_request,
-                max_bytes=self._request_body_limit(method, path),
-                timeout=self._body_timeout,
-            )
-
-            logs = log_response(method, path)
-            from satrap.core.log.debug.api import debug_response
-
-            advanced = await debug_response(method, path, self._debug_service)
-            status, data = advanced if advanced is not None else logs if logs is not None else await self._route(method, path, body)
-            self._send_json(writer, status, data, origin)
+                await writer.drain()
+                if not keep_alive:
+                    break
         except HTTPRequestError as error:
             self._send_json(writer, error.status, {"error": error.message}, origin)
         except WorkerBusyError:
@@ -588,20 +741,32 @@ class MiniHTTPServer:
         """
         return False
 
-    def _send_cors_preflight(self, writer: asyncio.StreamWriter, origin: str | None = None) -> None:
+    def _send_cors_preflight(
+        self,
+        writer: asyncio.StreamWriter,
+        origin: str | None = None,
+        *,
+        keep_alive: bool = False,
+    ) -> None:
         """
         发送 CORS 预检响应
 
         参数:
         - writer: 流写入器
         - origin: 请求来源
+        - keep_alive: 是否保留 TCP 长连接
         """
         response_headers = {**self._cors, **self.auth.cors_headers(origin)}
         cors = "".join(f"{k}: {v}\r\n" for k, v in response_headers.items())
+        connection_headers = (
+            f"Content-Length: 0\r\nConnection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+            if keep_alive
+            else "Connection: close\r\n"
+        )
         header = (
             "HTTP/1.1 204 No Content\r\n"
             f"{cors}"
-            "Connection: close\r\n\r\n"
+            f"{connection_headers}\r\n"
         ).encode()
         writer.write(header)
 
@@ -612,9 +777,12 @@ class MiniHTTPServer:
         data: Mapping[str, object],
         origin: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        *,
+        request_headers: Mapping[str, str] | None = None,
+        keep_alive: bool = False,
     ) -> None:
         """
-        发送 JSON 响应 (带 CORS 头)
+        发送 JSON 响应 (带 CORS 与可选 gzip/长连接头)
 
         参数:
         - writer: 流写入器
@@ -622,20 +790,30 @@ class MiniHTTPServer:
         - data: 输入数据
         - origin: 请求来源
         - extra_headers: 额外响应头
+        - request_headers: 小写键名的请求头
+        - keep_alive: 是否保留 TCP 长连接
         """
-        resp = json.dumps(data, ensure_ascii=False).encode()
+        resp, response_headers = encode_json_response(
+            data,
+            request_headers,
+            base_headers={**self.auth.cors_headers(origin), **(extra_headers or {})},
+        )
         try:
             status_text = HTTPStatus(status).phrase
         except ValueError:
             status_text = "Unknown Status"
-        response_headers = {**self.auth.cors_headers(origin), **(extra_headers or {})}
         cors = "".join(f"{k}: {v}\r\n" for k, v in response_headers.items())
+        connection_headers = (
+            f"Connection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+            if keep_alive
+            else "Connection: close\r\n"
+        )
         header = (
             f"HTTP/1.1 {status} {status_text}\r\n"
             f"Content-Type: application/json\r\n"
             f"Content-Length: {len(resp)}\r\n"
             f"{cors}"
-            f"Connection: close\r\n\r\n"
+            f"{connection_headers}\r\n"
         ).encode()
         writer.write(header + resp)
 

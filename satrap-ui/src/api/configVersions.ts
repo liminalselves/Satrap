@@ -66,6 +66,10 @@ export class VersionedConfigRead<T> {
     this.flight = undefined;
   }
 
+  isCached(scope = this.scope()): boolean {
+    return Boolean(this.cached && this.cached.scope === scope);
+  }
+
   read({ force = false, signal, versions }: ConfigReadOptions = {}): Promise<T> {
     if (signal?.aborted) return Promise.reject(new DOMException('读取已取消', 'AbortError'));
     if (force) this.invalidate();
