@@ -13,6 +13,9 @@ from satrap.core.type import LLMConfig
 from satrap.core.type.plugin.compatibility import PluginEnvironment
 import importlib
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from typing import cast
 import yaml
 from satrap.core.framework.BackGroundManager import ModelConfigManager
@@ -45,6 +48,28 @@ from satrap.core.storage import StorageMaintenanceService, maintenance as module
 import asyncio
 from satrap.core.framework import AsyncSession as _multisession_AsyncSession, Session as _multisession_Session
 from satrap.core.framework import SessionManager as _multisession_SessionManager
+from satrap.core.framework import UserManager as _multisession_UserManager
+from satrap.core.framework.UserManager import UserManager as _direct_UserManager
+
+
+def test_framework_public_export_contract():
+    """同名子模块加载后, 包级类导出与星号导入契约仍保持稳定"""
+    assert _multisession_SessionManager is _session_manager_config_SessionManager
+    assert _multisession_UserManager is _direct_UserManager
+    framework = importlib.import_module("satrap.core.framework")
+    assert {"SessionManager", "SessionRegistry", "SessionPool", "SessionEntry", "SessionMetadata", "UserManager", "UserInfoStore"} <= set(framework.__all__)
+    script = textwrap.dedent('''
+        import importlib
+        direct = importlib.import_module("satrap.core.framework.SessionManager")
+        from satrap.core.framework import SessionManager, UserManager
+        assert SessionManager is direct.SessionManager
+        namespace = {}
+        exec("from satrap.core.framework import *", namespace)
+        assert namespace["SessionManager"] is SessionManager
+        assert namespace["UserManager"] is UserManager
+    ''')
+    subprocess.run([sys.executable, "-c", script], check=True, cwd=Path(__file__).resolve().parents[2])
+
 
 class _EchoSession(_session_manager_config_Session):
     """测试用最小会话子类"""

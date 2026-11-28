@@ -53,6 +53,11 @@ async function control_plugin_application(runtime) {
       const request = route.request(), url = new URL(request.url()), pathname = url.pathname;
       const reply = (json, status = 200) => route.fulfill({ json, status, headers: cors });
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+      if (pathname === '/config/snapshot') {
+        const snapshot = emptyConfigResponse(url.href);
+        if (url.searchParams.get('resource') === 'plugin_catalog') snapshot.data = plugins;
+        return reply(snapshot);
+      }
       if (pathname === '/config/versions') return reply({ ok: true, resources: Object.fromEntries((url.searchParams.get('resources') || '').split(',').map((name) => [name, { state: 'available', change_token: globalRevision }])) });
       if (/\/config\/plugins\/(probe|other)\/config$/.test(pathname)) {
         if (request.method() === 'PUT') {

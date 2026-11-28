@@ -314,7 +314,7 @@ async function chat_media(runtime) {
     await page.locator('video').waitFor();
     await page.waitForFunction(() => document.querySelector('video')?.readyState >= 1);
     assert.equal(await page.locator('video').evaluate((element) => element.controls && element.paused), true);
-    await page.locator('video').evaluate((element) => element.play());
+    await page.locator('video').evaluate((element) => { element.loop = true; return element.play(); });
     await page.getByRole('button', { name: '收起', exact: true }).click();
     mediaRemoved = true;
     await page.getByRole('button', { name: '预览', exact: true }).last().click();

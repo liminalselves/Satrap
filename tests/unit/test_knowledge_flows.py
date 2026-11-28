@@ -6,6 +6,9 @@ from unittest.mock import Mock
 import threading
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import pytest
 from typing import Any, cast
 from types import SimpleNamespace
@@ -40,6 +43,22 @@ from satrap.core.type import SessionConfig
 import time
 from satrap.core.utils.text_utils import TextSplitter
 from satrap.core.config.rag_jobs import RagJob, RagJobError, RagJobManager, rag_jobs_read
+
+
+def test_rag_import_keeps_vector_dependency_optional():
+    """未安装 FAISS 时可导入 RAG 管理模块, 且不预先加载向量数据库"""
+    script = textwrap.dedent('''
+        import importlib.util
+        import sys
+        original_find_spec = importlib.util.find_spec
+        def without_faiss(name, *args, **kwargs):
+            return None if name == "faiss" else original_find_spec(name, *args, **kwargs)
+        importlib.util.find_spec = without_faiss
+        import satrap.core.rag
+        assert "satrap.core.database" not in sys.modules
+    ''')
+    subprocess.run([sys.executable, "-c", script], check=True, cwd=Path(__file__).resolve().parents[2])
+
 
 @pytest.fixture
 def environment(tmp_path, monkeypatch):

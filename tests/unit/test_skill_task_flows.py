@@ -285,7 +285,7 @@ async def test_skill_library_http_entry_auth_cors_and_static_routing(tmp_path, m
 
         async def request(method, path, cookie="", bearer=False):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            headers = {"Host": f"127.0.0.1:{port}", "Origin": origin, "Content-Length": "0"}
+            headers = {"Host": f"127.0.0.1:{port}", "Origin": origin, "Content-Length": "0", "Connection": "close"}
             if cookie:
                 headers["Cookie"] = cookie
             if bearer:

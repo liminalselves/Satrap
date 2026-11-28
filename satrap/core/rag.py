@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import shutil
 from typing import TYPE_CHECKING, Any, Callable, Generator, cast
+from importlib.util import find_spec
 import json
 import math
 import time
@@ -24,10 +25,13 @@ from satrap.core.log import logger
 
 if TYPE_CHECKING:
     from satrap.core.database import DataBase
+elif find_spec("faiss") is not None:
+    # Windows 下 FAISS/NumPy 首次后台导入可能阻塞; 已安装时必须在模块加载主线程预热。
+    from satrap.core.database import DataBase
 
 
 def _database_cls() -> type[DataBase]:
-    """按需导入向量库类 (包含 numpy 与 faiss 重依赖), 兼容测试替换。"""
+    """保留可选向量依赖与测试替换, 已安装 FAISS 时返回主线程预加载的类。"""
     injected = globals().get("DataBase")
     if injected is not None:
         return cast(type["DataBase"], injected)
