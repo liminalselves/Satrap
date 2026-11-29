@@ -1231,3 +1231,30 @@ class TestInstanceClose:
         await pool.ensure("n2", N, "fp", None)
         await pool.close_all()
         assert closed == ["close", "close"]
+
+
+class TestWakeCooldown:
+    def test_first_custom_wake_succeeds_when_monotonic_uptime_below_cooldown(self, tmp_path, monkeypatch):
+        """刚启动的机器 monotonic() 小于 cooldown 时, 未触发过的节点首次唤醒不应被误判冷却"""
+        import satrap.edictum.flow.session as flow_session_mod
+
+        now_value = 10.0
+        monkeypatch.setattr(flow_session_mod.time, "monotonic", lambda: now_value)
+        db = database(tmp_path / "messages.db")
+        store = PlatformMessageStore(db, "a")
+        adapter = FlowAdapter(store)
+        flow = _wake_flow()
+        flow["nodes"][1]["config"]["cooldown"] = 3600
+        session = _init_session(flow, db, store)
+        from satrap.edictum.flow.definition import migrate_flow_definition, parse_flow_definition
+        session._refresh_registry()
+        d, _, _ = migrate_flow_definition(parse_flow_definition(session._raw_flow), session._registry)
+        session._definition = d
+        wake_node = d.nodes["wake"]
+        event = make_event(adapter, SCOPE, "首次唤醒", 1, mention=True)
+
+        assert session._wake_custom_hit(wake_node, event) is True
+        now_value = 20.0
+        assert session._wake_custom_hit(wake_node, event) is False
+        now_value = 3610.0
+        assert session._wake_custom_hit(wake_node, event) is True

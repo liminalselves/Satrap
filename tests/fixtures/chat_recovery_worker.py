@@ -24,10 +24,11 @@ class ProbeModel(AsyncLLM):
     model = "recovery-probe"
 
     def __init__(self):
-        pass
+        self.temperature = 0.7
 
     def set_parameters(self, *args, **kwargs):
-        pass
+        if "temperature" in kwargs:
+            self.temperature = kwargs["temperature"]
 
     async def stream_call(self, messages, *args, **kwargs):
         root = Path(os.environ["RECOVERY_PROBE_ROOT"])

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Bot, Boxes, BrainCircuit, Code2, Info, MessageSquareText, PauseCircle, Puzzle, Save, Sparkles, Workflow, X,
@@ -74,8 +74,8 @@ export interface AgentEditorProps {
   saving: boolean;
   statusContent?: ReactNode;
   onClose: () => void;
-  /** after 为 'flow' 时保存成功后进入该配置的流程编辑器 */
-  onSave: (input: AgentSaveInput, after?: 'flow') => void;
+  /** 保存配置并返回是否成功; 成功后可由抽屉继续跳转流程编辑器 */
+  onSave: (input: AgentSaveInput) => Promise<boolean> | boolean | void;
   onManagePlugins: (name: string) => void;
 }
 
@@ -139,7 +139,8 @@ export function AgentEditor({
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
-  useDirtyGuard(open && dirty);
+  const bypassGuardRef = useRef(false);
+  useDirtyGuard(() => open && dirty && !bypassGuardRef.current);
   const guardedClose = () => {
     if (saving) return;
     if (dirty && !confirmDiscard()) return;
@@ -148,6 +149,7 @@ export function AgentEditor({
 
   useEffect(() => {
     if (!open) return;
+    bypassGuardRef.current = false;
     const next = toDraft(initial, provider, types, llmNames);
     setDraft(next);
     setDirty(false);
@@ -175,6 +177,7 @@ export function AgentEditor({
   }, [draft.params]);
 
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => {
+    bypassGuardRef.current = false;
     setDraft((current) => ({ ...current, [key]: value }));
     setDirty(true);
     setError('');
@@ -185,6 +188,7 @@ export function AgentEditor({
     try {
       const parsed = writeEdictumParams(buildWriteForm(draft, currentType), managesPrompt(currentType));
       const read = readEdictumParams(parsed, managesPrompt(next));
+      bypassGuardRef.current = false;
       setDraft((current) => ({
         ...current,
         edictum_type: next,
@@ -210,14 +214,15 @@ export function AgentEditor({
     if (mode === 'create') {
       if (!draft.name.trim()) { setError('请填写配置名称'); return; }
       const query = new URLSearchParams({ create: '1', description: draft.description.trim(), enabled: draft.enabled ? '1' : '0' });
+      bypassGuardRef.current = true;
       navigate(`/agents/${encodeURIComponent(draft.name.trim())}/flow?${query}`);
       return;
     }
-    if (dirty) { submit('flow'); return; }
+    if (dirty) { void submit('flow'); return; }
     if (initial) navigate(`/agents/${encodeURIComponent(initial.name)}/flow`);
   };
 
-  const submit = (after?: 'flow') => {
+  const submit = async (after?: 'flow') => {
     if (flow && mode === 'create') { openFlowEditor(); return; }
     if (!draft.name.trim()) { setError('请填写配置名称'); return; }
     if (isEdictum && !draft.edictum_type.trim()) { setError('请选择 Edictum 类型'); return; }
@@ -251,7 +256,7 @@ export function AgentEditor({
     }
 
     setError('');
-    onSave({
+    const saved = await onSave({
       provider,
       name: draft.name.trim(),
       enabled: draft.enabled,
@@ -265,7 +270,11 @@ export function AgentEditor({
       edictum_type: isEdictum ? draft.edictum_type : undefined,
       params,
       plugins,
-    }, after);
+    });
+    if (after === 'flow' && saved !== false) {
+      bypassGuardRef.current = true;
+      navigate(`/agents/${encodeURIComponent(draft.name.trim())}/flow`);
+    }
   };
 
   return (
@@ -538,14 +547,14 @@ export function AgentEditor({
             {flow ? (
               <>
                 {mode === 'edit' && (
-                  <Button variant="ghost" icon={<Save className="h-4 w-4" />} disabled={saving || !dirty} onClick={() => submit()}>保存</Button>
+                  <Button variant="ghost" icon={<Save className="h-4 w-4" />} disabled={saving || !dirty} onClick={() => { void submit(); }}>保存</Button>
                 )}
                 <Button variant="tinted" tint="purple" icon={<Workflow className="h-4 w-4" />} loading={saving} onClick={openFlowEditor}>
                   {mode === 'create' ? '下一步: 编辑流程' : dirty ? '保存并编辑流程' : '编辑流程'}
                 </Button>
               </>
             ) : (
-              <Button variant="tinted" tint="teal" icon={<Save className="h-4 w-4" />} loading={saving} onClick={() => submit()}>
+              <Button variant="tinted" tint="teal" icon={<Save className="h-4 w-4" />} loading={saving} onClick={() => { void submit(); }}>
                 {mode === 'create' ? '创建' : '保存'}
               </Button>
             )}

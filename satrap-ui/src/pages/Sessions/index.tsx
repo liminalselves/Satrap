@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Activity, ArrowUpRight, Bot, Code2, Cpu, FolderPlus, LayoutGrid, List, Plus, Puzzle, RefreshCw,
   Search, Settings, ShieldCheck, Trash2, X,
@@ -83,7 +83,6 @@ export function Sessions({ view = 'agents' }: { view?: 'agents' | 'instances' })
 function AgentsPage() {
   useConfigWatch(['sessions', 'edictum', 'llm']);
   const [searchParams] = useSearchParams();
-  const navigate = useNavigate();
   const linkedName = searchParams.get('edictum');
   const openedLink = useRef<string | null>(null);
 
@@ -357,8 +356,8 @@ function AgentsPage() {
     }
   }, [fetchSessionClasses]);
 
-  const handleSaveAgent = useCallback(async (input: AgentSaveInput, after?: 'flow') => {
-    if (!editor) return;
+  const handleSaveAgent = useCallback(async (input: AgentSaveInput): Promise<boolean> => {
+    if (!editor) return false;
     setSaving(true);
     try {
       const editingName = editor.mode === 'edit' ? editor.initial?.name ?? null : null;
@@ -366,11 +365,11 @@ function AgentsPage() {
         ? await commitEdictum(input, editingName)
         : await commitSessionClass(input, editingName);
       if (ok) setEditor(null);
-      if (ok && after === 'flow') navigate(`/agents/${encodeURIComponent(input.name)}/flow`);
+      return ok;
     } finally {
       setSaving(false);
     }
-  }, [commitEdictum, commitSessionClass, editor, navigate]);
+  }, [commitEdictum, commitSessionClass, editor]);
 
   const askDelete = useCallback(async (agent: AgentEntry) => {
     const message = agent.provider === 'edictum'
@@ -847,7 +846,7 @@ function AgentsPage() {
         saving={saving}
         statusContent={editor && application.view?.kind === 'full' && application.view.application.label === fullApplyLabel ? progressCard : undefined}
         onClose={() => { if (!saving) setEditor(null); }}
-        onSave={(input, after) => void handleSaveAgent(input, after)}
+        onSave={handleSaveAgent}
         onManagePlugins={(name) => setPluginTarget(name)}
       />
 

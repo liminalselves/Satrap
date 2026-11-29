@@ -1533,10 +1533,10 @@ class AsyncFlowSession(AsyncSession):
                 hit = True
         if not hit:
             return False
-        # 冷却: 上次自定义触发后 cooldown 秒内不再触发
+        # 冷却: 上次自定义触发后 cooldown 秒内不再触发 (未触发过的节点不按 0.0 计算开机时长)
         cooldown = float(config.get("cooldown") or 0)
-        last = self._wake_last.get(node.id, 0.0)
-        if cooldown > 0 and now - last < cooldown:
+        last = self._wake_last.get(node.id)
+        if cooldown > 0 and last is not None and now - last < cooldown:
             return False
         self._wake_last[node.id] = now
         self._wake_count[node.id] = 0
