@@ -79,6 +79,7 @@ async def test_factory_configuration_isolated_without_host_paths(
             "edit_file": ["path", "read_version", "new"], "search_replace": ["path", "read_version", "replacements"],
             "todo_write": ["operation"], "list_dir": [], "glob_files": ["pattern"],
             "grep_files": ["pattern"],
+            "workspace_diff": [],
         }
         if asynchronous:
             expected_required["subagent_control"] = ["operation", "job_id"]
@@ -492,8 +493,9 @@ def test_factory_rejects_invalid_subagent_concurrency(tmp_path: Path, value: obj
             coding.get_tools(session, {"subagent_max_concurrency": value})
     finally:
         reset_plugin_state(session)
-_satrap_coding_plugin_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
 
+
+_satrap_coding_plugin_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
 
 class _satrap_coding_plugin_FakeLLM(LLM):
     """记录调用参数的同步 fake LLM"""
@@ -547,7 +549,8 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     """安装: 工具/命令/技能/处理器与能力描述一致 (search/memory 已移交 base_take)"""
     plugin = _satrap_coding_plugin_session.list_plugins()[0]
     assert plugin.name == "satrap_coding"
-    assert len(plugin.tools) == 11
+    assert len(plugin.tools) == 12
+    assert plugin.tools["workspace_diff"] is True
     assert set(plugin.commands) == {"goal", "plan"}
     assert set(plugin.skills) == {"goal", "plan"}
     assert set(plugin.handlers) == {"satrap_coding.inject"}

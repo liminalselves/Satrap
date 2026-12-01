@@ -21,13 +21,15 @@ from satrap.expend.plugins.satrap_coding import tools as tools_mod
 from satrap.core.APICall.LLMCall import AsyncLLM, LLM
 from satrap.core.type import LLMCallResponse, LLMCallStreamEvent
 from satrap.edictum import AsyncSimpleSession, SimpleSession
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from satrap.expend.plugins.satrap_coding.tools import async_interaction, async_write, sync_interaction, sync_write, write_core
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
 from satrap.expend.plugins.satrap_coding.tools.file_snapshot import read_file_page
 from satrap.expend.plugins.satrap_coding.tools.async_read import AsyncReadFileTool
 from satrap.expend.plugins.satrap_coding.tools.sync_read import ReadFileTool
 import json
+import shutil
+import subprocess
 
 def _read_version(page: str) -> str:
     """提取 read_file 首页首行的真实版本号"""
@@ -457,6 +459,7 @@ async def test_factory_tool_set(tmp_path: Any, asynchronous: bool):
     expected = {
         "ask_user", "shell", "subagent", "read_file", "write_file",
         "edit_file", "search_replace", "todo_write", "list_dir", "glob_files", "grep_files",
+        "workspace_diff",
     }
     if asynchronous:
         expected.update({"subagent_control", "shell_control"})
@@ -777,6 +780,179 @@ async def _make_async_session(tmp_path: Any) -> AsyncSimpleSession:
 
 async def _async_tools(session: AsyncSimpleSession) -> dict[str, Any]:
     return {t.get_tool_name(): t for t in session.tools_manager.tools.values()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_grep_files_pages_visible_matches_and_honors_nested_ignores(
+    tmp_path: Path, workspace: Path, asynchronous: bool,
+) -> None:
+    """同步与异步工具在普通目录应用各级忽略规则, 按稳定顺序接续第 101 条"""
+    (workspace / ".gitignore").write_text("ignored/\n*.tmp\n!keep.tmp\n", encoding="utf-8")
+    for directory in ("src/deep", "ignored", ".git"):
+        (workspace / directory).mkdir(parents=True)
+    (workspace / "z.txt").write_text("needle last\n", encoding="utf-8")
+    (workspace / "a.txt").write_text("needle earlier\n" * 100, encoding="utf-8")
+    (workspace / "src" / ".gitignore").write_text("!reopen.tmp\nlocal.txt\n", encoding="utf-8")
+    for name in ("ignored/hidden.txt", ".git/protected.txt", ".env", "src/reopen.tmp",
+                 "src/local.txt", "src/deep/found.txt", "keep.tmp", "skip.tmp"):
+        (workspace / name).write_text(f"needle {name}\n", encoding="utf-8")
+    if asynchronous:
+        async_manager = (await _make_async_session(tmp_path)).tools_manager
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        sync_manager = session.tools_manager
+
+    async def grep(**arguments: Any) -> str:
+        """通过实际工具管理器调用搜索, 同时验证新参数的 Schema"""
+        if asynchronous:
+            result = await async_manager.execute_tool("grep_files", {"pattern": "needle", **arguments})
+        else:
+            result = sync_manager.execute_tool("grep_files", {"pattern": "needle", **arguments})
+        assert isinstance(result, str)
+        return result
+
+    first = await grep()
+    assert first.splitlines()[0] == "a.txt:1: needle earlier"
+    assert first.splitlines()[-2:] == ["a.txt:100: needle earlier", "... 结果截断, next_offset=100"]
+    second = await grep(offset=100, limit=4)
+    assert [line.split(": needle ", 1)[1] for line in second.splitlines()] == [
+        "keep.tmp", "src/deep/found.txt", "src/reopen.tmp", "last",
+    ]
+    expanded = await grep(offset=100, include_ignored=True)
+    assert "ignored/hidden.txt" in expanded and "src/local.txt" in expanded and "skip.tmp" in expanded
+    assert ".env" not in expanded and "protected.txt" not in expanded
+    assert await grep(path="ignored") == "未找到匹配内容"
+    assert "ignored/hidden.txt" in await grep(path="ignored", include_ignored=True)
+    assert [line.split(": needle ", 1)[1] for line in (await grep(path="src", glob="**/*.txt")).splitlines()] == [
+        "src/deep/found.txt",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_coding_workspace_instructions_use_original_run_snapshot(
+    tmp_path: Path, workspace: Path, asynchronous: bool,
+) -> None:
+    """安装插件后首个请求读取当前根目录, 临时模型失败后复用旧指令, 下一轮读取新文件"""
+    instructions = workspace / "AGENTS.md"
+    instructions.write_text("原始中文项目指令", encoding="utf-8-sig")
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "AGENTS.md").write_text("嵌套文件不应加载", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("父目录文件不应加载", encoding="utf-8")
+    plugin_dir = Path(tools_mod.__file__).resolve().parents[1]
+    cfg = {"workspace_root": str(tmp_path), "data_root": str(tmp_path / "state")}
+    changed = "更新后的中文项目指令\n".encode("utf-8")
+    changed = changed.ljust(33 * 1024, b" ") + "超过旧上限的指令".encode("utf-8")
+    oversized = changed.ljust(128 * 1024 - 1, b" ") + "越界尾部".encode("utf-8")
+    if asynchronous:
+        model = _FakeAsyncLLM()
+        async_session = AsyncSimpleSession("project", model, db_path=str(tmp_path / "chat.db"), recoverable=True)
+        await async_session.initialize()
+        bind_environment(async_session, replace(environment_snapshot(async_session), workspace_root=workspace))
+        await async_session.install_plugin(str(plugin_dir), cfg)
+        with patch.object(model, "call", side_effect=RuntimeError("临时失败")) as failing:
+            with pytest.raises(RuntimeError, match="临时失败"):
+                await async_session.run("当前任务")
+        original = failing.call_args.kwargs.get("messages", failing.call_args.args)
+        instructions.write_bytes(oversized)
+        assert await async_session.resume_run((await async_session.list_runs())[0]["id"]) == "异步回复"
+        resumed = model.calls[-1]["messages"]
+        await async_session.run("新一轮")
+        current = model.calls[-1]["messages"]
+    else:
+        sync_model = _FakeLLM()
+        sync_session = SimpleSession("project", sync_model, db_path=str(tmp_path / "chat.db"), recoverable=True)
+        bind_environment(sync_session, replace(environment_snapshot(sync_session), workspace_root=workspace))
+        sync_session.install_plugin(str(plugin_dir), cfg)
+        with patch.object(sync_model, "call", side_effect=RuntimeError("临时失败")) as failing:
+            with pytest.raises(RuntimeError, match="临时失败"):
+                sync_session.run("当前任务")
+        original = failing.call_args.kwargs.get("messages", failing.call_args.args)
+        instructions.write_bytes(oversized)
+        assert sync_session.resume_run(sync_session.list_runs()[0]["id"]) == "回复"
+        resumed = sync_model.calls[-1]["messages"]
+        sync_session.run("新一轮")
+        current = sync_model.calls[-1]["messages"]
+    assert "工作区根目录 AGENTS.md" in str(original)
+    assert "原始中文项目指令" in str(original) and "原始中文项目指令" in str(resumed)
+    assert "更新后的中文项目指令" not in str(resumed)
+    assert "更新后的中文项目指令" in str(current) and "原始中文项目指令" not in str(current)
+    assert "超过旧上限的指令" in str(current) and "128 KiB, 已截断" in str(current)
+    assert "越界尾部" not in str(current) and "�" not in str(current)
+    assert "嵌套文件不应加载" not in str(original) and "父目录文件不应加载" not in str(original)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_workspace_diff_reports_only_visible_paths_and_runs_no_filters(
+    tmp_path: Path, workspace: Path, asynchronous: bool,
+) -> None:
+    """子目录工作区返回 HEAD 摘要和精确文件补丁, 同时排除保护文件及外部过滤器"""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("需要 Git")
+
+    def run_git(*args: str) -> bytes:
+        """为工具准备带 HEAD 的临时 Git 工作树"""
+        return subprocess.check_output([git, "-C", str(tmp_path), *args])
+
+    run_git("init", "--quiet")
+    staged = workspace / "已暂存.txt"
+    literal = workspace / "[name].txt"
+    hidden = workspace / ".env"
+    deleted = workspace / "deleted.txt"
+    outside = tmp_path / "outside.txt"
+    for target in (staged, literal, hidden, deleted, outside):
+        target.write_text("old\n", encoding="utf-8")
+    (tmp_path / ".gitattributes").write_text("*.txt filter=probe\n", encoding="utf-8")
+    (workspace / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    run_git("add", ".gitattributes", "workspace", "outside.txt")
+    run_git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "base")
+    staged.write_text("staged\n", encoding="utf-8")
+    run_git("add", str(staged))
+    literal.write_text("中文修改\n", encoding="utf-8")
+    hidden.write_text("secret\n", encoding="utf-8")
+    outside.write_text("outside data\n", encoding="utf-8")
+    deleted.unlink()
+    (workspace / "new.txt").write_text("untracked content\n", encoding="utf-8")
+    (workspace / "ignored.txt").write_text("ignored content\n", encoding="utf-8")
+    run_git("config", "filter.probe.clean", "echo invoked > filter-called.txt")
+    run_git("config", "filter.probe.required", "true")
+    index = (tmp_path / ".git" / "index").read_bytes()
+    if asynchronous:
+        async_manager = (await _make_async_session(tmp_path)).tools_manager
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        sync_manager = session.tools_manager
+
+    async def diff(**arguments: Any) -> str:
+        """用当前会话的实际工具管理器调用只读差异工具"""
+        if asynchronous:
+            result = await async_manager.execute_tool("workspace_diff", arguments)
+        else:
+            result = sync_manager.execute_tool("workspace_diff", arguments)
+        assert isinstance(result, str)
+        return result
+
+    summary = json.loads(await diff())
+    assert summary["scope"] == "workspace" and summary["base"] == "HEAD"
+    assert summary["changes"] == [
+        {"path": "[name].txt", "status": "M"}, {"path": "deleted.txt", "status": "D"},
+        {"path": "已暂存.txt", "status": "M"},
+    ]
+    assert summary["untracked"] == ["new.txt"]
+    one = json.loads(await diff(path="[name].txt"))
+    assert "-old" in one["diff"] and "+中文修改" in one["diff"] and not one["truncated"]
+    assert "-old" in json.loads(await diff(path="deleted.txt"))["diff"]
+    assert not json.loads(await diff(path="new.txt"))["diff"]
+    assert "受保护" in await diff(path=".env")
+    assert "越出工作区" in await diff(path="../outside.txt")
+    assert not (tmp_path / "filter-called.txt").exists()
+    assert not (workspace / "filter-called.txt").exists()
+    assert (tmp_path / ".git" / "index").read_bytes() == index
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_todo_write_appends_batches_in_order(tmp_path: Path, asynchronous: bool) -> None:
@@ -1606,14 +1782,7 @@ async def test_background_subagent_applies_followups_at_boundaries(tmp_path: Pat
     """模型轮次之间读取补充指令, 最终回答期间收到的指令和后续接续均保留历史"""
     import asyncio
 
-    session = AsyncSimpleSession("conv-a", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"), enable_checkpoint=True)
-    await session.initialize()
-    plugin_dir = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
-    config: dict[str, Any] = {"workspace_root": str(tmp_path)}
-    if configured_limit is not None:
-        config["subagent_max_concurrency"] = configured_limit
-    await session.install_plugin(str(plugin_dir), config)
-    expected_peak = 3 if configured_limit is None else configured_limit
+    session = await _make_async_session(tmp_path)
     manager = session.tools_manager
     entered: asyncio.Queue[int] = asyncio.Queue()
     release_first = asyncio.Event()

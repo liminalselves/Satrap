@@ -77,6 +77,7 @@ from .approval import (
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .shell_jobs import AsyncShellControlTool, ShellJobs
+from .workspace_diff import AsyncWorkspaceDiffTool, WorkspaceDiffTool
 from .paths import (
     _workspace_root,
     _tool_root,
@@ -194,6 +195,7 @@ def get_tools(
             AsyncListDirTool(),
             AsyncGlobFilesTool(),
             AsyncGrepFilesTool(),
+            AsyncWorkspaceDiffTool(),
         ]
     else:
         tools = [
@@ -208,6 +210,7 @@ def get_tools(
             ListDirTool(),
             GlobFilesTool(),
             GrepFilesTool(),
+            WorkspaceDiffTool(),
         ]
     for tool in tools:
         tool._plugin_host = plugin_host

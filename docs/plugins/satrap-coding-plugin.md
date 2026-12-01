@@ -20,7 +20,7 @@ session.install_plugin("./satrap/expend/plugins/satrap_coding")
 
 plugin = session.list_plugins()[0]
 plugin.name          # "satrap_coding"
-plugin.tools         # 11 个工具 (名称 -> 独立启用状态)
+plugin.tools         # 12 个工具 (名称 -> 独立启用状态)
 plugin.commands      # goal / plan
 plugin.skills        # goal / plan
 plugin.handlers      # satrap_coding.inject
@@ -37,6 +37,7 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | 类别 | 能力 | 说明 |
 | --- | --- | --- |
 | 文件 | read_file / write_file / edit_file / search_replace / list_dir / glob_files / grep_files | 工作区内操作, 外部单文件读取与写类按下表审批 |
+| 工作区变更 | workspace_diff | 查看 Git 工作区变更摘要或单文件补丁 |
 | 询问 | ask_user | 获取缺失信息, 建议提供 2-3 个推荐选项, 未配置输入通道时返回占位说明 |
 | 执行 | shell | 本机 Windows PowerShell/cmd 或 POSIX bash/sh, 默认按系统选择, 按三档模式审批, 计划模式禁用 |
 | 后台命令 | shell_control | 查询、读取输出尾部、等待或取消异步 Shell 命令 |
@@ -45,9 +46,13 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | 后台子代理 | subagent_control | 查询、等待、取消或接续异步后台探索 |
 | 命令 | /goal /plan | 目标与计划模式的用户侧接口 |
 | 技能 | goal / plan | 同命令的面向 Agent 的技能指令 |
-| 处理器 | satrap_coding.inject | 用户消息进入模型前注入目标块 |
+| 处理器 | satrap_coding.inject | 用户消息进入模型前加载持续目标和工作区项目指令 |
 
 > `ask_user` 需要宿主特殊适配: 宿主必须设置 `session.user_input_provider`, 展示工具提出的问题, 等待用户回答并把回答回填到当前工具调用。未适配时工具只返回占位说明, 不会自动暂停并跨消息恢复
+
+### 项目指令
+
+启用 `satrap_coding.inject` 后, 主会话在每轮首次调用模型前读取当前工作区根目录的 `AGENTS.md`。文件按 UTF-8 读取, 最多读取 128 KiB 正文, 超出时标记截断。项目指令随本轮请求固定, 恢复中断的任务使用原快照, 新一轮读取当前文件。
 
 ### 子代理
 
@@ -76,6 +81,10 @@ bash/sh 非交互运行, 不读取个人登录配置或继承 `BASH_ENV`/`ENV` �
 命令分级支持 POSIX 引号、换行和常见嵌套 Shell, 动态展开保守按高风险处理。它提供审批辅助, 不是操作系统沙箱; 已批准的本机命令仍具有运行进程的系统权限。
 
 ### 文件读取与修改
+
+`grep_files` 默认使用工作区根目录及各子目录的 `.gitignore`, 普通目录也适用。设置 `include_ignored: true` 可搜索忽略文件, 保护路径仍会跳过。结果按目录条目名称和文件内行号稳定输出。默认每页 100 条, `limit` 可设为 1 至 500, 返回的 `next_offset` 是下一页应传入的 `offset`。
+
+`workspace_diff` 查看当前 Git 工作区相对 `HEAD` 的文件状态和未跟踪文件名, 需要本机 Git 及已有的 `HEAD` 提交。摘要中 `changes` 和 `untracked` 各最多 500 条。提供 `path` 可查看单个文件的补丁, 补丁最多 32 KiB, 未跟踪文件仅返回名称。输出的 `scope: "workspace"` 表示共享工作区的变更, 可能包含其他任务或用户的改动。
 
 `read_file` 的 `offset` 从 0 开始。返回结果包含从 1 开始的行号、当前页范围和 `read_version`。同一工作流对同一版本的分页读取会合并已读范围。触及分页上限时可以缩小 `limit` 补读。单行超过 16 KiB 或无法无损解码时，该行不具备修改所需的已读证据。文件变化后要重新读取获得新版本。
 

@@ -85,7 +85,12 @@ class GlobFilesTool(_GlobFilesToolCore, Tool):
 
 
 class GrepFilesTool(_GrepFilesToolCore, Tool):
-    def execute(self, pattern: str, path: str = "", glob: str = "") -> str:
+    """同步会话的分页文本搜索工具"""
+
+    def execute(
+        self, pattern: str, path: str = "", glob: str = "",
+        offset: int = 0, limit: int = 100, include_ignored: bool = False,
+    ) -> str:
         """
         同步搜索固定环境中的文本
 
@@ -93,11 +98,14 @@ class GrepFilesTool(_GrepFilesToolCore, Tool):
         - pattern: 文本搜索模式
         - path: 目录路径, 默认空字符串使用工作区
         - glob: 文件过滤模式, 默认空字符串不额外过滤
+        - offset: 跳过的匹配行数
+        - limit: 本页最多返回的匹配数
+        - include_ignored: 是否包含被 .gitignore 排除的文件
 
         返回:
         - 搜索或读取结果; 目录改绑时拒绝返回旧请求内容
         """
-        return self._read_in_environment(partial(self._execute, pattern, path, glob))
+        return self._read_in_environment(partial(self._execute, pattern, path, glob, offset, limit, include_ignored))
 
     def _bind(self, session: SimpleSession) -> None:
         """

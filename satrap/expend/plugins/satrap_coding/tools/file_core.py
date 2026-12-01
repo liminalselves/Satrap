@@ -5,11 +5,17 @@
 """
 
 from __future__ import annotations
+from collections.abc import Iterator
+from fnmatch import fnmatch
+from itertools import chain
 from threading import Lock
 from pathlib import Path
 from typing import Any
 import os
 import re
+import sys
+
+from pathspec import GitIgnoreSpec
 
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
@@ -187,53 +193,171 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
     recovery_policy = "retry"
 
     tool_name = "grep_files"
-    description = "用正则搜索文件内容，返回文件、行号和匹配行；只找文件名时用 glob_files"
+    description = "用正则分页搜索文件内容，默认遵守 .gitignore；结果截断时使用返回的 next_offset"
     params_dict = {
         "pattern": {"type": "string", "minLength": 1, "description": "正则表达式"},
         "path": {"type": "string", "default": "", "description": "搜索目录；省略表示工作区根目录"},
         "glob": {"type": "string", "default": "", "description": "文件过滤模式，例如 *.py；省略表示全部文件"},
+        "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "从 0 开始的匹配结果偏移"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "本页最多返回的匹配数"},
+        "include_ignored": {"type": "boolean", "default": False, "description": "包含被 .gitignore 排除的文件，保护路径仍跳过"},
     }
 
-    def _execute(self, pattern: str, path: str = "", glob: str = "") -> str:
+    def _execute(
+        self, pattern: str, path: str = "", glob: str = "",
+        offset: int = 0, limit: int = 100, include_ignored: bool = False,
+    ) -> str:
         """
         执行
 
         参数:
         - pattern: 匹配模式
-        - path: 路径
-        - glob: 文件匹配模式
+        - path: 搜索目录, 默认工作区根
+        - glob: 文件匹配模式, 默认全部文件
+        - offset: 跳过的匹配行数
+        - limit: 本页最多返回的匹配数
+        - include_ignored: 是否包含被 .gitignore 排除的文件
 
         返回:
-        - str: 执行
+        - str: 匹配行, 有下一页时附上偏移
         """
+        start, error = _parse_integer_argument(offset, "offset", minimum=0, maximum=sys.maxsize)
+        if start is None or error is not None:
+            return error or "错误: offset 无效"
+        page_size, error = _parse_integer_argument(limit, "limit", minimum=1, maximum=500)
+        if page_size is None or error is not None:
+            return error or "错误: limit 无效"
+        next_offset = start + page_size
+        if not isinstance(include_ignored, bool):
+            return "错误: include_ignored 必须是布尔值"
         try:
             root = _tool_root(self)
-            base = _resolve_path(path, root, full_access=_full_access(self)) if path else root
-        except ValueError as e:
+            full_access = _full_access(self)
+            base = _resolve_path(path, root, full_access=full_access) if path else root
+        except (OSError, ValueError) as e:
             return f"错误: {e}"
         try:
             regex = re.compile(pattern)
         except re.error as e:
             return f"错误: 正则无效: {e}"
-        hits: list[str] = []
-        for p in base.rglob(glob or "*"):
-            resolved = _resolve_grep_file(p, root, full_access=_full_access(self))
-            if resolved is None or self._protection_reason(resolved, root) is not None:
-                continue
-            try:
-                text = resolved.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    hits.append(f"{p.relative_to(root) if p.is_relative_to(root) else p}:{lineno}: {line[:200]}")
-                    if len(hits) >= 100:
-                        break
-            if len(hits) >= 100:
-                break
-        if not hits:
+        glob_parts = Path(glob).parts if glob else ()
+        if glob and (not glob_parts or Path(glob).anchor or glob.endswith(("/", os.sep))):
             return "未找到匹配内容"
-        return "\n".join(hits) + ("\n... 结果截断" if len(hits) >= 100 else "")
+        reason = self._protection_reason(base, root)
+        if reason is not None:
+            return f"错误: {reason}"
+        hits: list[str] = []
+        try:
+            for path_entry in self._search_files(base, root, full_access, include_ignored):
+                if glob_parts and not self._matches_glob(path_entry.relative_to(base).parts, glob_parts):
+                    continue
+                resolved = _resolve_grep_file(path_entry, root, full_access=full_access)
+                if resolved is None or self._protection_reason(resolved, root) is not None:
+                    continue
+                try:
+                    with resolved.open(encoding="utf-8", errors="ignore") as stream:
+                        lines = chain.from_iterable(map(str.splitlines, stream))
+                        for lineno, line in enumerate(lines, start=1):
+                            if not regex.search(line):
+                                continue
+                            if start:
+                                start -= 1
+                                continue
+                            if len(hits) == page_size:
+                                return "\n".join(hits) + f"\n... 结果截断, next_offset={next_offset}"
+                            label = path_entry.relative_to(root) if path_entry.is_relative_to(root) else path_entry
+                            hits.append(f"{label}:{lineno}: {line[:200]}")
+                except OSError:
+                    continue
+        except ValueError as e:
+            return f"错误: {e}"
+        return "\n".join(hits) or "未找到匹配内容"
+
+    @staticmethod
+    def _matches_glob(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
+        """
+        按递归 glob 方式从任意目录层级匹配路径, ** 可跨零个或多个层级
+
+        参数:
+        - parts: 文件相对搜索目录的路径片段
+        - pattern: 文件过滤模式的路径片段
+        """
+        positions = set(range(len(parts)))
+        for segment in pattern:
+            if not positions:
+                return False
+            if segment == "**":
+                positions = set(range(min(positions), len(parts) + 1))
+            else:
+                positions = {i + 1 for i in positions if i < len(parts) and fnmatch(parts[i], segment)}
+        return len(parts) in positions
+
+    def _search_files(
+        self, base: Path, root: Path, full_access: bool, include_ignored: bool,
+    ) -> Iterator[Path]:
+        """
+        按目录条目名称顺序遍历, 从工作区根继承 .gitignore 并在下钻前应用保护规则
+
+        参数:
+        - base: 本次搜索的起始目录
+        - root: 当前工具工作区根, 用于继承规则和判断访问范围
+        - full_access: 是否允许显式搜索工作区外目录
+        - include_ignored: 是否跳过 .gitignore 匹配
+        """
+        def extend_rules(directory: Path, rules: tuple[tuple[Path, GitIgnoreSpec], ...]) -> tuple[tuple[Path, GitIgnoreSpec], ...]:
+            """追加本目录的忽略规则, 忽略规则文件本身不能经由链接读取"""
+            source = directory / ".gitignore"
+            if include_ignored or source.is_symlink() or not source.is_file():
+                return rules
+            if self._protection_reason(source, root) is not None:
+                return rules
+            try:
+                with source.open(encoding="utf-8-sig", errors="surrogateescape") as stream:
+                    return (*rules, (directory, GitIgnoreSpec.from_lines(stream)))
+            except (OSError, ValueError) as e:
+                raise ValueError(f"无法读取忽略规则 {source}: {e}") from e
+
+        def is_ignored(candidate: Path, rules: tuple[tuple[Path, GitIgnoreSpec], ...], *, directory: bool) -> bool:
+            """由最深且对候选路径有明确匹配的规则决定是否忽略"""
+            suffix = "/" if directory else ""
+            for origin, spec in reversed(rules):
+                match = spec.check_file(candidate.relative_to(origin).as_posix() + suffix)
+                if match.include is not None:
+                    return match.include
+            return False
+
+        def walk(directory: Path, inherited: tuple[tuple[Path, GitIgnoreSpec], ...]) -> Iterator[Path]:
+            """在当前目录读取规则, 然后按名称顺序递归处理允许访问的条目"""
+            rules = extend_rules(directory, inherited)
+            try:
+                entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+            except OSError:
+                return
+            for entry in entries:
+                try:
+                    resolved = entry.resolve()
+                    if (not full_access and not resolved.is_relative_to(root)) or self._protection_reason(resolved, root):
+                        continue
+                    is_directory = entry.is_dir()
+                except (OSError, RuntimeError):
+                    continue
+                if is_ignored(entry, rules, directory=is_directory):
+                    continue
+                if is_directory:
+                    if resolved == entry and not entry.is_symlink():
+                        yield from walk(entry, rules)
+                else:
+                    yield entry
+
+        rules: tuple[tuple[Path, GitIgnoreSpec], ...] = ()
+        if not include_ignored and base.is_relative_to(root):
+            directory = root
+            for part in base.relative_to(root).parts:
+                rules = extend_rules(directory, rules)
+                directory /= part
+                if is_ignored(directory, rules, directory=True):
+                    return
+        yield from walk(base, rules)
 
 
 class _TodoWriteToolCore(_ToolBase):

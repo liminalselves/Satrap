@@ -99,7 +99,12 @@ class AsyncGlobFilesTool(_GlobFilesToolCore, AsyncTool):
 
 
 class AsyncGrepFilesTool(_GrepFilesToolCore, AsyncTool):
-    async def execute(self, pattern: str, path: str = "", glob: str = "") -> str:
+    """异步会话的分页文本搜索工具"""
+
+    async def execute(
+        self, pattern: str, path: str = "", glob: str = "",
+        offset: int = 0, limit: int = 100, include_ignored: bool = False,
+    ) -> str:
         """
         异步执行共用文件读取或待办操作
 
@@ -107,12 +112,16 @@ class AsyncGrepFilesTool(_GrepFilesToolCore, AsyncTool):
         - pattern: 需要匹配的文件名或文本模式
         - path: 文件路径, 绝对路径或相对工作区路径
         - glob: 文件过滤模式, 默认空字符串表示不额外过滤
+        - offset: 跳过的匹配行数
+        - limit: 本页最多返回的匹配数
+        - include_ignored: 是否包含被 .gitignore 排除的文件
 
         返回:
         - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
         """
         environment = _tool_environment(self)
-        return await run_file_read_in_thread(partial(self._read_in_environment, partial(self._execute, pattern, path, glob), environment))
+        search = partial(self._execute, pattern, path, glob, offset, limit, include_ignored)
+        return await run_file_read_in_thread(partial(self._read_in_environment, search, environment))
 
     def _bind(self, session: AsyncSimpleSession) -> None:
         """
