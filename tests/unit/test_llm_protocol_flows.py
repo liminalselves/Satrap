@@ -1021,6 +1021,47 @@ async def test_tool_schema_rejects_stringified_and_invalid_nested_arguments(asyn
             assert result["ok"] and executed == [sent]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_tool_schema_validates_decimal_multiple_of_exactly(asynchronous: bool) -> None:
+    """金额按十进制整除校验, 同步和异步入口保留传入业务工具的数值"""
+    schema = {"payment": {"type": "object", "properties": {
+        "amount": {"type": "number", "multipleOf": 0.01},
+    }}}
+    executed: list[float] = []
+
+    class PaymentTool(_tool_calling_Tool):
+        """同步记录进入业务层的原始金额"""
+
+        def execute(self, payment: dict[str, float]) -> str:
+            executed.append(payment["amount"])
+            return "ok"
+
+    class AsyncPaymentTool(AsyncTool):
+        """异步记录进入业务层的原始金额"""
+
+        async def execute(self, payment: dict[str, float]) -> str:
+            executed.append(payment["amount"])
+            return "ok"
+
+    if asynchronous:
+        async_manager = AsyncToolsManager()
+        async_manager.register_tool(AsyncPaymentTool("payment", "提交金额", schema))
+    else:
+        sync_manager = _tool_calling_ToolsManager()
+        sync_manager.register_tool(PaymentTool("payment", "提交金额", schema))
+    amounts = [0.30, 0.29, -0.29, 2, 0.291, 0.30000000000000004]
+    for index, amount in enumerate(amounts):
+        params = {"payment": {"amount": amount}}
+        result = (await async_manager.execute_tool("payment", params) if asynchronous
+                  else sync_manager.execute_tool("payment", params))
+        if index < 4:
+            assert result == "ok"
+        else:
+            assert result["error_type"] == "invalid_arguments"
+            assert "$.payment.amount" in result["error"]
+    assert executed == amounts[:4]
+
+
 def test_invalid_tool_schema_is_isolated_without_exposing_arguments(monkeypatch) -> None:
     """工具声明损坏时返回明确失败, 诊断保留异常类型且隐藏参数值"""
     from satrap.core.utils.TCBuilder.manager_base import logger as tool_logger

@@ -5,7 +5,14 @@
 实际执行核验当前请求的权限和可用性, 并按工具声明校验参数
 """
 
-from jsonschema.validators import validator_for
+from collections.abc import Iterator
+from fractions import Fraction
+from functools import cache
+from math import isfinite
+
+from jsonschema.exceptions import ValidationError
+from jsonschema.protocols import Validator
+from jsonschema.validators import extend, validator_for
 from referencing import Registry
 from jsonschema import Draft202012Validator
 from typing import Dict, Any, Callable, Generic, TypeVar, cast
@@ -22,6 +29,48 @@ from satrap.core.log import logger
 _ToolT = TypeVar("_ToolT", Tool, AsyncTool)
 _SCHEMA_REGISTRY = Registry()
 """解析 Schema 中的本地引用, 执行工具时不从远程获取 Schema"""
+
+
+@cache
+def _exact_multiple_validator(base: type[Validator]) -> type[Validator]:
+    """
+    扩展所选方言的 multipleOf 校验, 按 JSON 数值的十进制表示整除
+
+    参数:
+    - base: 工具 Schema 选定的校验器类
+
+    返回:
+    - 按原方言校验且使用精确整除的小数校验器
+    """
+    native = base.VALIDATORS.get("multipleOf")
+    if native is None:
+        return base
+
+    def multiple_of(validator: Validator, divisor: Any, value: Any, schema: Any) -> Iterator[ValidationError]:
+        """
+        检查小数或整数是否满足 multipleOf, 保留校验器的原始类型规则
+
+        参数:
+        - validator: 当前 JSON Schema 校验器
+        - divisor: Schema 声明的正除数
+        - value: 待检查的原始参数
+        - schema: 声明当前约束的 Schema
+
+        返回:
+        - 小数无法整除时产生校验问题, 其他情况沿用原校验器
+        """
+        if not validator.is_type(value, "number"):
+            return
+        if (isinstance(value, (int, float)) and isinstance(divisor, (int, float))
+                and (isinstance(value, float) or isinstance(divisor, float))):
+            if isinstance(value, float) and not isfinite(value):
+                yield ValidationError("multipleOf 要求有限数值")
+            elif Fraction(str(value)) % Fraction(str(divisor)):
+                yield ValidationError("数值无法被 multipleOf 整除")
+            return
+        yield from native(validator, divisor, value, schema)
+
+    return extend(base, {"multipleOf": multiple_of})
 
 
 class _ToolsRegistry(Generic[_ToolT]):
@@ -268,7 +317,8 @@ class _ToolsRegistry(Generic[_ToolT]):
             schema = tool.get_tool_defined().get("function", {}).get("parameters")
             if schema is None:
                 return None
-            validator = validator_for(schema, default=Draft202012Validator)(schema, registry=_SCHEMA_REGISTRY)
+            base = validator_for(schema, default=Draft202012Validator)
+            validator = _exact_multiple_validator(base)(schema, registry=_SCHEMA_REGISTRY)
             error = next(validator.iter_errors(arguments), None)
         except Exception as error:
             stack = "".join(traceback.format_tb(error.__traceback__))
