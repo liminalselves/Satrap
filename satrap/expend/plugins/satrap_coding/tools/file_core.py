@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from threading import Lock
 from pathlib import Path
 from typing import Any
 import os
@@ -238,7 +239,10 @@ class _TodoWriteToolCore(_ToolBase):
     description = "管理多步任务清单：add 添加，done 完成，list 查看，clear 清空"
     params_dict = {
         "operation": {"type": "string", "enum": ["add", "done", "list", "clear"], "description": "要执行的操作"},
-        "item": {"type": "string", "description": "任务内容；operation=add 时填写"},
+        "item": {
+            "anyOf": [{"type": "string"}, {"type": "array", "minItems": 1, "items": {"type": "string"}}],
+            "description": "operation=add 时填写单条非空任务文本, 或按添加顺序填写非空任务文本数组",
+        },
         "index": {"type": "integer", "minimum": 1, "description": "任务序号，从 1 开始；operation=done 时填写"},
     }
 
@@ -247,51 +251,58 @@ class _TodoWriteToolCore(_ToolBase):
         初始化 TodoWriteTool
 
         参数:
-        - todos: 待办事项列表
+        - todos: 当前会话的清单状态, items 保存有序任务条目
         """
         super().__init__()
         self.todos = todos
+        self._lock = Lock()
+        """串行化同一工具的清单操作, 使批量追加和返回序号始终一致"""
 
-    def _execute(self, operation: str, item: str = "", index: int = 0) -> str:
+    def _execute(self, operation: str, item: str | list[str] = "", index: int = 0) -> str:
         """
-        执行
+        执行会话内任务清单操作
 
         参数:
-        - operation: 操作信息
-        - item: 条目
-        - index: 索引
+        - operation: 清单操作, 支持 add, done, list, clear
+        - item: add 使用的单条文本或非空文本数组, 按输入顺序追加, 默认空字符串
+        - index: done 使用的任务序号, 从 1 开始, 默认 0 表示未提供
 
         返回:
-        - str: 执行
+        - 操作结果或参数错误说明, 批量添加成功时逐行返回任务序号和内容
         """
         op = (operation or "").strip().lower()
-        items = self.todos["items"]
-        if op == "add":
-            text = item.strip()
-            if not text:
-                return "用法: todo_write operation=add item=<任务内容>"
-            items.append({"text": text, "done": False})
-            return f"任务已添加 ({len(items)}): {text}"
-        if op == "done":
-            parsed_index, error = _parse_integer_argument(
-                index,
-                "index",
-                minimum=1,
-                maximum=max(1, len(items)),
-            )
-            if error is not None or parsed_index is None or parsed_index > len(items):
-                return f"任务序号无效: {index} (共 {len(items)} 项)"
-            items[parsed_index - 1]["done"] = True
-            return f"任务 {parsed_index} 已完成: {items[parsed_index - 1]['text']}"
-        if op == "list":
-            if not items:
-                return "任务清单为空"
-            return "\n".join(
-                f"{i}. [{'x' if t['done'] else ' '}] {t['text']}"
-                for i, t in enumerate(items, 1)
-            )
-        if op == "clear":
-            count = len(items)
-            items.clear()
-            return f"任务清单已清空 ({count} 项)"
+        with self._lock:
+            items = self.todos["items"]
+            if op == "add":
+                entries = [item] if isinstance(item, str) else item
+                if not isinstance(entries, list) or not entries or any(
+                    not isinstance(text, str) or not text.strip() for text in entries
+                ):
+                    return "用法: todo_write operation=add item=<非空任务文本或非空任务文本数组>"
+                added = [{"text": text.strip(), "done": False} for text in entries]
+                first = len(items) + 1
+                items.extend(added)
+                return "\n".join(f"任务已添加 ({number}): {entry['text']}" for number, entry in enumerate(added, first))
+            if op == "done":
+                parsed_index, error = _parse_integer_argument(
+                    index,
+                    "index",
+                    minimum=1,
+                    maximum=max(1, len(items)),
+                )
+                if error is not None or parsed_index is None or parsed_index > len(items):
+                    return f"任务序号无效: {index} (共 {len(items)} 项)"
+                items[parsed_index - 1]["done"] = True
+                return f"任务 {parsed_index} 已完成: {items[parsed_index - 1]['text']}"
+            if op == "list":
+                if not items:
+                    return "任务清单为空"
+                return "\n".join(
+                    f"{i}. [{'x' if t['done'] else ' '}] {t['text']}"
+                    for i, t in enumerate(items, 1)
+                )
+            if op == "clear":
+                count = len(items)
+                items.clear()
+                return f"任务清单已清空 ({count} 项)"
         return "用法: todo_write operation=add|done|list|clear (add 需 item, done 需 index)"

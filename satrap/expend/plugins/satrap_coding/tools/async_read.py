@@ -125,17 +125,19 @@ class AsyncGrepFilesTool(_GrepFilesToolCore, AsyncTool):
 
 
 class AsyncTodoWriteTool(_TodoWriteToolCore, AsyncTool):
-    async def execute(self, operation: str, item: str = "", index: int = 0) -> str:
+    """异步会话的任务清单工具"""
+
+    async def execute(self, operation: str, item: str | list[str] = "", index: int = 0) -> str:
         """
-        异步执行共用文件读取或待办操作
+        异步执行任务清单操作
 
         参数:
         - operation: 待办操作, 支持 add, done, list, clear
-        - item: 待办内容, 默认空字符串, add 时必填
+        - item: add 使用的单条文本或非空文本数组, 按输入顺序追加, 默认空字符串
         - index: 待办序号, 从 1 开始, 默认 0, done 时必填
 
         返回:
-        - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
+        - 操作结果或参数错误说明, 批量添加成功时逐行返回任务序号和内容
         """
         return self._execute(operation, item, index)
         # 当前仅修改内存待办, 无阻塞 I/O, 保持事件循环内执行

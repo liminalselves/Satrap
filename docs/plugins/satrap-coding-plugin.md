@@ -39,7 +39,7 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | 文件 | read_file / write_file / edit_file / search_replace / list_dir / glob_files / grep_files | 工作区内操作, 外部单文件读取与写类按下表审批 |
 | 询问 | ask_user | 获取缺失信息, 建议提供 2-3 个推荐选项, 未配置输入通道时返回占位说明 |
 | 执行 | shell | 本机 Windows PowerShell/cmd 或 POSIX bash/sh, 默认按系统选择, 按三档模式审批, 计划模式禁用 |
-| 任务 | todo_write | 会话级任务清单: add / done / list / clear |
+| 任务 | todo_write | 会话级任务清单, `add` 接受单条文本或按顺序追加 `item` 中的文本数组, 另支持 `done`、`list`、`clear` |
 | 子代理 | subagent | 独立上下文, 继承主会话工具与审批策略 |
 | 命令 | /goal /plan | 目标与计划模式的用户侧接口 |
 | 技能 | goal / plan | 同命令的面向 Agent 的技能指令 |

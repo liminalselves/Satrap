@@ -767,6 +767,32 @@ async def _make_async_session(tmp_path: Any) -> AsyncSimpleSession:
 async def _async_tools(session: AsyncSimpleSession) -> dict[str, Any]:
     return {t.get_tool_name(): t for t in session.tools_manager.tools.values()}
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_todo_write_appends_batches_in_order(tmp_path: Path, asynchronous: bool) -> None:
+    """真实工具管理器接受单条及批量文本, 拒绝无效批次且不留下部分条目"""
+    if asynchronous:
+        async_session = await _make_async_session(tmp_path)
+    else:
+        sync_session = _make_session(tmp_path)
+        _install_tools(sync_session)
+
+    async def call(**arguments: Any) -> Any:
+        """用当前会话的工具管理器执行待办调用"""
+        if asynchronous:
+            return await async_session.tools_manager.execute_tool("todo_write", arguments)
+        return sync_session.tools_manager.execute_tool("todo_write", arguments)
+
+    assert await call(operation="add", item="第一条") == "任务已添加 (1): 第一条"
+    assert await call(operation="add", item=[" 第二条 ", "第三条"]) == (
+        "任务已添加 (2): 第二条\n任务已添加 (3): 第三条"
+    )
+    assert await call(operation="done", index=2) == "任务 2 已完成: 第二条"
+    assert (await call(operation="add", item=[]))["error_type"] == "invalid_arguments"
+    assert (await call(operation="add", item=["第四条", 5]))["error_type"] == "invalid_arguments"
+    assert "用法" in await call(operation="add", item=["第四条", " "])
+    assert await call(operation="list") == "1. [ ] 第一条\n2. [x] 第二条\n3. [ ] 第三条"
+
+
 @pytest.mark.asyncio
 async def test_async_file_tools(tmp_path: Any, workspace: Any):
     """异步文件工具: 读写/编辑/列表/glob/grep 主路径"""

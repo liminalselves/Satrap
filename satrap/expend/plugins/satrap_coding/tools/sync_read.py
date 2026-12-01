@@ -110,6 +110,18 @@ class GrepFilesTool(_GrepFilesToolCore, Tool):
 
 
 class TodoWriteTool(_TodoWriteToolCore, Tool):
-    def execute(self, operation: str, item: str = "", index: int = 0) -> str:
-        """执行共用文件或待办业务"""
+    """同步会话的任务清单工具"""
+
+    def execute(self, operation: str, item: str | list[str] = "", index: int = 0) -> str:
+        """
+        同步执行任务清单操作
+
+        参数:
+        - operation: 清单操作, 支持 add, done, list, clear
+        - item: add 使用的单条文本或非空文本数组, 按输入顺序追加, 默认空字符串
+        - index: done 使用的任务序号, 从 1 开始, 默认 0 表示未提供
+
+        返回:
+        - 操作结果或参数错误说明, 批量添加成功时逐行返回任务序号和内容
+        """
         return self._execute(operation, item, index)
