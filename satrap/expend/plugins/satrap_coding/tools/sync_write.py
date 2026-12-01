@@ -39,7 +39,7 @@ class _SyncFileWriter(_FileWriteCore, Tool):
             )
             if not allowed:
                 return message
-        return change.commit(check)
+        return self._commit_file(change, check)
 
 
 class WriteFileTool(_WriteFileCore, _SyncFileWriter):
@@ -107,4 +107,4 @@ class ApplyPatchTool(_ApplyPatchCore, Tool):
             )
             if not allowed:
                 return message
-        return batch.commit()
+        return self._commit_batch(batch)

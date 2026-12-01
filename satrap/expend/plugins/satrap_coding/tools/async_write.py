@@ -61,7 +61,7 @@ class _AsyncFileWriter(_FileWriteCore, AsyncTool):
             )
             if not allowed:
                 return message
-        return await _commit_async(partial(change.commit, check))
+        return await _commit_async(partial(self._commit_file, change, check))
 
 
 class AsyncWriteFileTool(_WriteFileCore, _AsyncFileWriter):
@@ -130,4 +130,4 @@ class AsyncApplyPatchTool(_ApplyPatchCore, AsyncTool):
             )
             if not allowed:
                 return message
-        return await _commit_async(batch.commit)
+        return await _commit_async(partial(self._commit_batch, batch))

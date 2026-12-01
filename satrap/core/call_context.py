@@ -47,6 +47,10 @@ class _ToolScope:
     workflow: object
     messages: tuple[dict[str, object], ...]
     parent: _ToolScope | None
+    task_id: str | None
+    """最外层工具工作流的任务 ID, 供嵌套子代理归属文件变更"""
+    delegated: bool
+    """当前工作流是否在另一个工作流的工具调用内运行"""
     active: bool = True
 
 
@@ -62,6 +66,19 @@ def current_tool_workflow() -> object | None:
     """
     scope = _TOOL_WORKFLOW.get()
     return scope.workflow if scope is not None and scope.active else None
+
+
+def current_tool_task() -> tuple[str, bool] | None:
+    """
+    获取当前工具调用所属的任务
+
+    返回:
+    - (主任务 ID, 是否由子代理执行); 无有效任务时返回 None
+    """
+    scope = _TOOL_WORKFLOW.get()
+    if scope is None or not scope.active or scope.task_id is None:
+        return None
+    return scope.task_id, scope.delegated
 
 
 def current_tool_messages(workflow: object) -> list[dict[str, object]]:
@@ -83,20 +100,28 @@ def current_tool_messages(workflow: object) -> list[dict[str, object]]:
 
 
 @contextmanager
-def bind_tool_workflow(workflow: object, messages: Sequence[Mapping[str, object]] = ()) -> Iterator[None]:
+def bind_tool_workflow(
+    workflow: object, messages: Sequence[Mapping[str, object]] = (), *, task_id: str | None = None,
+) -> Iterator[None]:
     """
     在工具调用边界绑定执行者, 嵌套子 Agent 结束后恢复主工作流
 
     参数:
     - workflow: 实际调用工具的工作流
     - messages: 本轮待提交消息, 默认空序列; 仅冻结可见角色, 正文和工具证据
+    - task_id: 执行引擎提供的本轮 ID, 嵌套调用继承仍有效的主任务 ID
 
     返回:
     - 工具执行上下文
     """
     visible = tuple({key: copy.deepcopy(row[key]) for key in ("role", "content", "tool_calls", "tool_call_id", "name")
                      if key in row} for row in messages)
-    scope = _ToolScope(workflow, visible, _TOOL_WORKFLOW.get())
+    parent = _TOOL_WORKFLOW.get()
+    delegated = False
+    if parent is not None and parent.active and parent.task_id is not None:
+        task_id = parent.task_id
+        delegated = parent.delegated or parent.workflow is not workflow
+    scope = _ToolScope(workflow, visible, parent, task_id, delegated)
     token = _TOOL_WORKFLOW.set(scope)
     try:
         yield

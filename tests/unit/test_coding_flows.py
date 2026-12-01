@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 from satrap.core.plugin_interop.environment import bind_environment, environment_snapshot
 from satrap.core.type.approval import ApprovalRequest, ApprovalResult
 
@@ -1493,6 +1494,120 @@ async def test_real_subagent_inherits_mode_and_supplies_its_own_evidence(tmp_pat
     assert (await value if asynchronous else value) == "主任务结束"
     assert "approval_required" in str(results[-1])
     assert (workspace / "child.txt").read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_task_workspace_diff_tracks_real_main_and_worker_writes(tmp_path, workspace, monkeypatch, asynchronous):
+    """真实的主代理和执行子代理共用任务 ID, 不纳入外部文件或其他轮次"""
+    from satrap.expend.plugins.satrap_coding.state import get_plugin_state
+
+    session = await _make_async_session(tmp_path) if asynchronous else _make_session(tmp_path)
+    tools = await _async_tools(session) if asynchronous else _install_tools(session)
+    get_plugin_state(session)["engine"].set_mode("full-access", persist=False)
+    (workspace / "external.txt").write_text("外部写入", encoding="utf-8")
+    queries: list[dict[str, Any]] = []
+    writes: list[dict[str, Any]] = []
+    replies = iter([
+        ("write_file", {"path": "main.txt", "content": "main"}),
+        ("subagent", {"role": "worker", "task": "写入子任务文件", "tools": ["write_file"]}),
+        ("write_file", {"path": "child.txt", "content": "child"}),
+        None,
+        ("workspace_diff", {"scope": "task"}),
+        None,
+        ("workspace_diff", {"scope": "task"}),
+        None,
+    ])
+    calls = 0
+
+    def call(messages, **kwargs):
+        """模拟主轮、嵌套执行和另一个新轮次, 捕获工具的真实回执"""
+        nonlocal calls
+        calls += 1
+        if calls in (2, 4):
+            writes.append(json.loads(messages[-1]["content"]))
+        if calls in (6, 8):
+            queries.append(json.loads(messages[-1]["content"]))
+        step = next(replies)
+        if step is None:
+            return LLMCallResponse(type="answer", content="结束")
+        name, arguments = step
+        return LLMCallResponse(type="tools_call", content="", tool_calls=[
+            {"name": name, "id": f"step-{calls}", "arguments": arguments},
+        ])
+
+    async def async_call(messages, **kwargs):
+        """将同一脚本用于异步工具工作流"""
+        return call(messages, **kwargs)
+
+    monkeypatch.setattr(session.llm, "call", async_call if asynchronous else call)
+    for message in ("开始任务", "另一个任务"):
+        result = session.run(message)
+        assert (await result if asynchronous else result) == "结束"
+    first, second = queries
+    assert first["scope"] == second["scope"] == "task"
+    assert first["task_id"] == writes[0]["task_id"] == writes[1]["task_id"]
+    assert second["task_id"] != first["task_id"] and second["changes"] == []
+    assert [(row["path"], row["actor"], row["after_sha256"]) for row in first["changes"]] == [
+        ("main.txt", "main", sha256(b"main").hexdigest()),
+        ("child.txt", "subagent", sha256(b"child").hexdigest()),
+    ]
+    result = tools["workspace_diff"].execute(scope="task", task_id=first["task_id"], path="child.txt")
+    history = json.loads(await result if asynchronous else result)
+    assert history["changes"] == [first["changes"][1]]
+    assert not (workspace / ".git").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_recovered_turn_reuses_task_file_changes_without_replaying_write(tmp_path, workspace, monkeypatch, asynchronous):
+    """恢复后的查询沿用原执行 ID, 已完成的写步骤只记录一次"""
+    model = _FakeAsyncLLM() if asynchronous else _FakeLLM()
+    kind = AsyncSimpleSession if asynchronous else SimpleSession
+    session = kind("recover-changes", model, db_path=str(tmp_path / "recovery.db"), recoverable=True)
+    if isinstance(session, AsyncSimpleSession):
+        await session.initialize()
+    for tool in get_tools(session, {"workspace_root": str(workspace), "sandbox_root": str(workspace)}):
+        session.add_tool(tool)
+    replies = iter([
+        ("write_file", {"path": "first.txt", "content": "first"}),
+        RuntimeError("临时模型失败"),
+        ("workspace_diff", {"scope": "task"}),
+        None,
+    ])
+    observed: list[dict[str, Any]] = []
+
+    def call(messages, **kwargs):
+        """写入后让模型暂时失败, 恢复后查询持久任务清单"""
+        response = next(replies)
+        if isinstance(response, Exception):
+            raise response
+        if response is None:
+            observed.append(json.loads(messages[-1]["content"]))
+            return LLMCallResponse(type="answer", content="已恢复")
+        name, arguments = response
+        return LLMCallResponse(type="tools_call", content="", tool_calls=[
+            {"name": name, "id": name, "arguments": arguments},
+        ])
+
+    async def async_call(messages, **kwargs):
+        """让异步会话复用同一故障脚本"""
+        return call(messages, **kwargs)
+
+    monkeypatch.setattr(model, "call", async_call if asynchronous else call)
+    with pytest.raises(RuntimeError, match="临时模型失败"):
+        if isinstance(session, AsyncSimpleSession):
+            await session.run("开始")
+        else:
+            session.run("开始")
+    if isinstance(session, AsyncSimpleSession):
+        task_id = (await session.list_runs())[0]["id"]
+        assert await session.resume_run(task_id) == "已恢复"
+    else:
+        task_id = session.list_runs()[0]["id"]
+        assert session.resume_run(task_id) == "已恢复"
+    assert observed[0]["task_id"] == task_id
+    assert [row["path"] for row in observed[0]["changes"]] == ["first.txt"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

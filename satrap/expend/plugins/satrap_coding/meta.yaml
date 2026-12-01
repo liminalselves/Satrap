@@ -65,7 +65,7 @@ tools:
   list_dir: 列出工作区内目录内容
   glob_files: 按 glob 模式递归搜索文件
   grep_files: 在指定目录内按正则分页搜索文件内容, 默认遵守 .gitignore
-  workspace_diff: 只读查看 Git 工作区相对 HEAD 的变更, 或查看单个文件的补丁
+  workspace_diff: 只读查看 Git 工作区变更, 或按任务查看主 Agent 和子 Agent 实际发布的文件操作
 skills:
   goal: "持续目标: 设置后每轮推进直至完成, 与 /goal 命令搭配"
   plan: "计划模式: 只读分析和规划, 禁止修改文件和运行本机命令, 使用 /plan 切换"

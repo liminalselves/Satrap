@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from codecs import BOM_UTF8
+from dataclasses import replace
 from errno import EXDEV
 from pathlib import Path
 from threading import Barrier, Event
@@ -19,12 +20,14 @@ import pytest
 
 from satrap.core.APICall.LLMCall import AsyncLLM, LLM
 from satrap.core.call_context import bind_tool_workflow
+from satrap.core.plugin_interop.environment import bind_environment, environment_snapshot
 from satrap.core.type.approval import ApprovalResult
 from satrap.edictum import AsyncSimpleSession, SimpleSession
 from satrap.expend.plugins.satrap_coding.state import reset_plugin_state
 from satrap.expend.plugins.satrap_coding.tools import get_tools
 from satrap.expend.plugins.satrap_coding.tools import file_io
 from satrap.expend.plugins.satrap_coding.tools.file_snapshot import path_key
+from satrap.expend.plugins.satrap_coding.tools.task_changes import TaskChangeStore
 
 
 async def _session(workspace: Path, asynchronous: bool, name: str, *, sandbox: bool = True):
@@ -55,6 +58,88 @@ async def _read(tools, path: Path, **pagination) -> str:
 async def _patch_entry(tools, path: Path, *replacements: dict[str, object]) -> dict[str, object]:
     """用实际已读版本生成 path 对应的批量编辑项, replacements 保持输入顺序"""
     return {"path": str(path), "read_version": await _read(tools, path), "replacements": list(replacements)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_task_changes_keep_exact_receipts_and_isolate_session_and_workspace(tmp_path, asynchronous, monkeypatch):
+    """任务清单仅记录成功发布的变更, 支持筛选移动路径和按页读取"""
+    from importlib import import_module
+
+    diff_module = import_module("satrap.expend.plugins.satrap_coding.tools.workspace_diff")
+    monkeypatch.setattr(diff_module, "_SUMMARY_LIMIT", 2)
+    session, tools = await _session(tmp_path, asynchronous, "tracked")
+    other = SimpleSession("different", MagicMock(spec=LLM), db_path=str(tmp_path / "different.db"))
+    other_tools = {tool.tool_name: tool for tool in get_tools(other, {
+        "workspace_root": str(tmp_path), "data_root": str(tmp_path / "tracked-data"),
+    })}
+    task_id = "a" * 32
+    original, moved, removed = (tmp_path / name for name in ("file.txt", "moved.txt", "removed.txt"))
+    removed.write_bytes(b"remove")
+
+    async def view(active=tools, **kwargs):
+        """调用指定会话中的任务清单视图"""
+        return json.loads(await _execute(active, "workspace_diff", scope="task", **kwargs))
+
+    try:
+        with bind_tool_workflow(SimpleNamespace(), task_id=task_id):
+            created = await _execute(tools, "write_file", path=str(original), content="before")
+            assert created["task_id"] == task_id
+            version = await _read(tools, original)
+            noop = await _execute(tools, "edit_file", path=str(original), read_version=version, old="before", new="before")
+            assert noop["ok"] and not noop["changed"], noop
+            rejected = await _execute(tools, "edit_file", path=str(original), read_version=version, old="missing", new="after")
+            assert not rejected["ok"]
+            assert (await _execute(tools, "edit_file", path=str(original), read_version=version,
+                                   old="before", new="after"))["ok"]
+            batch = await _execute(tools, "apply_patch", files=[
+                {"path": str(original), "read_version": await _read(tools, original), "new_path": str(moved)},
+                {"path": str(removed), "read_version": await _read(tools, removed), "delete": True},
+            ])
+            assert batch["task_id"] == task_id
+            assert (await view())["task_id"] == task_id
+        (tmp_path / "external.txt").write_bytes(b"external")
+        moved.write_bytes(b"outside overwrite")
+        first = await view(task_id=task_id)
+        second = await view(task_id=task_id, offset=first["next_offset"])
+        changes = first["changes"] + second["changes"]
+        old, new = (hashlib.sha256(text).hexdigest() for text in (b"before", b"after"))
+        assert [(row["operation"], row["path"], row["before_sha256"], row["after_sha256"]) for row in changes] == [
+            ("create", "file.txt", None, old),
+            ("modify", "file.txt", old, new),
+            ("move", "file.txt", new, new),
+            ("delete", "removed.txt", hashlib.sha256(b"remove").hexdigest(), None),
+        ]
+        assert second["next_offset"] is None
+        assert (await view(task_id=task_id, path="moved.txt"))["changes"] == [changes[2]]
+        assert (await view(task_id=task_id, path="file.txt", offset=2))["changes"] == [changes[2]]
+        assert (await view(other_tools, task_id=task_id))["changes"] == []
+        workspace = tmp_path / "another-workspace"
+        workspace.mkdir()
+        bind_environment(session, replace(environment_snapshot(session), workspace_root=workspace))
+        assert (await view(task_id=task_id))["changes"] == []
+    finally:
+        reset_plugin_state(other)
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+async def test_task_journal_failure_does_not_turn_a_published_write_into_a_retry(tmp_path, monkeypatch):
+    """记录失败时保留真正的文件提交成功结果, 明确提示清单未记录"""
+    session, tools = await _session(tmp_path, True, "tracking-unavailable")
+
+    def fail_record(self, workspace, task_id, changes):
+        """模拟会话持久化目录写入失败"""
+        raise OSError("模拟清单存储失败")
+
+    monkeypatch.setattr(TaskChangeStore, "append", fail_record)
+    try:
+        with bind_tool_workflow(object(), task_id="b" * 32):
+            result = await _execute(tools, "write_file", path="file.txt", content="已发布")
+        assert result["ok"] and result["task_changes_recorded"] is False
+        assert (tmp_path / "file.txt").read_text(encoding="utf-8") == "已发布"
+    finally:
+        reset_plugin_state(session)
 
 
 @pytest.mark.asyncio

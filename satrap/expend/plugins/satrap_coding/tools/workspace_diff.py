@@ -1,7 +1,7 @@
 """
-只读的 Git 工作区变更查询
+只读的工作区和任务变更查询
 
-使用固定参数调用 Git, 并限制可返回的路径和补丁范围
+工作区视图使用固定参数调用 Git, 任务视图查询本插件记录的实际发布回执
 """
 from __future__ import annotations
 
@@ -11,14 +11,19 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryFile
 
+from satrap.core.call_context import current_tool_task
 from satrap.core.file_access.reads import run_file_read_in_thread
 from satrap.core.utils.proc_env import sanitized_child_env
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.edictum import AsyncSimpleSession, SimpleSession
+from .approval import _parse_integer_argument
+from .file_snapshot import path_key
 from .paths import _FileProtectionMixin, _resolve_path, _tool_environment, _tool_root
+from .task_changes import TaskChangeStore
 
 _SUMMARY_LIMIT = 500
 """变更和未跟踪路径各自最多返回的条数"""
@@ -31,17 +36,43 @@ _DIFF_OPTIONS = (
 
 
 class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
-    """按 Git HEAD 查询整个工作区的变更或单文件补丁"""
+    """查询 Git 工作区或当前会话中的任务变更"""
 
     tool_name = "workspace_diff"
-    description = "查看当前 Git 工作区相对 HEAD 的变更和未跟踪文件名；传 path 查看单文件补丁"
+    description = "默认查看 Git 工作区相对 HEAD 的变更；scope=task 查询任务实际发布的文件操作及版本"
     params_dict = {
-        "path": {"type": "string", "default": "", "description": "单个文件的工作区内路径；省略时返回工作区摘要"},
+        "path": {"type": "string", "default": "", "description": "工作区内的单文件路径，用于查看补丁或筛选任务记录"},
+        "scope": {"type": "string", "enum": ["workspace", "task"], "default": "workspace", "description": "共享工作区或单个任务"},
+        "task_id": {"type": "string", "default": "", "description": "scope=task 时可传本会话已知的任务 ID，默认当前任务"},
+        "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "scope=task 的起始记录偏移，使用 next_offset 接续"},
     }
     recovery_policy = "retry"
 
-    def _execute(self, path: str = "") -> str:
-        """返回共享工作区相对 HEAD 的摘要或 path 指定的单文件补丁"""
+    def __init__(self, *, task_changes: TaskChangeStore | None = None) -> None:
+        """
+        初始化工作区和任务变更查询工具
+
+        参数:
+        - task_changes: 本会话的任务清单存储, 独立工具可省略
+        """
+        super().__init__()
+        self._task_changes = task_changes
+
+    def _execute(self, path: str = "", scope: str = "workspace", task_id: str = "", offset: int = 0) -> str:
+        """
+        查询共享工作区或任务范围内的变更
+
+        参数:
+        - path: 可选的工作区内单个文件路径
+        - scope: workspace 查询 Git, task 查询实际发布的工具变更
+        - task_id: 可选的本会话任务 ID, 未提供时使用当前任务
+        - offset: 任务视图起始记录偏移, 从 0 开始
+
+        返回:
+        - JSON 变更摘要或可读错误
+        """
+        if scope not in ("workspace", "task") or (scope == "workspace" and (task_id or offset)):
+            return "错误: scope 必须是 workspace 或 task, task_id 和 offset 仅用于 task"
         root = _tool_root(self)
         try:
             selected = None
@@ -54,6 +85,9 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
                 if not self._visible_path(candidate, root):
                     return "错误: 文件位于受保护路径"
                 selected = candidate.relative_to(root).as_posix()
+
+            if scope == "task":
+                return self._task_diff(root, selected, task_id, offset)
 
             executable = self._git_executable()
             if executable is None:
@@ -121,6 +155,43 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
         except (OSError, RuntimeError, ValueError) as error:
             return f"错误: 无法查看工作区变更: {error}"
 
+    def _task_diff(self, root: Path, path: str | None, task_id: str, offset: int) -> str:
+        """
+        从本会话的持久清单中返回属于任务的历史记录
+
+        参数:
+        - root: 当前工作区根, 用于隔离记录和核验可见路径
+        - path: 选填的文件路径, 可匹配移动前或移动后的路径
+        - task_id: 选填的本会话历史任务 ID
+        - offset: 从 0 开始的记录偏移
+
+        返回:
+        - JSON 变更记录页, 不从当前文件内容推断归属
+        """
+        task = current_tool_task()
+        task_id = task_id or (task[0] if task is not None else "")
+        if self._task_changes is None or not task_id:
+            return "错误: 没有可查询的任务, 请提供本会话的 task_id"
+        start, error = _parse_integer_argument(offset, "offset", minimum=0, maximum=sys.maxsize)
+        if start is None or error is not None:
+            return error or "错误: offset 无效"
+        rows = self._task_changes.read(root, task_id)
+        selected = path_key(Path(path)) if path is not None else None
+        changes = []
+        for row in rows:
+            names = [Path(name) for name in (row["path"], row["new_path"]) if isinstance(name, str)]
+            if selected is not None and not any(path_key(name) == selected for name in names):
+                continue
+            if any(not name.parts or name.anchor or ".." in name.parts
+                   or not self._visible_path(root / name, root) for name in names):
+                continue
+            changes.append(row)
+        end = start + _SUMMARY_LIMIT
+        return json.dumps({
+            "scope": "task", "task_id": task_id,
+            "changes": changes[start:end], "next_offset": end if end < len(changes) else None,
+        }, ensure_ascii=False).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
     def _visible_path(self, path: Path, root: Path) -> bool:
         """只返回工作区内且符合文件保护策略的路径, 包括已删除的文件"""
         try:
@@ -172,15 +243,38 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
 class WorkspaceDiffTool(_WorkspaceDiffToolCore, Tool):
     """同步会话的只读工作区变更工具"""
 
-    def execute(self, path: str = "") -> str:
-        """同步查询工作区摘要或 path 指定的单文件补丁"""
-        return self._read_in_environment(partial(self._execute, path))
+    def execute(self, path: str = "", scope: str = "workspace", task_id: str = "", offset: int = 0) -> str:
+        """
+        同步查询工作区或任务的变更
+
+        参数:
+        - path: 可选的单文件路径
+        - scope: 默认 workspace, 可选 task 查看任务清单
+        - task_id: 任务视图的可选历史任务标识, 默认当前任务
+        - offset: 任务记录偏移, 默认 0
+
+        返回:
+        - 当前视图的 JSON 或查询失败说明
+        """
+        return self._read_in_environment(partial(self._execute, path, scope, task_id, offset))
 
 
 class AsyncWorkspaceDiffTool(_WorkspaceDiffToolCore, AsyncTool):
     """异步会话的只读工作区变更工具"""
 
-    async def execute(self, path: str = "") -> str:
-        """异步查询工作区摘要或 path 指定的单文件补丁"""
+    async def execute(self, path: str = "", scope: str = "workspace", task_id: str = "", offset: int = 0) -> str:
+        """
+        异步查询工作区或任务的变更
+
+        参数:
+        - path: 可选的单文件路径
+        - scope: 默认 workspace, 可选 task 查看任务清单
+        - task_id: 任务视图的可选历史任务标识, 默认当前任务
+        - offset: 任务记录偏移, 默认 0
+
+        返回:
+        - 当前视图的 JSON 或查询失败说明
+        """
         environment = _tool_environment(self)
-        return await run_file_read_in_thread(partial(self._read_in_environment, partial(self._execute, path), environment))
+        read = partial(self._execute, path, scope, task_id, offset)
+        return await run_file_read_in_thread(partial(self._read_in_environment, read, environment))

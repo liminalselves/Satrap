@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from threading import Event
 
 from satrap.core.approval.policy import PermissionEngine
+from satrap.core.call_context import current_tool_task
 from satrap.core.log import logger
 from satrap.core.type.plugin_interop import PluginInteractionError
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
@@ -15,6 +17,7 @@ from .file_batch import BatchFileEdit, FileEditBatch
 from .file_io import FileChange, FileEditError, prepare_change
 from .file_snapshot import path_key
 from .paths import _FileProtectionMixin, _execution_guard, _full_access, _in_sandbox, _resolve_path, _tool_root
+from .task_changes import TaskChangeStore, capture_task_file_change
 
 
 _PATH = {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"}
@@ -49,11 +52,18 @@ _MAX_PATCH_FILES = 32  # 限制单次审批需要同时审阅及锁定的文件�
 class _FileWriteCore(_FileProtectionMixin, _ToolBase):
     """统一写工具的会话绑定, 权限边界和错误格式"""
 
-    def __init__(self, engine: PermissionEngine) -> None:
-        """用会话共享的权限引擎 engine 初始化文件写工具"""
+    def __init__(self, engine: PermissionEngine, *, task_changes: TaskChangeStore | None = None) -> None:
+        """
+        初始化文件工具的会话权限和变更记录入口
+
+        参数:
+        - engine: 会话共享的审批及计划模式状态
+        - task_changes: 可选的会话任务清单存储, 独立工具可省略
+        """
         super().__init__()
         self.engine = engine
         self._session: SimpleSession | AsyncSimpleSession | None = None
+        self._task_changes = task_changes
 
     def _bind(self, session: SimpleSession | AsyncSimpleSession) -> None:
         """注册时绑定工具所属的宿主会话 session"""
@@ -94,6 +104,57 @@ class _FileWriteCore(_FileProtectionMixin, _ToolBase):
         - changes: 当前操作使用的修改参数
         """
         return prepare_change(path, self.get_tool_name(), session, version, changes)
+
+    def _commit_file(
+        self, change: FileChange, check: Callable[[], None], cancelled: Event | None = None,
+    ) -> dict[str, object]:
+        """
+        提交单文件修改, 在同一工作线程记录成功回执
+
+        参数:
+        - change: 已预检且批准的最终内容
+        - check: 提交前复核文件边界的函数
+        - cancelled: 异步取消信号, 同步调用省略
+
+        返回:
+        - 文件提交回执, 记录成功时附上任务 ID
+        """
+        root = _tool_root(self)
+        return self._record_changes(change.commit(check, cancelled), root, (BatchFileEdit(change, check),))
+
+    def _record_changes(
+        self, result: dict[str, object], workspace: Path, edits: tuple[BatchFileEdit, ...],
+    ) -> dict[str, object]:
+        """
+        仅把成功发布的实际文件变更归属到活动任务
+
+        参数:
+        - result: 已发生的文件发布回执
+        - workspace: 本次发布所使用的工作区
+        - edits: 对应的文件原始版本和最终内容, 移动项含新路径
+
+        返回:
+        - 发布回执; 存储失败时保留文件发布结果并标明 task_changes_recorded 为 False
+        """
+        task = current_tool_task()
+        store = self._task_changes
+        if store is None or task is None or not result.get("ok") or not result.get("changed"):
+            return result
+        task_id, delegated = task
+        rows = []
+        for edit in edits:
+            destination = edit.destination[0] if edit.destination is not None else None
+            row = capture_task_file_change(workspace, self.get_tool_name(), delegated, edit.change, destination)
+            if row is not None:
+                rows.append(row)
+        if not rows:
+            return result
+        try:
+            store.append(workspace, task_id, rows)
+        except (OSError, ValueError) as error:
+            logger.warning(f"[satrap_coding] 无法记录任务 {task_id} 的文件变更: {error}")
+            return {**result, "task_id": task_id, "task_changes_recorded": False}
+        return {**result, "task_id": task_id}
 
 
 class _WriteFileCore(_FileWriteCore):
@@ -291,3 +352,17 @@ class _ApplyPatchCore(_FileWriteCore):
             item.change.changed and any(not _in_sandbox(path, session, self.sandbox_root) for path in item.paths)
             for item in batch.files
         )
+
+    def _commit_batch(self, batch: FileEditBatch, cancelled: Event | None = None) -> dict[str, object]:
+        """
+        发布已审批批次并一次记录该批的成功回执
+
+        参数:
+        - batch: 已冻结的文件内容和审批条件
+        - cancelled: 异步取消信号, 同步调用省略
+
+        返回:
+        - 批次回执; 批次整体失败时不生成成功变更记录
+        """
+        root = _tool_root(self)
+        return self._record_changes(batch.commit(cancelled), root, batch.files)

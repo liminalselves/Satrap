@@ -38,7 +38,7 @@ from satrap.core.framework.Base import (
 )
 from satrap.core.utils.paths import get_project_root
 from .async_interaction import AsyncAskUserTool, AsyncShellTool, AsyncSubAgentTool
-from satrap.core.utils.attributes import safe_getattr_callable
+from satrap.core.utils.attributes import safe_getattr, safe_getattr_callable
 
 from .sync_interaction import AskUserTool, ShellTool, SubAgentTool
 from satrap.edictum import AsyncSimpleSession, SimpleSession, PluginHost
@@ -77,6 +77,7 @@ from .approval import (
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .shell_jobs import AsyncShellControlTool, ShellJobs
+from .task_changes import TaskChangeStore
 from .workspace_diff import AsyncWorkspaceDiffTool, WorkspaceDiffTool
 from .paths import (
     _workspace_root,
@@ -146,6 +147,12 @@ def get_tools(
 
     state = get_plugin_state(session, config=cfg)
     engine = cast(PermissionEngine, state["engine"])
+    data_root = state.get("_data_root")
+    task_changes = None
+    if isinstance(data_root, (str, Path)) and data_root:
+        database = safe_getattr(safe_getattr(session, "session_ctx"), "db_path")
+        database_path = Path(database).resolve() if isinstance(database, (str, Path)) and database else ""
+        task_changes = TaskChangeStore(Path(data_root) / "task-changes", f"{database_path}\0{session.session_id}")
     todos = cast(dict[str, Any], state["todos"])
 
     if isinstance(session, AsyncSimpleSession):
@@ -188,15 +195,15 @@ def get_tools(
             AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs),
             AsyncSubagentControlTool(jobs),
             AsyncReadFileTool(),
-            AsyncWriteFileTool(engine),
-            AsyncEditFileTool(engine),
-            AsyncSearchReplaceTool(engine),
-            AsyncApplyPatchTool(engine),
+            AsyncWriteFileTool(engine, task_changes=task_changes),
+            AsyncEditFileTool(engine, task_changes=task_changes),
+            AsyncSearchReplaceTool(engine, task_changes=task_changes),
+            AsyncApplyPatchTool(engine, task_changes=task_changes),
             AsyncTodoWriteTool(todos),
             AsyncListDirTool(),
             AsyncGlobFilesTool(),
             AsyncGrepFilesTool(),
-            AsyncWorkspaceDiffTool(),
+            AsyncWorkspaceDiffTool(task_changes=task_changes),
         ]
     else:
         tools = [
@@ -204,15 +211,15 @@ def get_tools(
             ShellTool(engine, allowed_env, shell_timeout),
             SubAgentTool(session.llm, session.tools_manager),
             ReadFileTool(),
-            WriteFileTool(engine),
-            EditFileTool(engine),
-            SearchReplaceTool(engine),
-            ApplyPatchTool(engine),
+            WriteFileTool(engine, task_changes=task_changes),
+            EditFileTool(engine, task_changes=task_changes),
+            SearchReplaceTool(engine, task_changes=task_changes),
+            ApplyPatchTool(engine, task_changes=task_changes),
             TodoWriteTool(todos),
             ListDirTool(),
             GlobFilesTool(),
             GrepFilesTool(),
-            WorkspaceDiffTool(),
+            WorkspaceDiffTool(task_changes=task_changes),
         ]
     for tool in tools:
         tool._plugin_host = plugin_host

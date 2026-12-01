@@ -13,6 +13,7 @@ import inspect
 import copy
 from time import monotonic
 from typing import Any, Callable, Generator, TYPE_CHECKING, TypedDict, Unpack, cast
+from uuid import uuid4
 
 from satrap.core.type.model import RequestContextBlock
 
@@ -90,6 +91,8 @@ class InvokeTool:
 
     call: dict[str, Any]
     messages: list[dict[str, Any]]
+    task_id: str
+    """本轮工具归属的执行 ID, 可恢复执行沿用持久化任务 ID"""
     collected_results: list[str] = field(default_factory=list[str])
     """工具显式等待并返回的后台结果通知, 与步骤结果同时保存"""
 
@@ -281,6 +284,7 @@ def execute(
                 store.update(run_id, status="running")
             context_fingerprint = store.get(run_id)["context_fingerprint"]
         wf.last_run_id = run_id
+        task_id = run_id or uuid4().hex
         wf.reset_context_stats()
         frozen_blocks = restore_request_blocks(payload.get("request_blocks", []))
         lease = lease_for_run(wf.ctx.conversation_id, payload.get("origin")) if store is not None else None
@@ -364,7 +368,7 @@ def execute(
                             store.start_step(run_id, step.key, "tool", step.call, policy)
                         elif saved["recovery_policy"] != "retry":
                             raise RunNeedsAttention(f"工具步骤 {step.key} 的执行结果未知, 请确认是否重试")
-                    action = InvokeTool(step.call, step.messages)
+                    action = InvokeTool(step.call, step.messages, task_id)
                     value = yield action
                     if store is not None and run_id is not None:
                         store.finish_step(run_id, step.key, value, collected=action.collected_results)
@@ -430,7 +434,7 @@ async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[Ex
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
             elif isinstance(action, InvokeTool):
-                with bind_tool_workflow(wf, action.messages), capture_job_result_collection(action.collected_results):
+                with bind_tool_workflow(wf, action.messages, task_id=action.task_id), capture_job_result_collection(action.collected_results):
                     tool_message, tool_result = await wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, await asyncio.to_thread(freeze_tool_result, tool_result, wf.llm))
             elif isinstance(action, Commit):
@@ -513,7 +517,7 @@ def _run_sync_scoped(
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
             elif isinstance(action, InvokeTool):
-                with bind_tool_workflow(wf, action.messages):
+                with bind_tool_workflow(wf, action.messages, task_id=action.task_id):
                     tool_message, tool_result = wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, freeze_tool_result(tool_result, wf.llm))
             elif isinstance(action, Commit):
