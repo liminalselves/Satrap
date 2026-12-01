@@ -108,7 +108,14 @@ class _Job:
 
     def notice(self) -> BackgroundJobNotice:
         """整理本批次终态和逐项摘要, 保留任务输入顺序"""
-        summary = "\n".join(f"{item.index}. [{item.status}] {(item.summary or item.error or '')[:480]}" for item in self.items)
+        truncated = "… [单项摘要已截断, 可用 subagent_control 查询]"
+        lines: list[str] = []
+        for item in self.items:
+            text = item.summary or item.error or ""
+            if len(text) > 480:
+                text = text[:480 - len(truncated)] + truncated
+            lines.append(f"{item.index}. [{item.status}] {text}")
+        summary = "\n".join(lines)
         return BackgroundJobNotice(self.id, self.execution, "subagent", self.status, summary, wake=self.status != "cancelled")
 
     @property

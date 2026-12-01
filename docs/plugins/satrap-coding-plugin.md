@@ -66,6 +66,8 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 
 在异步会话调用 `subagent` 时设置 `background: true`, 可立即取得 `job_id` 并继续主任务。后台模式使用 `explore`。后台单文件读取限于当前会话的工作区、上传目录和沙箱, 目录列表和搜索限于工作区。
 
+自动续跑通知按原顺序附带整批的逐项状态和摘要, 单项超过 480 字符时标记截断。可通过 `subagent_control` 查询完整结果。
+
 调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
 
 `message` 使用 `instructions` 向子任务补充指令, 批量任务须指定 `index`。返回的 `message_id` 可在子任务的 `messages` 中查询 `queued`、`applied` 或 `discarded`。运行中在下一次模型请求前处理补充指令, 已完成的子代理沿用自己的上下文继续执行。任务和上下文保存在当前会话内存中, 卸载插件会取消未结束的探索。

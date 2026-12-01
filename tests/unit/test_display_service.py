@@ -1502,20 +1502,25 @@ async def test_chat_steer_waits_for_tool_batch_and_closes_at_final_request(tmp_p
         await service.close()
 
 
-@pytest.mark.parametrize("explicit_wait", [False, True])
+@pytest.mark.parametrize(("explicit_wait", "task_count"), [(False, 1), (True, 1), (False, 32)])
 async def test_chat_actual_subagent_completion_is_delivered_once(
-    tmp_path: Path, monkeypatch: Any, explicit_wait: bool,
+    tmp_path: Path, monkeypatch: Any, explicit_wait: bool, task_count: int,
 ) -> None:
     """真实插件完成结果能唤醒空闲主轮次, 已由控制工具取走时不会再自动投递"""
     child_can_finish = asyncio.Event()
     model_received_result = asyncio.Event()
     requests: list[list[dict[str, Any]]] = []
+    tasks = [f"查看配置-{number:02}" for number in range(1, task_count + 1)]
 
     class DelegatingModel(_FakeAsyncLLM):
         """主代理用流式入口委派, 子代理用独立普通调用执行"""
 
         async def call(self, messages, **kwargs):
             await child_can_finish.wait()
+            if task_count > 1:
+                task = next(row["content"] for row in reversed(messages) if row["role"] == "user")
+                result = f"background-result-{task[-2:]}"
+                return LLMCallResponse(type="answer", content=result.ljust(510 if task == tasks[0] else 480, "x"))
             return LLMCallResponse(type="answer", content="job-result-through-plugin-host")
 
         async def stream_call(self, messages, **kwargs):
@@ -1524,7 +1529,9 @@ async def test_chat_actual_subagent_completion_is_delivered_once(
             response = LLMCallResponse(type="answer", content="当前轮结束")
             if index == 1:
                 response = LLMCallResponse(type="tools_call", content="", tool_calls=[{
-                    "id": "spawn", "name": "subagent", "arguments": {"task": "查看配置", "background": True},
+                    "id": "spawn", "name": "subagent", "arguments": {
+                        "task": tasks if task_count > 1 else tasks[0], "background": True,
+                    },
                 }])
             elif index == 2 and explicit_wait:
                 root_result = next(row["content"] for row in reversed(messages) if row["role"] == "tool")
@@ -1547,9 +1554,16 @@ async def test_chat_actual_subagent_completion_is_delivered_once(
             await _wait_conversation_task(service, cid)
             assert len(requests) == 2
             child_can_finish.set()
-        await asyncio.wait_for(model_received_result.wait(), 5)
+        await asyncio.wait_for(model_received_result.wait(), 15 if task_count > 1 else 5)
         await _wait_conversation_task(service, cid)
-        assert str(requests[2]).count("job-result-through-plugin-host") == 1
+        if task_count > 1:
+            delivered = str(requests[2])
+            assert "background-result-01" in delivered and "单项摘要已截断" in delivered
+            for number in range(2, task_count + 1):
+                marker = f"background-result-{number:02}".ljust(480, "x")
+                assert delivered.count(marker) == 1
+        else:
+            assert str(requests[2]).count("job-result-through-plugin-host") == 1
         turns = service.list_turns(cid)
         assert len(turns) == (1 if explicit_wait else 2)
         if explicit_wait:

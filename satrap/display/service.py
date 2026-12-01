@@ -453,8 +453,14 @@ class ChatService:
                                    "kind": notice.kind, "status": notice.status})
         if not notice.wake:
             return
+        limit = 20 * 1024 if notice.kind == "subagent" else 4096  # 容纳最多 32 条各 480 字符的子任务摘要
+        summary = notice.summary
+        if len(summary) > limit:
+            control = "subagent_control" if notice.kind == "subagent" else "shell_control"
+            marker = f"\n[后台通知摘要已截断, 可用 {control} 查询任务结果]"
+            summary = summary[:limit - len(marker)] + marker
         text = json.dumps({"job_id": notice.job_id, "execution": notice.execution, "kind": notice.kind,
-                           "status": notice.status, "summary": notice.summary[:4096]}, ensure_ascii=False)
+                           "status": notice.status, "summary": summary}, ensure_ascii=False)
         item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result", text)
         try:
             if self._turn_input_store(conv.conversation_id).enqueue(item):
