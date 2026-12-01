@@ -200,7 +200,7 @@ class EdictumPluginApplySnapshot:
         - retained_config_names: 已运行该插件的配置名称, 移除旧引用仍需协调
         - desired_config: 可选完整临时运行目标, 校验后仅用于本次应用
         - model_managers: 运行应用的模型文件来源, 同一路径只解析一次
-        - include_main_models: 完整 Agent 应用读取主模型, 仅插件应用按资源 schema 判断
+        - include_main_models: 完整 Agent 应用读取主模型, 仅插件应用按资源 schema 判断, 流程重建始终需要 WF 模型
         - model_config_scopes: 模型文件对应的候选 Agent 名称, 排除未进入本次目标的来源
 
         返回:
@@ -230,10 +230,11 @@ class EdictumPluginApplySnapshot:
                 if "base_take" in names:
                     names.add("memory")   # 实例旧记忆覆盖可能在运行目标合成时迁移为独立插件
                 active_names = {name for name in specs if configs.get(name) is not None and configs[name].get("enabled", True)}
-                required_models = active_names if include_main_models else {name for name in active_names if any(
-                    spec.enabled and (entry := catalog.get(spec.name)) is not None
-                    and any(field.type in MODEL_TYPES for field in entry.config_schema.values()) for spec in specs[name]
-                )}
+                required_models = {
+                    name for name in active_names if include_main_models or configs[name].get("edictum_type") == "flow"
+                    or any(spec.enabled and (entry := catalog.get(spec.name)) is not None
+                           and any(field.type in MODEL_TYPES for field in entry.config_schema.values()) for spec in specs[name])
+                }
                 selected_models = tuple(item for item in model_managers if required_models and (
                     model_config_scopes is None or required_models.intersection(model_config_scopes.get(item.storage_path.absolute(), set()))
                 ))

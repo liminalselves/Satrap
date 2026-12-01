@@ -33,12 +33,12 @@ def _catalog(**plugins):
     }
 
 
-def _validate(raw, registry=None, catalog=None, kinds=None, archive=True, execution_enabled=None, models=None):
+def _validate(raw, registry=None, catalog=None, kinds=None, archive=True, execution_enabled=None, models=None, session_plugins=None):
     reg = registry or FlowNodeRegistry()
     d, _, _ = migrate_flow_definition(parse_flow_definition(raw), reg)
     return validate(
         d, reg, plugin_catalog=catalog or {}, plugin_execution_enabled=execution_enabled,
-        conversation_kinds=kinds, archive_enabled=archive, models=models,
+        conversation_kinds=kinds, archive_enabled=archive, models=models, session_plugins=session_plugins,
     )
 
 
@@ -116,6 +116,41 @@ def test_validate_service_uses_only_resolved_adapter_capabilities():
     assert not warned("unknown") and not warned("missing") and not warned()
     with pytest.raises(ValueError):
         service.validate_flow({"flow": flow, "platform_id": 123})
+
+
+@pytest.mark.parametrize(("session_plugins", "blocked"), [({}, True), ({"probe": False}, True), ({"probe": True}, False), (None, False)])
+def test_validate_workflow_plugin_session_enablement(session_plugins, blocked):
+    """仅在提供启用表时检查已安装插件, 内置快照始终免检"""
+    raw = workflow_flow(plugins="probe\nflow_snapshot")
+    issues = _validate(raw, catalog=_catalog(probe={"label": "探针"}), session_plugins=session_plugins)
+    errors = [issue for issue in issues if issue.code == "flow_plugin_not_enabled"]
+    assert len(errors) == int(blocked)
+    if blocked:
+        issue, = errors
+        assert (issue.level, issue.category, issue.node, issue.field) == ("error", "配置", "w1", "plugins")
+        assert issue.message == '"w1" 使用的插件 探针 未在插件页启用'
+
+
+def test_validate_service_checks_optional_session_plugins(tmp_path):
+    """检查请求的插件数组支持命名配置格式, 省略字段时保留独立校验"""
+    from satrap.core.config.edictum_service import EdictumConfigService
+    from satrap.edictum.plugin.catalog import PluginCatalog
+
+    plugin = tmp_path / "plugins" / "probe"
+    plugin.mkdir(parents=True)
+    (plugin / "meta.yaml").write_text("name: probe\n", encoding="utf-8")
+    service = EdictumConfigService(None, None)
+    service.plugin_catalog = PluginCatalog(tmp_path / "plugins", tmp_path / "unused")
+    body = {"flow": workflow_flow(plugins="probe"), "conversation_kinds": ["group"]}
+    assert service.validate_flow(body)["ok"] is True
+    assert service.validate_flow({**body, "plugins": ["probe"]})["ok"] is True
+    for plugins in ([], [{"name": "probe", "enabled": False}]):
+        result = service.validate_flow({**body, "plugins": plugins})
+        assert result["ok"] is False
+        issue, = [issue for issue in result["issues"] if issue["code"] == "flow_plugin_not_enabled"]
+        assert (issue["node"], issue["field"]) == ("w1", "plugins")
+    with pytest.raises(ValueError, match="plugins 必须是数组"):
+        service.validate_flow({**body, "plugins": None})
 
 
 def test_unknown_type_and_source_count():

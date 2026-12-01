@@ -22,21 +22,18 @@ class AsyncSnapshotWriteTool(AsyncTool):
         "content": ("string", "要写入的新版本内容"),
     }
 
-    def __init__(self, session: Any, store: FlowStore, scope_key: str,
-                 allowed: dict[str, int]) -> None:
+    def __init__(self, session: Any, store: FlowStore, allowed: dict[str, int]) -> None:
         """
         初始化写入工具
 
         参数:
         - session: 所属流程会话
         - store: 状态槽持久化存取
-        - scope_key: 当前对话键
         - allowed: {state_id: max_chars} 本 WF 允许写的槽及长度上限
         """
         super().__init__(owner_plugin="flow_snapshot")
         self.session = session
         self.store = store
-        self.scope_key = scope_key
         self.allowed = allowed
         self.config: dict[str, Any] = {}
         self._pending: dict[str, str] = {}
@@ -78,21 +75,18 @@ class AsyncSnapshotReadTool(AsyncTool):
         "state_id": ("string", "状态槽节点 id, 必须是本 WF 连着的状态槽"),
     }
 
-    def __init__(self, session: Any, store: FlowStore, scope_key: str,
-                 allowed: dict[str, int]) -> None:
+    def __init__(self, session: Any, store: FlowStore, allowed: dict[str, int]) -> None:
         """
         初始化读取工具
 
         参数:
         - session: 所属流程会话
         - store: 状态槽持久化存取
-        - scope_key: 当前对话键
         - allowed: {state_id: max_chars} 本 WF 允许读的槽
         """
         super().__init__(owner_plugin="flow_snapshot")
         self.session = session
         self.store = store
-        self.scope_key = scope_key
         self.allowed = allowed
         self.config: dict[str, Any] = {}
 
@@ -108,7 +102,8 @@ class AsyncSnapshotReadTool(AsyncTool):
         """
         if state_id not in self.allowed:
             return {"ok": False, "error": f"本 WF 未连接状态槽 {state_id}"}
-        state = self.store.state_by_scope_key(self.scope_key, state_id)
+        state = self.store.state_by_scope_key(self.store.scope_key, state_id)
+        # 候选会话可以先绑定工具, 实际对话键在接管事件时确定
         return {"ok": True, **state}
 
 
@@ -128,8 +123,8 @@ def get_tools(session: Any, config: dict[str, Any] | None = None,
     bound = getattr(session, "_flow_snapshot_binding", None)
     if bound is None:
         return []
-    store, scope_key, allowed = bound
+    store, allowed = bound
     return [
-        AsyncSnapshotWriteTool(session, store, scope_key, allowed),
-        AsyncSnapshotReadTool(session, store, scope_key, allowed),
+        AsyncSnapshotWriteTool(session, store, allowed),
+        AsyncSnapshotReadTool(session, store, allowed),
     ]

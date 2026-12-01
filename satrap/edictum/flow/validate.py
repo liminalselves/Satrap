@@ -73,6 +73,7 @@ def validate(
     *,
     plugin_catalog: dict[str, PluginCatalogEntry] | None = None,
     plugin_execution_enabled: dict[str, bool] | None = None,
+    session_plugins: dict[str, bool] | None = None,
     archive_enabled: bool = True,
     resolved_map: dict[str, dict[str, Any]] | None = None,
     conversation_kinds: list[str] | None = None,
@@ -89,6 +90,7 @@ def validate(
     - registry: 节点类型注册表
     - plugin_catalog: {插件名: PluginCatalogEntry} 用于环境检查 (未装/flow.workflow)
     - plugin_execution_enabled: {插件名: 执行总闸}; None 表示调用方未提供宿主状态
+    - session_plugins: {插件名: 会话级启用状态}, None 表示跳过启用检查
     - archive_enabled: 平台是否开启消息档案
     - resolved_map: 可选的预计算生效配置 {节点 id: {字段: 值}}; 缺省按 defaults 解析
     - conversation_kinds: 绑定的会话类型 ["group","private"], 用于私聊相关检查
@@ -397,6 +399,9 @@ def validate(
                 add(Issue(code="flow_plugin_unavailable", level="error", category="workflow", node=w.id, field="plugins",
                           message=f"插件 {p} 未安装"))
                 continue
+            if session_plugins is not None and not session_plugins.get(p, False):
+                add(Issue(code="flow_plugin_not_enabled", level="error", category="配置", node=w.id, field="plugins",
+                          message=f"{name(w.id)} 使用的插件 {entry.display_name or p} 未在插件页启用"))
             if _plugin_disabled(entry, plugin_execution_enabled):
                 add(Issue(code="flow_plugin_unavailable", level="error", category="环境", node=w.id, field="plugins",
                           message=f"{name(w.id)} 上的插件 {entry.display_name or p} 已在插件管理中停用"))

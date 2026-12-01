@@ -11,6 +11,7 @@ import threading
 from typing import Any, Awaitable, Callable, cast
 
 from satrap.core.framework.Base import AsyncSession, Session
+from satrap.core.type.plugin.spec import PluginSpec
 
 
 EDICTUM_PROVIDER = "edictum"
@@ -34,10 +35,19 @@ EdictumPluginUninstaller = Callable[
 from satrap.edictum.simple_session import AsyncSimpleSession, SimpleSession
 
 
-def _flow_factory(**kwargs: Any) -> AsyncSession:
-    """延迟导入流程会话工厂, 避免 registry 层直接依赖运行时装配"""
+def _flow_factory(*, plugin_specs: list[PluginSpec] | None = None, **kwargs: Any) -> AsyncSession:
+    """
+    延迟导入并创建流程会话
+
+    参数:
+    - plugin_specs: 插件页保存的会话级规格, None 表示没有配置目录插件
+    - kwargs: 其余流程会话构造参数
+
+    返回:
+    - 尚待异步初始化的流程会话
+    """
     from satrap.edictum.flow.session import AsyncFlowSession
-    return AsyncFlowSession(**kwargs)
+    return AsyncFlowSession(plugin_specs=plugin_specs, **kwargs)
 
 
 @dataclass(frozen=True)

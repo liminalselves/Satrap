@@ -2,7 +2,7 @@
 流程会话 (issue #4): 多 workflow 由节点图编排
 
 每个 WF 节点一个 AsyncModelWorkflowFramework, 各自 tools_manager 与 ctx;
-插件按 WF 节点的 plugins 列表单独安装, 工具互相看不见
+目录插件按会话级规格配置, 仅在选用它们的 WF 内安装并隔离工具
 """
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from satrap.core.platform.receipt import SendReceipt
 from satrap.core.utils.TCBuilder import AsyncToolsManager
 from satrap.core.type.flow.definition import FlowDefinition, FlowNodeInstance
 from satrap.core.type.flow.workflow import ResolvedFlowModel
+from satrap.core.type.plugin.spec import PluginSpec
+from satrap.core.config.model_snapshot import ModelConfigReader
 from satrap.core.utils.context_policy import apply_context_policy
 from satrap.edictum.flow.definition import parse_flow_definition
 from satrap.edictum.flow.instances import FlowNodeInstancePool, config_fingerprint
@@ -28,6 +30,10 @@ from satrap.edictum.flow.analysis import analyze
 from satrap.edictum.flow.validate import validate
 from satrap.edictum.flow.budget import FlowCallBudget, BudgetExceeded
 from satrap.edictum.plugin.config import PluginConfigManager
+from satrap.edictum.plugin.catalog import PluginCatalog
+from satrap.edictum.plugin.apply import PluginApplySnapshot
+from satrap.edictum.plugin.runtime import install_plugin_spec_async
+from satrap.edictum.plugin.settings import resolve_runtime_specs
 
 from collections import deque
 from typing import Any
@@ -66,8 +72,9 @@ class AsyncFlowSession(AsyncSession):
         enable_checkpoint: bool = False,
         model_resolver: Any = None,
         plugin_installer: Any = None,
-        plugin_catalog: Any = None,
+        plugin_catalog: PluginCatalog | None = None,
         plugin_config: Any = None,
+        plugin_specs: list[PluginSpec] | None = None,
         message_store: Any = None,
         flow_name: str = "",
         history_start: float | None = None,
@@ -87,6 +94,7 @@ class AsyncFlowSession(AsyncSession):
         - plugin_installer: 往指定 WF 安装一个插件的可调用对象 (session, wf, path, config)
         - plugin_catalog: 插件目录 (PluginCatalog); 插件节点实现经它定位
         - plugin_config: 插件配置管理器 (PluginConfigManager); 插件节点全局默认经它读取
+        - plugin_specs: 插件页的会话级规格, None 表示没有配置目录插件
         - message_store: 消息档案 (PlatformMessageStore); 阈值磁贴与桶的数据来源,
           缺省则由首次 observe 从事件适配器补入
         - flow_name: 命名流程配置名, 持久化分组的第二维; 缺省退化为 session_id
@@ -102,6 +110,14 @@ class AsyncFlowSession(AsyncSession):
         self._plugin_installer = plugin_installer
         self._plugin_catalog = plugin_catalog
         self._plugin_config = plugin_config
+        self._plugin_specs = {spec.name: spec for spec in plugin_specs or []}
+        """插件页保存的会话级规格, 各 WF 共同使用"""
+        self.applied_workflow_plugin_specs: list[PluginSpec] | None = None
+        """完成 WF 安装时的有效插件规格, 尚未初始化时为 None"""
+        self._plugin_apply_snapshot: PluginApplySnapshot | None = None
+        """候选初始化期间固定的插件配置来源, 初始化结束后释放"""
+        self._defer_runtime_start = False
+        """候选会话延迟到接管首个事件时清理运行代次并启动定时器"""
         self._message_store = message_store
         self._named_flow = flow_name or ""
         self._history_start = history_start
@@ -168,7 +184,7 @@ class AsyncFlowSession(AsyncSession):
     async def _async_init(self) -> None:
         """解析定义, 静态检查, 按 WF 节点装配 AsyncModelWorkflowFramework"""
         if self._definition is not None:
-            return
+            raise RuntimeError("流程会话初始化未完成, 请重建会话")
         from satrap.edictum.flow.definition import migrate_flow_definition
         self._refresh_registry()
         # 迁移: 节点实例/流程默认/连线/插件全局默认各自按版本走 (P0-7)
@@ -210,25 +226,8 @@ class AsyncFlowSession(AsyncSession):
             parse_flow_definition(self._raw_flow), self._registry,
             plugin_defaults=plugin_defaults, migrate_funcs=migrate_funcs,
         )
-        catalog = {entry.name: entry for entry in self._plugin_catalog.scan()} if self._plugin_catalog is not None else None
-        plugin_config = self._plugin_config if self._plugin_config is not None else PluginConfigManager()
-        execution_enabled = {
-            name: plugin_config.host_state(name)["execution_enabled"]
-            for name in catalog or {}
-        }
-        scope = self._bound_scope
-        adapter = self._bound_adapter
-        group_capability = getattr(adapter, "supports_scheduled_group_send", None)
-        private_capability = getattr(adapter, "supports_scheduled_private_send", None)
-        self._issues = validate(
-            definition, self._registry, plugin_catalog=catalog,
-            plugin_execution_enabled=execution_enabled,
-            conversation_kinds=[scope.conversation_kind] if scope is not None else None,
-            scheduled_send_group=group_capability if type(group_capability) is bool else None,
-            scheduled_send_private=private_capability if type(private_capability) is bool else None,
-        )
-        if any(i.level == "error" for i in self._issues):
-            raise ValueError("流程定义存在错误, 请先通过 /config/edictum/flow/validate 检查")
+        self._validate_for_runtime(definition)
+        resolved_plugins: dict[str, PluginSpec] = {}
         self._definition = definition
         self._node_types = {n.id: self._registry.get(n.type) for n in definition.nodes.values()}
         if definition.budget is not None:
@@ -246,8 +245,6 @@ class AsyncFlowSession(AsyncSession):
         self._flow_store.scope_key = self._scope_key
         if self._bound_scope is not None:
             self._flow_store.adapter_id = self._bound_scope.adapter_id
-        # 新实例装配时尚不存在运行中的 WF, 上次进程崩溃留下的代际统一作废。
-        await asyncio.to_thread(self._flow_store.clear_run_tokens, self._scope_key)
         self._refresh_resolved()
         for node in definition.nodes.values():
             node_type = self._registry.get(node.type)
@@ -274,8 +271,74 @@ class AsyncFlowSession(AsyncSession):
             self._bind_snapshot_tools(node, wf)
             self._bind_reply_tool(node, wf)
             self._bind_handoff_tools(node, wf)
-            await self._install_node_plugins(node, wf)
+            await self._install_node_plugins(node, wf, resolved_plugins)
         await self._refresh_instances()
+        if not self._defer_runtime_start:
+            await self._start_flow_runtime()
+        self.applied_workflow_plugin_specs = list(resolved_plugins.values())
+
+    def _validate_for_runtime(self, definition: FlowDefinition) -> None:
+        """
+        根据会话级启用状态及已知平台能力检查流程
+
+        参数:
+        - definition: 已解析和迁移的流程定义
+        """
+        catalog = {entry.name: entry for entry in self._plugin_catalog.scan()} if self._plugin_catalog is not None else None
+        plugin_config = self._plugin_config if self._plugin_config is not None else PluginConfigManager()
+        execution_enabled = {name: plugin_config.host_state(name)["execution_enabled"] for name in catalog or {}}
+        scope = self._bound_scope
+        adapter = self._bound_adapter
+        group_capability = getattr(adapter, "supports_scheduled_group_send", None)
+        private_capability = getattr(adapter, "supports_scheduled_private_send", None)
+        self._issues = validate(
+            definition, self._registry, plugin_catalog=catalog,
+            plugin_execution_enabled=execution_enabled,
+            session_plugins={name: spec.enabled for name, spec in self._plugin_specs.items()},
+            conversation_kinds=[scope.conversation_kind] if scope is not None else None,
+            scheduled_send_group=group_capability if type(group_capability) is bool else None,
+            scheduled_send_private=private_capability if type(private_capability) is bool else None,
+        )
+        disabled_issue = next((i for i in self._issues if i.code == "flow_plugin_not_enabled"), None)
+        if disabled_issue is not None:
+            raise RuntimeError(f"WF {disabled_issue.node}: {disabled_issue.message}")
+        if any(i.level == "error" for i in self._issues):
+            raise ValueError("流程定义存在错误, 请先通过 /config/edictum/flow/validate 检查")
+
+    async def initialize_for_restart(
+        self, *, previous: AsyncFlowSession | None = None,
+        plugin_snapshot: PluginApplySnapshot | None = None, models: ModelConfigReader | None = None,
+    ) -> None:
+        """
+        在替换旧会话之前校验并装配候选 WF
+
+        参数:
+        - previous: 当前流程实例, 有已绑定的对话时沿用其平台能力做候选校验
+        - plugin_snapshot: 本次应用的固定全局插件参数, None 时读取实时配置
+        - models: 按本次应用捕获的模型来源, None 时沿用会话的模型管理器
+        """
+        self._defer_runtime_start = True
+        self._plugin_apply_snapshot = plugin_snapshot
+        original_models = self.plugin_model_manager
+        if previous is not None:
+            self._bound_scope = previous._bound_scope
+            self._bound_adapter = previous._bound_adapter
+        if models is not None:
+            self.plugin_model_manager = models
+        try:
+            await self.initialize()
+        finally:
+            self._bound_scope = None
+            self._bound_adapter = None
+            self.plugin_model_manager = original_models
+            for host in getattr(self, "_workflow_plugin_hosts", {}).values():
+                host.plugin_model_manager = original_models
+            self._plugin_apply_snapshot = None
+
+    async def _start_flow_runtime(self) -> None:
+        """接管对话后清除旧运行代次, 再启动当前实例的定时检查"""
+        if self._flow_store is not None:
+            await asyncio.to_thread(self._flow_store.clear_run_tokens, self._scope_key)
         self._start_idle_timer()
 
     def _refresh_resolved(self) -> None:
@@ -446,7 +509,7 @@ class AsyncFlowSession(AsyncSession):
                 continue
             max_chars = int(self._config(e.target).get("max_chars") or 6000)
             allowed[e.target] = max_chars
-        self._flow_snapshot_binding = (self._flow_store, self._scope_key, allowed)
+        self._flow_snapshot_binding = (self._flow_store, allowed)
         from satrap.expend.plugins.flow_snapshot.tools import get_tools
         for tool in get_tools(self):
             wf.tools_manager.register_tool(tool)
@@ -540,27 +603,39 @@ class AsyncFlowSession(AsyncSession):
 
         return _HandoffTool()
 
-    async def _install_node_plugins(self, node: FlowNodeInstance, wf: AsyncModelWorkflowFramework) -> None:
-        """把 WF 节点 plugins 列表里的目录插件装进该 WF (P1-1)"""
+    async def _install_node_plugins(
+        self, node: FlowNodeInstance, wf: AsyncModelWorkflowFramework, resolved_plugins: dict[str, PluginSpec],
+    ) -> None:
+        """
+        按会话级规格向 WF 安装它选用的目录插件
+
+        参数:
+        - node: 声明插件选择的 WF 节点
+        - wf: 已初始化的目标 WF
+        - resolved_plugins: 供所有 WF 共用的有效规格缓存, 首次选用插件时填入
+        """
         plugins = [p.strip() for p in str(self._config(node.id).get("plugins") or "").splitlines() if p.strip()]
-        external = [name for name in plugins if name != "flow_snapshot"]
-        if self._plugin_installer is None:
-            if external:
-                raise RuntimeError(f"WF {node.id} 需要插件 {', '.join(external)}, 但会话没有插件安装器")
-            return
-        catalog = self._plugin_catalog
+        installer = self._plugin_installer
+        snapshot = self._plugin_apply_snapshot
+        catalog = snapshot.catalog if snapshot is not None else self._plugin_catalog
         for name in plugins:
             if name == "flow_snapshot":
                 continue   # 内置插件由 _bind_snapshot_tools 注入
-            entry = catalog.get(name) if catalog is not None and hasattr(catalog, "get") else None
-            if entry is None:
-                logger.warning(f"[流程会话] WF {node.id} 配置的插件 {name} 不在目录中, 跳过安装")
-                continue
+            spec = self._plugin_specs.get(name)
+            if spec is None or not spec.enabled:
+                raise RuntimeError(f"WF {node.id} 使用的插件 {name} 未在插件页启用")
+            if installer is None:
+                raise RuntimeError(f"WF {node.id} 需要插件 {name}, 但会话没有插件安装器")
+            if catalog is None:
+                raise RuntimeError(f"WF {node.id} 缺少插件 {name} 的目录")
             try:
-                await self.install_plugin_to_workflow(node.id, str(entry.path), None)
+                resolved = resolved_plugins.get(name)
+                if resolved is None:
+                    resolved = resolve_runtime_specs(self, [spec], catalog, snapshot=snapshot)[0]
+                    resolved_plugins[name] = resolved
+                await install_plugin_spec_async(lambda path, config: installer(self, wf, path, config), resolved)
             except Exception as error:
-                logger.error(f"[流程会话] WF {node.id} 安装插件 {name} 失败: {error}")
-                raise
+                raise RuntimeError(f"WF {node.id} 安装插件 {name} 失败: {error}") from error
 
     async def _reply_send(self, text: str, quote_trigger: bool) -> bool:
         """flow_reply 的实际发送: 本次运行有来源消息走前台, 否则走后台发送"""
@@ -681,6 +756,12 @@ class AsyncFlowSession(AsyncSession):
         await self._ensure_initialized()
         if self._definition is None or self._closed:
             return
+        if self._defer_runtime_start:
+            async with self._initialize_lock:
+                if self._defer_runtime_start:
+                    self._validate_for_runtime(self._definition)
+                    await self._start_flow_runtime()
+                    self._defer_runtime_start = False
         event.set_extra("flow_observed", True)
         # SessionManager 经属性注入的 /new 边界在构造后到达, 首个 observe 才读
         if not self._new_checked:

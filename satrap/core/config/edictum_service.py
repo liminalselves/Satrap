@@ -9,6 +9,7 @@ from satrap.core.log import logger
 from satrap.edictum.plugin.settings import validate_plugin_settings
 from satrap.edictum.plugin.catalog import PluginCatalog
 from satrap.edictum.plugin.config import PluginConfigManager, validate_config_values
+from satrap.edictum.plugin.spec import parse_plugin_specs
 from satrap.edictum.registry import EdictumTypeRegistry
 from satrap.edictum.config import EdictumConfigManager
 
@@ -165,7 +166,8 @@ class EdictumConfigService:
         只校验不保存: 解析 + 迁移 + 静态检查, 返回问题列表
 
         参数:
-        - payload: {flow: params.flow, conversation_kinds?: ["group","private"], platform_id?: 平台实例}
+        - payload: 包含 flow, 可选 conversation_kinds, platform_id 和命名配置格式的 plugins 数组
+          省略 plugins 时跳过会话级启用检查
 
         返回:
         - dict[str, Any]: {"ok": bool, "issues": [...]}
@@ -182,6 +184,12 @@ class EdictumConfigService:
         platform_id = body.get("platform_id")
         if platform_id is not None and (not isinstance(platform_id, str) or not platform_id.strip()):
             raise ValueError("platform_id 必须是非空字符串")
+        session_plugins = None
+        if "plugins" in body:
+            if not isinstance(body["plugins"], list):
+                raise ValueError("plugins 必须是数组")
+            specs = parse_plugin_specs(body["plugins"], self.plugin_catalog, require_available=False)
+            session_plugins = {spec.name: spec.enabled for spec in specs}
         adapter = self.adapter_resolver(platform_id.strip()) if platform_id and self.adapter_resolver else None
         group = getattr(adapter, "supports_scheduled_group_send", None)
         private = getattr(adapter, "supports_scheduled_private_send", None)
@@ -203,6 +211,7 @@ class EdictumConfigService:
         issues = [i.to_payload() for i in validate(
             definition, registry, plugin_catalog=plugin_catalog,
             plugin_execution_enabled=execution_enabled,
+            session_plugins=session_plugins,
             conversation_kinds=[str(k) for k in kinds] if kinds else None,
             scheduled_send_group=group if type(group) is bool else None,
             scheduled_send_private=private if type(private) is bool else None,

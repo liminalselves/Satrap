@@ -1259,6 +1259,13 @@ class SessionManager:
             if isinstance(candidate.session, AsyncSession):
                 with progress_phase("candidate_prepare_ms"):
                     await self._prepare_session_async(candidate.session, **snapshot_args)
+                    from satrap.edictum.flow.session import AsyncFlowSession
+                    if isinstance(candidate.session, AsyncFlowSession):
+                        await candidate.session.initialize_for_restart(
+                            previous=old_session if isinstance(old_session, AsyncFlowSession) else None,
+                            plugin_snapshot=apply_snapshot.sources if apply_snapshot is not None else None,
+                            models=apply_snapshot.models_for(self._model_cfg_mgr) if apply_snapshot is not None else None,
+                        )
             if apply_snapshot is not None and not await progress_source_check(apply_snapshot.sources.is_current):
                 raise RuntimeError("配置在候选准备期间已变化, 请重试应用")
             self._check_apply_runtime(runtime_is_current)
@@ -2129,8 +2136,10 @@ class SessionManager:
         - runtime_is_current: 可选后端平台管理器身份复核, 不缓存结果
 
         返回:
-        - list[dict[str, Any]]: 逐会话应用结果
+        - list[dict[str, Any]]: 逐会话应用结果, 流程会话由完整运行时应用入口重建
         """
+        from satrap.edictum.flow.session import AsyncFlowSession
+
         provider = self.provider_registry.get("edictum")
         reconcile = safe_getattr_callable(provider, "reconcile_session_plugins_async")
         references = safe_getattr_callable(provider, "references_plugin")
@@ -2166,14 +2175,29 @@ class SessionManager:
             )
 
         pending: list[Awaitable[dict[str, Any]]] = []
+        flow_targets: list[tuple[str, SessionEntry, str, str]] = []
+        selected_ids: list[str] = []
         for session_id, entry, name, generation in targets:
             if apply_snapshot is not None and not apply_snapshot.includes_config(name):
                 continue
             selected_plugins = [spec.name for spec in apply_snapshot.specs_for(name)] if apply_snapshot is not None else desired_plugins
             if plugin_name is not None and references is not None and not references(entry.session, plugin_name, desired_plugins=selected_plugins):
                 continue
-            pending.append(reconcile_one(session_id, entry, name, generation))
-        return list(await asyncio.gather(*pending)) if pending else []
+            selected_ids.append(session_id)
+            if isinstance(entry.session, AsyncFlowSession):
+                flow_targets.append((session_id, entry, name, generation))
+            else:
+                pending.append(reconcile_one(session_id, entry, name, generation))
+        results = await asyncio.gather(*pending) if pending else []
+        if flow_targets:
+            flow_results = await self.reconcile_edictum_runtime_async(
+                concurrency=concurrency, apply_snapshot=apply_snapshot, apply_targets=flow_targets,
+                runtime_is_current=runtime_is_current,
+            )
+            flow_names = {session_id: name for session_id, _entry, name, _generation in flow_targets}
+            results.extend({**result, "config_name": flow_names[result["session_id"]]} for result in flow_results)
+        by_id = {result["session_id"]: result for result in results}
+        return [by_id[session_id] for session_id in selected_ids]
 
     def preview_edictum_plugins(
         self,

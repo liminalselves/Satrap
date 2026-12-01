@@ -54,7 +54,7 @@ def test_scoped_internal_request_serializes_utf8(monkeypatch):
 def test_provider_reference_filter_keeps_removed_runtime_and_new_reference():
     """旧运行时引用移除后仍需卸载, 新引用及无关配置区分"""
     provider = cast(Any, EdictumProvider.__new__(EdictumProvider))
-    state = SimpleNamespace(config_name="agent", plugins=[SimpleNamespace(name="removed")])
+    state = SimpleNamespace(config_name="agent", plugins=[SimpleNamespace(name="removed")], flow_plugin_specs=None)
     provider._get_runtime_state = lambda session: state
     provider.config_manager = SimpleNamespace(get_config=lambda name: {"plugins": ["new", {"name": "disabled", "enabled": False}]})
     assert provider.references_plugin(object(), "removed")

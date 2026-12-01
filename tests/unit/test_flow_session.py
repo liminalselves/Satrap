@@ -254,6 +254,32 @@ class TestRealWorkflowCommit:
 
 
 class TestCAS:
+    @pytest.mark.asyncio
+    async def test_prepared_restart_reads_snapshot_from_bound_scope(self, tmp_path):
+        """候选装配不清除旧运行代次, 接管后快照读取实际对话的状态"""
+        db = database(tmp_path / "messages.db")
+        archive = _archive(db, 0)
+        adapter = FlowAdapter(archive)
+        event = make_event(adapter, SCOPE, "消息", 1)
+        flow_store = FlowStore(db, SCOPE.adapter_id, "restart")
+        flow_store.commit_states_by_scope_key(SCOPE.key, "", "old", 0, [
+            StateCommit("state", "旧实例快照", base_version=0, covers_to=0, run_id="old"),
+        ])
+        flow_store.begin_run_token(SCOPE.key, "w1", "old")
+        candidate = AsyncFlowSession(
+            "candidate", flow=_threshold_flow(snapshot=True), model_resolver=static_model_resolver(),
+            db_path=str(db), flow_name="restart", message_store=archive,
+        )
+        try:
+            await candidate.initialize_for_restart()
+            assert flow_store.run_token_active(SCOPE.key, "old")
+            await candidate.observe(event)
+            state = await candidate.workflows()["w1"].tools_manager.execute_tool("snapshot_read", {"state_id": "state"})
+            assert state["content"] == "旧实例快照"
+            assert not flow_store.run_token_active(SCOPE.key, "old")
+        finally:
+            await candidate.close_flow_nodes()
+
     def test_state_conflict_rejected(self):
         """并发写同一状态槽: base_version 不一致时提交被拒"""
         db = Path(tempfile.mkdtemp()) / "p.db"
@@ -882,6 +908,7 @@ class TestRuntimeIntegration:
         import yaml
         from satrap.edictum.plugin.catalog import PluginCatalog
         from satrap.edictum.plugin.config import PluginConfigManager
+        from satrap.edictum.plugin.spec import parse_plugin_specs
 
         plugin = tmp_path / "plugins" / "probe"
         plugin.mkdir(parents=True)
@@ -889,6 +916,7 @@ class TestRuntimeIntegration:
             "name": "probe", "version": "1", "flow": {"workflow": {}},
         }), encoding="utf-8")
         catalog = PluginCatalog(tmp_path / "plugins", tmp_path / "unused")
+        specs = parse_plugin_specs(["probe"], catalog)
         configs = PluginConfigManager(tmp_path / "plugin-config")
         configs.save_execution("probe", False, 0)
         db = database(tmp_path / "messages.db")
@@ -896,7 +924,7 @@ class TestRuntimeIntegration:
         installer = AsyncMock()
         disabled = AsyncFlowSession(
             "disabled-workflow-plugin", model_resolver=static_model_resolver(MockLLM()), flow=workflow_flow(plugins="probe"),
-            plugin_catalog=catalog, plugin_config=configs, plugin_installer=installer,
+            plugin_catalog=catalog, plugin_config=configs, plugin_installer=installer, plugin_specs=specs,
             db_path=str(db), message_store=store)
         try:
             with pytest.raises(ValueError, match="流程定义存在错误"):
@@ -911,7 +939,7 @@ class TestRuntimeIntegration:
         configs.save_execution("probe", True, 1)
         enabled = AsyncFlowSession(
             "enabled-workflow-plugin", model_resolver=static_model_resolver(MockLLM()), flow=workflow_flow(plugins="probe"),
-            plugin_catalog=catalog, plugin_config=configs, plugin_installer=installer,
+            plugin_catalog=catalog, plugin_config=configs, plugin_installer=installer, plugin_specs=specs,
             db_path=str(db), message_store=store)
         try:
             await enabled._async_init()
