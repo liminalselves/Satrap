@@ -40,6 +40,31 @@ describe("pages/Chat/AskUserPanel", () => {
       expect(html).toContain('拒绝');
     });
 
+    it('在一次批量变更审批中展示新建、修改、移动和删除', () => {
+      const html = renderToStaticMarkup(
+        <AskUserPanel request={{ requestId: 'patch-1', question: '是否批准本次操作?', options: ['批准本次', '拒绝'],
+          approval: { tool: 'apply_patch', operation: 'file_write', description: '批量变更 5 个文件',
+            action: { files: [
+              { path: 'src/a.py', diff: '-old\n+new' },
+              { path: 'tests/a.py', diff: '+test', existed: false },
+              { path: 'tests/__init__.py', diff: '', existed: false },
+              { path: 'src/b.py', diff: '', operation: 'move', new_path: 'lib/b.py' },
+              { path: 'src/old.py', diff: '-old_module', operation: 'delete' },
+            ] } } }}
+          answer="" queueLength={1} submitting={false} onAnswerChange={vi.fn()} onSubmit={vi.fn()} />,
+      );
+      expect(html).toContain('>src/a.py</summary>');
+      expect(html).toContain('>新建 tests/a.py</summary>');
+      expect(html).toContain('>新建 tests/__init__.py</summary>');
+      expect(html).toContain('-old\n+new</pre>');
+      expect(html).toContain('+test</pre>');
+      expect(html).toContain('空文件</pre>');
+      expect(html).toContain('移动 src/b.py → lib/b.py');
+      expect(html).toContain('删除 src/old.py</summary>');
+      expect(html).toContain('-old_module</pre>');
+      expect(html.match(/批准本次/g)).toHaveLength(1);
+    });
+
     it('渲染结构化选项和当前选中状态', () => {
       const html = renderToStaticMarkup(
         <AskUserPanel

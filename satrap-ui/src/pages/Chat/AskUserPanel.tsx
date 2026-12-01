@@ -35,6 +35,10 @@ export function AskUserPanel({
   if (request.approval) {
     const { tool, description, action } = request.approval;
     const isShell = tool === 'shell';
+    const files = tool === 'apply_patch' && Array.isArray(action.files)
+      ? action.files.filter((file): file is { path: string; diff: string; existed?: boolean; operation?: string; new_path?: string } =>
+          typeof file?.path === 'string' && typeof file?.diff === 'string')
+      : [];
     return (
       <div className="surface surface-strong tint-accent mb-2 rounded-2xl px-4 py-3" data-ask-user-panel data-approval>
         <div className="flex items-center justify-between gap-3 text-sm font-medium text-accent">
@@ -51,6 +55,18 @@ export function AskUserPanel({
                 {typeof action.interpreter === 'string' && <p className="break-all text-fg-2">Shell: {action.interpreter}</p>}
               </>
             ) : <p className="whitespace-pre-wrap break-words text-fg-2">{description}</p>}
+            {files.map((file) => {
+              if (file.operation === 'move' && typeof file.new_path === 'string') {
+                return <p key={file.path} className="break-all text-fg-2">移动 {file.path} → {file.new_path}</p>;
+              }
+              const prefix = file.operation === 'delete' ? '删除 ' : file.existed === false ? '新建 ' : '';
+              return (
+                <details key={file.path}>
+                  <summary className="cursor-pointer select-none break-all text-fg-2">{prefix}{file.path}</summary>
+                  <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-glass p-3">{file.diff || '空文件'}</pre>
+                </details>
+              );
+            })}
             <details>
               <summary className="cursor-pointer select-none text-fg-3">查看完整操作参数</summary>
               <pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-line bg-glass p-3 whitespace-pre-wrap break-all">{JSON.stringify(action, null, 2)}</pre>
