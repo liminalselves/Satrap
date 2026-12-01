@@ -1022,11 +1022,26 @@ async def test_tool_schema_rejects_stringified_and_invalid_nested_arguments(asyn
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_tool_schema_validates_decimal_multiple_of_exactly(asynchronous: bool) -> None:
+@pytest.mark.parametrize("layout", ["inline", "reference", "same-dialect", "older-dialect", "local-scope"])
+async def test_tool_schema_validates_decimal_multiple_of_exactly(
+    asynchronous: bool, layout: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """金额按十进制整除校验, 同步和异步入口保留传入业务工具的数值"""
-    schema = {"payment": {"type": "object", "properties": {
-        "amount": {"type": "number", "multipleOf": 0.01},
-    }}}
+    dialect = "https://json-schema.org/draft/2020-12/schema"
+    amount: dict[str, Any] = {"type": "number", "multipleOf": 0.01}
+    if layout == "same-dialect":
+        amount["$schema"] = dialect
+    elif layout == "older-dialect":
+        amount["$schema"] = "http://json-schema.org/draft-07/schema#"
+    elif layout == "local-scope":
+        amount = {
+            "$schema": dialect,
+            "$id": "https://schemas.example.test/payment-amount",
+            "$ref": "#/$defs/unit",
+            "$defs": {"unit": amount},
+        }
+    field = amount if layout == "inline" else {"$ref": "#/$defs/amount"}
+    schema = {"payment": {"type": "object", "properties": {"amount": field}}}
     executed: list[float] = []
 
     class PaymentTool(_tool_calling_Tool):
@@ -1045,10 +1060,20 @@ async def test_tool_schema_validates_decimal_multiple_of_exactly(asynchronous: b
 
     if asynchronous:
         async_manager = AsyncToolsManager()
-        async_manager.register_tool(AsyncPaymentTool("payment", "提交金额", schema))
+        async_tool = AsyncPaymentTool("payment", "提交金额", schema)
+        async_manager.register_tool(async_tool)
+        tool = async_tool
     else:
         sync_manager = _tool_calling_ToolsManager()
-        sync_manager.register_tool(PaymentTool("payment", "提交金额", schema))
+        sync_tool = PaymentTool("payment", "提交金额", schema)
+        sync_manager.register_tool(sync_tool)
+        tool = sync_tool
+    definition = tool.get_tool_defined()
+    parameters = definition["function"]["parameters"]
+    parameters["$schema"] = dialect
+    if layout != "inline":
+        parameters["$defs"] = {"amount": amount}
+    monkeypatch.setattr(tool, "get_tool_defined", lambda: definition)
     amounts = [0.30, 0.29, -0.29, 2, 0.291, 0.30000000000000004]
     for index, amount in enumerate(amounts):
         params = {"payment": {"amount": amount}}

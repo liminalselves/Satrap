@@ -10,6 +10,7 @@ from fractions import Fraction
 from functools import cache
 from math import isfinite
 
+from attrs import fields
 from jsonschema.exceptions import ValidationError
 from jsonschema.protocols import Validator
 from jsonschema.validators import extend, validator_for
@@ -43,8 +44,6 @@ def _exact_multiple_validator(base: type[Validator]) -> type[Validator]:
     - 按原方言校验且使用精确整除的小数校验器
     """
     native = base.VALIDATORS.get("multipleOf")
-    if native is None:
-        return base
 
     def multiple_of(validator: Validator, divisor: Any, value: Any, schema: Any) -> Iterator[ValidationError]:
         """
@@ -68,9 +67,33 @@ def _exact_multiple_validator(base: type[Validator]) -> type[Validator]:
             elif Fraction(str(value)) % Fraction(str(divisor)):
                 yield ValidationError("数值无法被 multipleOf 整除")
             return
-        yield from native(validator, divisor, value, schema)
+        if native is not None:
+            yield from native(validator, divisor, value, schema)
 
-    return extend(base, {"multipleOf": multiple_of})
+    extended = extend(base, {"multipleOf": multiple_of} if native is not None else {})
+    native_evolve = extended.evolve
+
+    def evolve(validator: Validator, **changes: Any) -> Validator:
+        """
+        沿用库的子 Schema 方言选择和引用上下文, 保留精确数值校验
+
+        参数:
+        - validator: 正在下降到子 Schema 的校验器
+        - changes: 需要应用到新校验器的变更, 含子 Schema 或引用解析位置
+
+        返回:
+        - 保留引用作用域和小数整除校验的子 Schema 校验器
+        """
+        child = native_evolve(validator, **changes)
+        if type(child) is extended:
+            return child
+        child_class = _exact_multiple_validator(type(child))
+        parameters = {field.alias: getattr(child, field.name) for field in fields(type(child)) if field.init}
+        # 复制库选定的构造参数, 包含当前引用解析位置和 registry
+        return child_class(**parameters)
+
+    setattr(extended, "evolve", evolve)   # 仅扩展本工具创建的类, 不改变全局方言注册表
+    return extended
 
 
 class _ToolsRegistry(Generic[_ToolT]):
