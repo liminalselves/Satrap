@@ -24,7 +24,8 @@ from .file_snapshot import FileVersion, LINE_END, ReadObservation, file_stamp, g
 
 
 _END_OF_ROW = re.compile(rb"(?:" + LINE_END.pattern + rb")\Z")
-_MATCH_LINE_END = rb"(?:\r\n|\r(?!\n)|(?<!\r)\n|[\v\f\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9])"
+_FILE_NEWLINE = re.compile(rb"\r\n|\r|\n")
+_MATCH_FILE_NEWLINE = rb"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
 
 
 class FileEditError(ValueError):
@@ -212,9 +213,19 @@ def _require_coverage(observed: ReadObservation, first: int, last: int) -> None:
 
 
 def _encode_text(value: str, original: bytes, fallback: bytes) -> bytes:
-    """编码新文本 value, 优先沿用被替换字节 original 中的换行方式"""
-    endings = (match.group() for match in LINE_END.finditer(original))
-    return LINE_END.sub(lambda _: next(endings, fallback), value.encode("utf-8"))
+    """
+    编码待写文本, 只转换文件换行符以保留 Unicode 正文
+
+    参数:
+    - value: 模型提供的待写文本
+    - original: 被替换的原始字节, 优先沿用其中的 CRLF, LF 或 CR
+    - fallback: 新增文件换行时使用的缺省字节
+
+    返回:
+    - 保留正文且沿用原文件换行风格的 UTF-8 字节
+    """
+    endings = (match.group() for match in _FILE_NEWLINE.finditer(original))
+    return _FILE_NEWLINE.sub(lambda _: next(endings, fallback), value.encode("utf-8"))
 
 
 def _patches(
@@ -249,13 +260,14 @@ def _patches(
             expected = item["expected_old"]
             if not isinstance(expected, str):
                 raise FileEditError("invalid_arguments", "expected_old 必须为文本")
-            normalized = LINE_END.sub(b"\n", original)
-            expected_text = LINE_END.sub(b"\n", expected.encode("utf-8"))
-            if expected_text != normalized and (newline is None or expected_text != normalized[:-1]):
+            normalized = _FILE_NEWLINE.sub(b"\n", original)
+            expected_text = _FILE_NEWLINE.sub(b"\n", expected.encode("utf-8"))
+            visible = _FILE_NEWLINE.sub(b"\n", original[:newline.start()]) if newline is not None else normalized
+            if expected_text not in (normalized, visible):
                 raise FileEditError("expected_old_mismatch", "指定行的原文与 expected_old 不符", lines=(first, last))
         replacement = b""
         if new:
-            logical = LINE_END.sub(b"\n", new.encode("utf-8")).removesuffix(b"\n")
+            logical = _FILE_NEWLINE.sub(b"\n", new.encode("utf-8")).removesuffix(b"\n")
             replacement = _encode_text(logical.decode("utf-8"), original, fallback)
             if newline is not None:
                 replacement += newline.group()
@@ -265,8 +277,8 @@ def _patches(
     old, replace_all = item.get("old"), item.get("replace_all", False)
     if not isinstance(old, str) or not old or not isinstance(replace_all, bool):
         raise FileEditError("invalid_arguments", "文本模式需要非空 old 和布尔值 replace_all")
-    fragments = LINE_END.split(old.encode("utf-8"))
-    literal = _MATCH_LINE_END.join(re.escape(fragment) for fragment in fragments)
+    fragments = _FILE_NEWLINE.split(old.encode("utf-8"))
+    literal = _MATCH_FILE_NEWLINE.join(re.escape(fragment) for fragment in fragments)
     matches = re.finditer(rb"(?=(" + literal + rb"))", body)
     found: list[_Patch] = []
     for match in matches:
@@ -312,7 +324,7 @@ def prepare_change(
     body = (before or b"").removeprefix(BOM_UTF8)
     bom = BOM_UTF8 if before and before.startswith(BOM_UTF8) else b""
     starts = [0] if body else []
-    first_ending = LINE_END.search(body)
+    first_ending = _FILE_NEWLINE.search(body)
     fallback = first_ending.group() if first_ending else os.linesep.encode("ascii")
     starts.extend(match.end() for match in LINE_END.finditer(body) if match.end() < len(body))
     if operation == "write_file":

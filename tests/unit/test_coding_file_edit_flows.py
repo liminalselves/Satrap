@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -48,6 +49,40 @@ async def _read(tools, path: Path, **pagination) -> str:
     page = await _execute(tools, "read_file", path=str(path), **pagination)
     assert "read_version=" in page, page
     return page.splitlines()[0].split("read_version=", 1)[1].removesuffix(")")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_file_tools_preserve_unicode_separators_in_json(tmp_path, asynchronous):
+    """新建, 覆盖, 追加和文本替换保留 JSON 字符串里的 Unicode 分隔符"""
+    session, tools = await _session(tmp_path, asynchronous, "json-content")
+    target = tmp_path / "content.json"
+    original = {"label": "a\u2028b\u2029c\u0085d"}
+    document = json.dumps(original, ensure_ascii=False)
+    try:
+        result = await _execute(tools, "write_file", path=str(target), content=document)
+        assert result["ok"]
+        assert target.read_bytes() == document.encode("utf-8")
+        assert json.loads(target.read_bytes()) == original
+
+        version = await _read(tools, target)
+        updated = json.dumps({"label": "x\u2028y"}, ensure_ascii=False)
+        result = await _execute(tools, "write_file", path=str(target), content=updated, read_version=version)
+        assert result["ok"] and target.read_bytes() == updated.encode("utf-8")
+
+        version = await _read(tools, target)
+        result = await _execute(tools, "edit_file", path=str(target), old="x\u2028y", new="z\u2028w",
+                                read_version=version)
+        assert result["ok"] and json.loads(target.read_bytes()) == {"label": "z\u2028w"}
+
+        version = await _read(tools, target)
+        tail = json.dumps({"tail": "e\u2029f"}, ensure_ascii=False)
+        result = await _execute(tools, "write_file", path=str(target), content="\n" + tail, append=True,
+                                read_version=version)
+        assert result["ok"]
+        assert target.read_bytes() == ('{"label": "z\u2028w"}' + os.linesep + tail).encode("utf-8")
+    finally:
+        reset_plugin_state(session)
 
 
 @pytest.mark.asyncio
