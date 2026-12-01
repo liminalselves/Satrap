@@ -11,9 +11,10 @@ from typing import Any
 import os
 import re
 
-from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
+from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from .approval import _parse_integer_argument
+from .file_snapshot import read_file_page
 from .subagent_context import background_exploration
 from .paths import (
     _tool_root,
@@ -21,7 +22,6 @@ from .paths import (
     _resolve_path,
     _resolve_grep_file,
     _FileProtectionMixin,
-    _read_file_page,
     _tool_environment,
     _session_sandbox_root,
 )
@@ -33,10 +33,10 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
     recovery_policy = "retry"
 
     tool_name = "read_file"
-    description = "按行分页读取代码或纯文本；PDF、Office 文档、图片和视频使用 read_document（若已提供）"
+    description = "分页读取代码或纯文本，行号从 1 开始，修改前取得 read_version。文档和媒体使用 read_document（若有）"
     params_dict = {
         "path": {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"},
-        "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "起始行偏移"},
+        "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "从 0 开始的行偏移"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "最多读取多少行"},
     }
 
@@ -90,7 +90,8 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         """
         try:
             read, start, page_size = self._prepare_read(path, offset, limit)
-            return read.read_sync(lambda target: _read_file_page(target, start, page_size))
+            page = read.read_sync(lambda target: read_file_page(target, start, page_size))
+            return page.render(read.session)
         except Exception as error:
             return read_error(error)
 

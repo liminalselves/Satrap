@@ -674,6 +674,10 @@ async def test_factory_protected_directories_isolated(tmp_path, monkeypatch, asy
                 "glob_files": {"pattern": f"{directory}/*.txt"},
                 "grep_files": {"pattern": "marker", "path": directory},
             }[tool_name]
+            if tool_name == "write_file" and not denied:
+                reader = tools[index]["read_file"]
+                page = await reader.execute(relative) if asynchronous else reader.execute(relative)
+                arguments["read_version"] = page.splitlines()[0].split("read_version=", 1)[1].removesuffix(")")
             result = await tool.execute(**arguments) if asynchronous else tool.execute(**arguments)
             if tool_name in {"glob_files", "grep_files"}:
                 assert ("sample.txt" not in result) == denied, (index, directory, result)
@@ -681,7 +685,9 @@ async def test_factory_protected_directories_isolated(tmp_path, monkeypatch, asy
                 assert ("拒绝读取" in result) == denied, (index, directory, result)
                 assert ("original-marker" not in result) == denied
             else:
-                assert ("拒绝" in result) == denied, (index, directory, result)
+                assert result["ok"] is not denied, (index, directory, result)
+                if denied:
+                    assert "拒绝" in result["error"]
                 assert target.read_text(encoding="utf-8") == ("original-marker" if denied else "changed-marker")
 
     for index in [0, 1, 2, 3, 0]:
@@ -774,7 +780,8 @@ async def test_native_write_rechecks_live_platform_route(tmp_path, monkeypatch, 
         with bind_call_origin(origin):
             result = tool.execute("result.txt", "must-not-write")
             result = await result if asynchronous else result
-        assert "来源 Agent 路由已经变化" in result
+        assert result["error_type"] == "permission_denied"
+        assert "来源 Agent 路由已经变化" in result["error"]
         assert not (tmp_path / "result.txt").exists()
     finally:
         set_current_adapter_manager(previous)

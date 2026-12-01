@@ -75,7 +75,13 @@ bash/sh 非交互运行, 不读取个人登录配置或继承 `BASH_ENV`/`ENV` �
 
 命令分级支持 POSIX 引号、换行和常见嵌套 Shell, 动态展开保守按高风险处理。它提供审批辅助, 不是操作系统沙箱; 已批准的本机命令仍具有运行进程的系统权限。
 
-工具的 `required` 与 `execute` 默认值一致：`read_file` 只需 `path`，`list_dir` 可空参数，`todo_write` 只需 `operation`。数组、枚举和数值范围直接写入 JSON Schema，例如 `search_replace.replacements` 的每项必须包含 `old` 和 `new`。
+### 文件读取与修改
+
+`read_file` 的 `offset` 从 0 开始。返回结果包含从 1 开始的行号、当前页范围和 `read_version`。同一工作流对同一版本的分页读取会合并已读范围。触及分页上限时可以缩小 `limit` 补读。单行超过 16 KiB 或无法无损解码时，该行不具备修改所需的已读证据。文件变化后要重新读取获得新版本。
+
+- `edit_file` 传入 `path`、`read_version` 和 `new`。默认文本模式还需 `old`，匹配多处时可用 `replace_all: true`，并读全所有匹配行。设置 `mode: "lines"` 时传入 `start_line` 和 `end_line`，范围包含首尾两行。此模式可传 `expected_old` 核对原文，传 `new: ""` 删除整段。
+- `search_replace` 接受同一版本上的多个文本或行范围替换。工具在原文上定位所有项。任一项校验失败或范围重叠时取消整个请求，错误包含对应的替换项序号。
+- `write_file` 新建文件时可省略版本。覆盖已有文件前需读全，追加需读到当前最后一行。空文件需先成功读取。
 
 ## 三档审批
 

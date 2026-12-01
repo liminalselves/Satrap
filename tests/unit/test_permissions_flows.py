@@ -155,9 +155,9 @@ async def test_permission_plugin_lifetime_and_real_coding_execution(tmp_path, mo
         assert "/approve: 切换执行审批" in help_text
         assert "None" not in help_text and "可信原生命令" not in help_text
         tool = session.tools_manager.tools["write_file"]
-        assert "已写入" in await _await(tool.execute("test.txt", "approved"))
+        assert (await _await(tool.execute("test.txt", "approved")))["ok"]
         assert "计划模式" in await command("/plan on")
-        assert "计划模式" in await _await(tool.execute("test.txt", "blocked"))
+        assert "计划模式" in (await _await(tool.execute("test.txt", "blocked")))["error"]
         await _await(session.uninstall_plugin("satrap_coding"))
         assert session_approval(session) is engine and engine.mode == "full-access" and not engine.plan_mode
         assert "已切换" in await command("/approve mode auto")

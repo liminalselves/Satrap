@@ -1,224 +1,91 @@
-"""
-同步文件修改与批量替换工具
-
-复用公共业务规则, 根据操作性质协调会话交互与文件执行
-"""
-
+"""同步文件写入, 精确修改和批量替换入口"""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import cast
 
-from satrap.core.approval.policy import PermissionEngine, RiskLevel
+from satrap.core.approval.policy import RiskLevel
 from satrap.core.utils.TCBuilder import Tool
 from satrap.edictum import SimpleSession
-from .validation import require_bound_session
+
 from .approval import _approve_sync
-from .file_io import prepare_change
-from .paths import _tool_root, _resolve_path, _FileProtectionMixin, _execution_guard, _full_access, _in_sandbox
+from .validation import require_bound_session
+from .write_core import _EditFileCore, _FileWriteCore, _SearchReplaceCore, _WriteFileCore
 
-from satrap.core.log import logger
 
-class WriteFileTool(_FileProtectionMixin, Tool):
-    """写入/追加工作区内文件 (写操作走审批)"""
+class _SyncFileWriter(_FileWriteCore, Tool):
+    """在同步工具入口协调审批与原子提交"""
 
-    tool_name = "write_file"
-    description = "新建或覆盖文件；append=true 时追加到末尾。只改局部内容时优先用 edit_file"
-    params_dict = {
-        "path": {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"},
-        "content": {"type": "string", "description": "要写入的完整内容"},
-        "append": {"type": "boolean", "default": False, "description": "true 追加，false 覆盖"},
-    }
-
-    def __init__(self, engine: PermissionEngine) -> None:
+    def _run(self, path: str, read_version: str | None, changes: Mapping[str, object]) -> dict[str, object] | str:
         """
-        初始化 WriteFileTool
+        固定修改内容, 等待审批并提交
 
         参数:
-        - engine: 执行引擎
+        - path: 请求的文件路径
+        - read_version: 当前工作流通过 read_file 取得的文件版本
+        - changes: 写入或替换参数
         """
-        super().__init__()
-        self.engine = engine
-        self._session: SimpleSession | None = None
+        session = require_bound_session(cast(SimpleSession | None, self._session), self.get_tool_name())
+        try:
+            target, check = self._target(path)
+            change = self._prepare(target, session, read_version, changes)
+        except (OSError, ValueError) as error:
+            return self._write_error(error)
+        if self._requires_approval(change, session):
+            action = change.action()
+            allowed, message = _approve_sync(
+                session, self.engine, "file_write", RiskLevel.WRITE, f"{self.tool_name} {target}",
+                action=action, tool_name=self.get_tool_name(),
+            )
+            if not allowed:
+                return message
+        return change.commit(check)
 
-    def execute(self, path: str, content: str, append: bool = False) -> str:
+
+class WriteFileTool(_WriteFileCore, _SyncFileWriter):
+    """同步执行文件写入或追加"""
+
+    def execute(self, path: str, content: str, append: bool = False, *, read_version: str | None = None) -> dict[str, object] | str:
         """
-        同步执行文件修改, 全部校验通过后请求审批
+        验证修改证据后执行操作
 
         参数:
-        - path: 文件路径, 绝对路径或相对工作区路径
+        - path: 文件路径
         - content: 写入内容
-        - append: 是否追加, 默认 False 表示覆盖
-
-        返回:
-        - 成功说明, 输入或读写错误, 或审批拒绝说明; 未绑定会话时抛出 RuntimeError
+        - append: 是否追加到文件结尾, 默认为覆盖
+        - read_version: 当前版本, 仅新建文件时可以省略
         """
-        # Step.1 冻结实际修改内容和执行边界
-        session = require_bound_session(self._session, self.tool_name)
-        try:
-            root = _tool_root(self)
-            abs_path = _resolve_path(path, root, full_access=_full_access(self))
-            check = _execution_guard(self, self.engine, abs_path)
-            check()
-            change = prepare_change(abs_path, self.tool_name, content=content, append=append)
-        except (OSError, ValueError) as error:
-            logger.warning(f"[satrap_coding] 文件准备失败: {error}")
-            return f"错误: {error}"
-        # Step.2 沙箱内免审批, 其余提交精确动作
-        if not _in_sandbox(abs_path, session, self.sandbox_root):
-            allowed, message = _approve_sync(
-                session, self.engine, "file_write", RiskLevel.WRITE, f"{self.tool_name} {abs_path}",
-                action=change.action(), tool_name=self.tool_name)
-            if not allowed:
-                return message
-        # Step.3 在实际写入线程内重新检查并提交
-        return change.commit(check)
+        return self._run(path, read_version, {"content": content, "append": append})
 
-    def _bind(self, session: SimpleSession) -> None:
+class EditFileTool(_EditFileCore, _SyncFileWriter):
+    """同步执行单个文本或行范围替换"""
+
+    def execute(
+        self, path: str, new: str, read_version: str, *, mode: str = "text", **changes: object,
+    ) -> dict[str, object] | str:
         """
-        在工具注册前绑定所属会话
+        验证修改证据后执行操作
 
         参数:
-        - session: 工具后续执行使用的会话
+        - path: 文件路径
+        - new: 替换文本, 按行模式下空文本删除所选行
+        - read_version: read_file 返回的当前版本
+        - mode: text 精确匹配或 lines 按行替换
+        - changes: 文本模式传 old 和可选的 replace_all, 行模式传 1 基闭区间 start_line 和 end_line,
+          可用 expected_old 校验选中行的原文
         """
-        self._session = session
+        return self._run(path, read_version, {"mode": mode, "new": new, **changes})
 
+class SearchReplaceTool(_SearchReplaceCore, _SyncFileWriter):
+    """同步执行原始版本上的批量替换"""
 
-class EditFileTool(_FileProtectionMixin, Tool):
-    """精确替换工作区内文件内容 (写操作走审批)"""
-
-    tool_name = "edit_file"
-    description = "把文件中的精确原文 old 替换为 new，适合小范围修改；多处不同位置修改可用 search_replace"
-    params_dict = {
-        "path": {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"},
-        "old": {"type": "string", "description": "必须精确匹配的原文"},
-        "new": {"type": "string", "description": "替换后的内容"},
-        "replace_all": {"type": "boolean", "default": False, "description": "true 替换全部匹配，false 只替换第一处"},
-    }
-
-    def __init__(self, engine: PermissionEngine) -> None:
+    def execute(self, path: str, replacements: list[dict[str, object]], read_version: str) -> dict[str, object] | str:
         """
-        初始化 EditFileTool
+        验证修改证据后执行操作
 
         参数:
-        - engine: 执行引擎
+        - path: 文件路径
+        - replacements: 一起在原始文件上定位的替换项
+        - read_version: read_file 返回的当前版本
         """
-        super().__init__()
-        self.engine = engine
-        self._session: SimpleSession | None = None
-
-    def execute(self, path: str, old: str, new: str, replace_all: bool = False) -> str:
-        """
-        同步执行文件修改, 全部校验通过后请求审批
-
-        参数:
-        - path: 文件路径, 绝对路径或相对工作区路径
-        - old: 需要匹配的原文
-        - new: 替换后的文本
-        - replace_all: 是否替换全部匹配, 默认 False 仅替换首处
-
-        返回:
-        - 成功说明, 输入或读写错误, 或审批拒绝说明; 未绑定会话时抛出 RuntimeError
-        """
-        # Step.1 冻结实际修改内容和执行边界
-        session = require_bound_session(self._session, self.tool_name)
-        try:
-            root = _tool_root(self)
-            abs_path = _resolve_path(path, root, full_access=_full_access(self))
-            check = _execution_guard(self, self.engine, abs_path)
-            check()
-            change = prepare_change(abs_path, self.tool_name, old=old, new=new, replace_all=replace_all)
-        except (OSError, ValueError) as error:
-            logger.warning(f"[satrap_coding] 文件准备失败: {error}")
-            return f"错误: {error}"
-        # Step.2 沙箱内免审批, 其余提交精确动作
-        if not _in_sandbox(abs_path, session, self.sandbox_root):
-            allowed, message = _approve_sync(
-                session, self.engine, "file_write", RiskLevel.WRITE, f"{self.tool_name} {abs_path}",
-                action=change.action(), tool_name=self.tool_name)
-            if not allowed:
-                return message
-        # Step.3 在实际写入线程内重新检查并提交
-        return change.commit(check)
-
-    def _bind(self, session: SimpleSession) -> None:
-        """
-        在工具注册前绑定所属会话
-
-        参数:
-        - session: 工具后续执行使用的会话
-        """
-        self._session = session
-
-
-class SearchReplaceTool(_FileProtectionMixin, Tool):
-    """批量精确替换: 一个文件内多对 old->new (类似 IDE search & replace)"""
-
-    tool_name = "search_replace"
-    description = "在同一文件中批量替换多组精确原文；每组可单独选择替换首处或全部匹配"
-    params_dict = {
-        "path": {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"},
-        "replacements": {
-            "type": "array", "minItems": 1,
-            "items": {
-                "type": "object",
-                "properties": {
-                    "old": {"type": "string", "minLength": 1, "description": "必须精确匹配的原文"},
-                    "new": {"type": "string", "description": "替换后的内容"},
-                    "replace_all": {"type": "boolean", "default": False, "description": "是否替换全部匹配"},
-                },
-                "required": ["old", "new"], "additionalProperties": False,
-            },
-            "description": "替换列表，按顺序执行",
-        },
-    }
-
-    def __init__(self, engine: PermissionEngine) -> None:
-        """
-        初始化 SearchReplaceTool
-
-        参数:
-        - engine: 执行引擎
-        """
-        super().__init__()
-        self.engine = engine
-        self._session: SimpleSession | None = None
-
-    def execute(self, path: str, replacements: list[dict[str, object]]) -> str:
-        """
-        同步执行文件修改, 全部校验通过后请求审批
-
-        参数:
-        - path: 文件路径, 绝对路径或相对工作区路径
-        - replacements: 替换项列表, 全部通过校验后才审批和写入
-
-        返回:
-        - 成功说明, 输入或读写错误, 或审批拒绝说明; 未绑定会话时抛出 RuntimeError
-        """
-        # Step.1 冻结实际修改内容和执行边界
-        session = require_bound_session(self._session, self.tool_name)
-        try:
-            root = _tool_root(self)
-            abs_path = _resolve_path(path, root, full_access=_full_access(self))
-            check = _execution_guard(self, self.engine, abs_path)
-            check()
-            change = prepare_change(abs_path, self.tool_name, replacements=replacements)
-        except (OSError, ValueError) as error:
-            logger.warning(f"[satrap_coding] 文件准备失败: {error}")
-            return f"错误: {error}"
-        # Step.2 沙箱内免审批, 其余提交精确动作
-        if not _in_sandbox(abs_path, session, self.sandbox_root):
-            allowed, message = _approve_sync(
-                session, self.engine, "file_write", RiskLevel.WRITE, f"{self.tool_name} {abs_path}",
-                action=change.action(), tool_name=self.tool_name)
-            if not allowed:
-                return message
-        # Step.3 在实际写入线程内重新检查并提交
-        return change.commit(check)
-
-    def _bind(self, session: SimpleSession) -> None:
-        """
-        在工具注册前绑定所属会话
-
-        参数:
-        - session: 工具后续执行使用的会话
-        """
-        self._session = session
+        return self._run(path, read_version, {"replacements": replacements})

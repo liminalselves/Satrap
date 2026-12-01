@@ -17,7 +17,8 @@ from .file_core import (
     _GrepFilesToolCore,
     _TodoWriteToolCore,
 )
-from .paths import _tool_environment, _read_file_page
+from .file_snapshot import read_file_page
+from .paths import _tool_environment
 
 class AsyncReadFileTool(_ReadFileToolCore, AsyncTool):
     async def execute(self, path: str, offset: int = 0, limit: int = 200) -> str:
@@ -34,7 +35,8 @@ class AsyncReadFileTool(_ReadFileToolCore, AsyncTool):
         """
         try:
             read, start, page_size = self._prepare_read(path, offset, limit)
-            return await read.read_async(lambda target: _read_file_page(target, start, page_size))
+            page = await read.read_async(lambda target: read_file_page(target, start, page_size))
+            return page.render(read.session)
         except Exception as error:
             return read_error(error)
 

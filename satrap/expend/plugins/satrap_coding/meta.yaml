@@ -49,10 +49,10 @@ tools:
   shell_control: 查询、读取、等待或取消已审批的异步后台命令
   subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, worker 支持单项执行
   subagent_control: 查询、等待或取消异步后台探索, 也可向指定任务补充指令
-  read_file: 分页读取单个文件, 外部文件按宿主三档模式审批
-  write_file: 写入或追加内容到工作区内文件 (需批准)
-  edit_file: 在文件中精确替换一段文本 (old -> new)
-  search_replace: 在一个文件内批量执行多对精确文本替换
+  read_file: 分页读取单个文件并返回行号和编辑版本, 外部文件按宿主三档模式审批
+  write_file: 新建文件, 或在读取已有文件后覆盖或追加
+  edit_file: 按读到的版本精确匹配文本或替换指定行范围
+  search_replace: 基于同一个已读版本批量替换互不重叠的文本或行范围
   todo_write: 管理任务清单, 用于多步任务跟踪
   list_dir: 列出工作区内目录内容
   glob_files: 按 glob 模式递归搜索文件

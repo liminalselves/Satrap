@@ -13,6 +13,7 @@ from satrap.expend.plugins.satrap_coding.core.command_gate import classify_comma
 from satrap.expend.plugins.satrap_coding.core.goal_state import GoalState
 from satrap.core.approval.policy import PermissionDecision, PermissionEngine, RiskLevel
 from satrap.core.memory.store import MemoryStore
+import re
 import tracemalloc
 from typing import Iterator, Callable, cast
 from satrap.expend.plugins.satrap_coding.tools import get_tools
@@ -21,20 +22,25 @@ from satrap.core.APICall.LLMCall import AsyncLLM, LLM
 from satrap.core.type import LLMCallResponse, LLMCallStreamEvent
 from satrap.edictum import AsyncSimpleSession, SimpleSession
 from unittest.mock import AsyncMock, Mock
-from satrap.expend.plugins.satrap_coding.tools import async_interaction, async_write, sync_interaction, sync_write
+from satrap.expend.plugins.satrap_coding.tools import async_interaction, async_write, sync_interaction, sync_write, write_core
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
+from satrap.expend.plugins.satrap_coding.tools.file_snapshot import read_file_page
+from satrap.expend.plugins.satrap_coding.tools.async_read import AsyncReadFileTool
+from satrap.expend.plugins.satrap_coding.tools.sync_read import ReadFileTool
 import json
+
+def _read_version(page: str) -> str:
+    """提取 read_file 首页首行的真实版本号"""
+    token = re.search(r"read_version=([a-f0-9]+)\)$", page.split("\n", 1)[0])
+    assert token is not None, page
+    return token[1]
+
 
 def test_coding_contract_and_validation_preserve_behavior():
     from satrap.core.approval import ApprovalRequest as PublicApprovalRequest
-    from satrap.core.type.coding import ReplacementPair
-    from satrap.expend.plugins.satrap_coding.tools.validation import prepare_replacements, require_bound_session
-    from typing import get_type_hints
+    from satrap.expend.plugins.satrap_coding.tools.validation import require_bound_session
 
     assert PublicApprovalRequest is ApprovalRequest
-    assert get_type_hints(prepare_replacements)["return"] == list[ReplacementPair] | str
-    assert prepare_replacements("old", [{"old": "old", "new": "new"}]) == [("old", "new", False)]
-    assert "未找到匹配" in prepare_replacements("old", [{"old": "missing"}])
     with pytest.raises(RuntimeError, match="工具 未绑定会话"):
         require_bound_session(None, "工具")
 
@@ -563,7 +569,7 @@ def test_file_tools_path_boundary_and_protection(tmp_path: Any, workspace: Any):
 
     (workspace / ".satrap").mkdir()
     out = tools["write_file"].execute(".satrap/secret.txt", "x")
-    assert "受保护" in out
+    assert "受保护" in out["error"]
     out = tools["read_file"].execute(".satrap/config.yaml")
     assert "受保护" in out or "拒绝" in out
     out = tools["read_file"].execute("api-token")
@@ -583,14 +589,15 @@ def test_write_file_requires_approval(tmp_path: Any, workspace: Any):
     session.approval_provider = lambda request: ApprovalResult.for_request(request, "allow", "用户批准", "user")
     # y 仅批准本次: 写入成功, 但下次同类操作仍需询问
     out = tools["write_file"].execute(str(target), "hello")
-    assert "已写入" in out
+    assert out["ok"]
     assert target.read_text(encoding="utf-8") == "hello"
 
+    version = _read_version(tools["read_file"].execute(str(target)))
     session.approval_provider = lambda request: ApprovalResult.for_request(request, "deny", "用户拒绝", "user")
-    assert "approval_denied" in tools["write_file"].execute(str(target), "again", append=True)
+    assert "approval_denied" in tools["write_file"].execute(str(target), "again", append=True, read_version=version)
     session.approval_provider = None
     session.user_input_provider = _reply("all")
-    assert "approval_required" in tools["write_file"].execute(str(target), "again", append=True)
+    assert "approval_required" in tools["write_file"].execute(str(target), "again", append=True, read_version=version)
     assert target.read_text(encoding="utf-8") == "hello"
 
 def test_edit_file_tool(tmp_path: Any, workspace: Any):
@@ -602,12 +609,14 @@ def test_edit_file_tool(tmp_path: Any, workspace: Any):
     target = workspace / "edit.txt"
     target.write_text("aaa bbb aaa", encoding="utf-8")
 
-    out = tools["edit_file"].execute(str(target), "bbb", "ccc")
-    assert "已编辑" in out
+    version = _read_version(tools["read_file"].execute(str(target)))
+    out = tools["edit_file"].execute(str(target), "ccc", version, old="bbb")
+    assert out["ok"]
     assert target.read_text(encoding="utf-8") == "aaa ccc aaa"
 
-    out = tools["edit_file"].execute(str(target), "zzz", "x")
-    assert "未找到匹配" in out
+    version = _read_version(tools["read_file"].execute(str(target)))
+    out = tools["edit_file"].execute(str(target), "x", version, old="zzz")
+    assert out["error_type"] == "no_match"
 
 def test_search_replace_tool(tmp_path: Any, workspace: Any):
     """批量替换: 多对 old->new, replace_all 独立控制, 全量预校验"""
@@ -621,20 +630,21 @@ def test_search_replace_tool(tmp_path: Any, workspace: Any):
     out = tools["search_replace"].execute(
         str(target),
         [{"old": "x", "new": "X", "replace_all": True}, {"old": "b", "new": "B"}],
+        _read_version(tools["read_file"].execute(str(target))),
     )
-    assert "已批量替换" in out and "'x' 3 处" in out
+    assert out["ok"] and out["applied"] == 4
     assert target.read_text(encoding="utf-8") == "X a X B X a"
 
+    version = _read_version(tools["read_file"].execute(str(target)))
     out = tools["search_replace"].execute(
-        str(target), [{"old": "X", "new": "Y"}, {"old": "zzz", "new": "y"}],
+        str(target), [{"old": "B", "new": "Y"}, {"old": "zzz", "new": "y"}], version,
     )
     # 任一 old 不匹配: 全部不执行 (预校验)
-    assert "未找到匹配" in out
+    assert out["error_type"] == "no_match" and out["index"] == 2
     assert target.read_text(encoding="utf-8") == "X a X B X a"
 
-    out = tools["search_replace"].execute(str(target), [{"new": "y"}])
-    # 格式无效的替换项
-    assert "格式无效" in out
+    out = tools["search_replace"].execute(str(target), [{"new": "y"}], version)
+    assert out["error_type"] == "invalid_arguments" and out["index"] == 1
 
 def test_todo_write_tool(tmp_path: Any):
     """任务清单: add / list / done / clear 全链路 (会话级状态)"""
@@ -804,17 +814,19 @@ async def test_async_file_tools(tmp_path: Any, workspace: Any):
 
     target = workspace / "a.txt"
     out = await tools["write_file"].execute(str(target), "hello")
-    assert "已写入" in out
+    assert out["ok"]
     out = await tools["read_file"].execute(str(target))
     assert "hello" in out
     assert "offset 必须是整数" in await tools["read_file"].execute(str(target), offset="bad")
     assert "limit 必须在" in await tools["read_file"].execute(str(target), limit=0)
 
-    out = await tools["edit_file"].execute(str(target), "hello", "world")
-    assert "已编辑" in out
-    assert (await tools["read_file"].execute(str(target))).endswith("world")
-    out = await tools["edit_file"].execute(str(target), "zzz", "x")
-    assert "未找到匹配" in out
+    version = _read_version(out)
+    out = await tools["edit_file"].execute(str(target), "world", version, old="hello")
+    assert out["ok"]
+    page = await tools["read_file"].execute(str(target))
+    assert page.endswith("world")
+    out = await tools["edit_file"].execute(str(target), "x", _read_version(page), old="zzz")
+    assert out["error_type"] == "no_match"
 
     out = await tools["list_dir"].execute(str(workspace))
     assert "a.txt" in out
@@ -835,8 +847,9 @@ async def test_async_search_replace_and_todo(tmp_path: Any, workspace: Any):
     target.write_text("x x y", encoding="utf-8")
     out = await tools["search_replace"].execute(
         str(target), [{"old": "x", "new": "X", "replace_all": True}],
+        _read_version(await tools["read_file"].execute(str(target))),
     )
-    assert "已批量替换" in out
+    assert out["ok"]
     assert target.read_text(encoding="utf-8") == "X X y"
 
     out = await tools["todo_write"].execute("add", item="异步任务")
@@ -901,8 +914,11 @@ def test_file_page_matches_splitlines(tmp_path, separator):
     path.write_bytes(text.encode("utf-8"))
     for start in (0, 21845, 30000, 40000):
         lines = text.splitlines()
-        expected = f"{path} 行 {start}-{min(len(lines), start + 20)}/{len(lines)}:\n" + "\n".join(lines[start:start + 20])
-        assert tools_mod._read_file_page(path, start, 20) == expected
+        page = read_file_page(path, start, 20)
+        assert page.total == len(lines)
+        assert page.lines == tuple((line, True) for line in lines[start:start + 20])
+        if page.lines:
+            assert f"行 {start + 1}-{start + len(page.lines)}/{len(lines)}" in page.render(None)
 
 def test_file_page_bounds_long_line_memory(tmp_path):
     path = tmp_path / "long.txt"
@@ -912,13 +928,13 @@ def test_file_page_bounds_long_line_memory(tmp_path):
         stream.write(b"\nlast\n")
     tracemalloc.start()
     try:
-        result = tools_mod._read_file_page(path, 0, 20)
+        result = read_file_page(path, 0, 20).render(None)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert peak < 8 * 1024 * 1024
-    assert "已截断" in result and "\nlast\n" in result
-    assert "行 0-2/2" in result
+    assert "已截断" in result and "\n2\tlast\n" in result
+    assert "行 1-2/2" in result
 
 @pytest.mark.asyncio
 async def test_all_unbound_tools_fail_before_other_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -927,11 +943,11 @@ async def test_all_unbound_tools_fail_before_other_work(tmp_path: Path, monkeypa
     calls: list[tuple[Tool, AsyncTool, tuple[object, ...]]] = [
         (sync_write.WriteFileTool(engine), async_write.AsyncWriteFileTool(engine), ("file", "content")),
         (sync_write.EditFileTool(engine), async_write.AsyncEditFileTool(engine), ("file", "old", "new")),
-        (sync_write.SearchReplaceTool(engine), async_write.AsyncSearchReplaceTool(engine), ("file", [])),
+        (sync_write.SearchReplaceTool(engine), async_write.AsyncSearchReplaceTool(engine), ("file", [], "version")),
         (sync_interaction.AskUserTool(), async_interaction.AsyncAskUserTool(), ("question",)),
         (sync_interaction.ShellTool(engine), async_interaction.AsyncShellTool(engine), ("unused",)),
     ]
-    for module in (sync_write, async_write, sync_interaction, async_interaction):
+    for module in (write_core, sync_interaction, async_interaction):
         monkeypatch.setattr(module, "_tool_root", Mock(side_effect=AssertionError("不得访问工作区")))
     for sync, async_tool, args in calls:
         with pytest.raises(RuntimeError, match=f"^{sync.tool_name} 未绑定会话$"):
@@ -953,15 +969,17 @@ async def test_invalid_later_replacement_never_approves_or_writes(
     bind_environment(sync._session, replace(environment_snapshot(sync._session), workspace_root=Path(tmp_path)))
     async_tool._bind(AsyncSimpleSession.__new__(AsyncSimpleSession))
     bind_environment(async_tool._session, replace(environment_snapshot(async_tool._session), workspace_root=Path(tmp_path)))
-    for module in (sync_write, async_write):
-        monkeypatch.setattr(module, "_tool_root", lambda tool: tmp_path)
+    reader, async_reader = ReadFileTool(), AsyncReadFileTool()
+    reader._bind(sync._session)
+    async_reader._bind(async_tool._session)
     sync_approve, async_approve = Mock(), AsyncMock()
     monkeypatch.setattr(sync_write, "_approve_sync", sync_approve)
     monkeypatch.setattr(async_write, "_approve_async", async_approve)
     replacements = [{"old": "first", "new": "changed"}, invalid]
-    result = sync.execute(str(path), replacements)
-    assert result == await async_tool.execute(str(path), replacements)
-    assert "第 2 个" in result
+    result = sync.execute(str(path), replacements, _read_version(reader.execute(str(path))))
+    async_version = _read_version(await async_reader.execute(str(path)))
+    assert result == await async_tool.execute(str(path), replacements, async_version)
+    assert result["index"] == 2
     assert path.read_text(encoding="utf-8") == "first second"
     sync_approve.assert_not_called()
     async_approve.assert_not_called()
@@ -979,18 +997,20 @@ async def test_replacements_preserve_order_and_approval(
     bind_environment(sync._session, replace(environment_snapshot(sync._session), workspace_root=Path(tmp_path)))
     async_tool._bind(AsyncSimpleSession.__new__(AsyncSimpleSession))
     bind_environment(async_tool._session, replace(environment_snapshot(async_tool._session), workspace_root=Path(tmp_path)))
-    for module in (sync_write, async_write):
-        monkeypatch.setattr(module, "_tool_root", lambda tool: tmp_path)
+    reader, async_reader = ReadFileTool(), AsyncReadFileTool()
+    reader._bind(sync._session)
+    async_reader._bind(async_tool._session)
     monkeypatch.setattr(sync_write, "_approve_sync", Mock(return_value=(allowed, "拒绝")))
     monkeypatch.setattr(async_write, "_approve_async", AsyncMock(return_value=(allowed, "拒绝")))
     replacements = [{"old": "first", "new": "second"}, {"old": "second", "new": "third", "replace_all": True}]
     path.write_text("first second", encoding="utf-8")
-    sync_result = sync.execute(str(path), replacements)
+    sync_result = sync.execute(str(path), replacements, _read_version(reader.execute(str(path))))
     sync_content = path.read_text(encoding="utf-8")
     path.write_text("first second", encoding="utf-8")
-    async_result = await async_tool.execute(str(path), replacements)
+    async_version = _read_version(await async_reader.execute(str(path)))
+    async_result = await async_tool.execute(str(path), replacements, async_version)
     assert sync_result == async_result
-    assert sync_content == path.read_text(encoding="utf-8") == ("third third" if allowed else "first second")
+    assert sync_content == path.read_text(encoding="utf-8") == ("second third" if allowed else "first second")
     if not allowed:
         assert sync_result == "拒绝"
 
@@ -1034,14 +1054,17 @@ async def test_three_modes_exact_actions_and_separate_user_questions(tmp_path, w
         engine.set_mode(mode, persist=False)
         session.approval_provider = human
         before_human, before_model = len(approvals), len(reviews)
-        assert "已写入" in await execute("write_file", f"private/{mode}.txt", "scratch")
+        assert (await execute("write_file", f"private/{mode}.txt", "scratch"))["ok"]
         assert (len(approvals), len(reviews)) == (before_human, before_model)
         with bind_tool_workflow(child):
-            assert "已写入" in await execute("write_file", "matrix.txt", "before")
-            assert "已编辑" in await execute("edit_file", "matrix.txt", "before", "middle")
-            assert "已批量替换" in await execute("search_replace", "matrix.txt", [{"old": "middle", "new": "after"}])
+            path = f"matrix-{mode}.txt"
+            assert (await execute("write_file", path, "before"))["ok"]
+            version = _read_version(await execute("read_file", path))
+            assert (await execute("edit_file", path, "middle", version, old="before"))["ok"]
+            version = _read_version(await execute("read_file", path))
+            assert (await execute("search_replace", path, [{"old": "middle", "new": "after"}], version))["ok"]
             assert await execute("shell", "echo approved", timeout=13) == "executed"
-        assert (workspace / "matrix.txt").read_text(encoding="utf-8") == "after"
+        assert (workspace / path).read_text(encoding="utf-8") == "after"
         assert len(approvals) - before_human == (4 if mode == "user" else 0)
         assert len(reviews) - before_model == (4 if mode == "auto" else 0)
     change = approvals[1].payload()["action"]
@@ -1174,9 +1197,13 @@ async def test_approval_cannot_authorize_changed_actions(tmp_path, workspace, as
             session.recovery_origin = {"turn_id": 2, "variant_index": 0}
         return ApprovalResult.for_request(request, "allow", "本次批准", "user")
     session.approval_provider = provider
-    value = tool.execute(str(target), "should-never-write", append=True)
+    version = None
+    if drift != "created":
+        page = tools["read_file"].execute(str(target))
+        version = _read_version(await page if inspect.isawaitable(page) else page)
+    value = tool.execute(str(target), "should-never-write", append=True, read_version=version)
     result = await value if inspect.isawaitable(value) else value
-    assert "已写入" not in result and "已追加" not in result
+    assert isinstance(result, str) or not result["ok"], result
     assert target.read_text(encoding="utf-8") == ("external" if drift in {"file", "created"} else "original")
 
 
@@ -1195,16 +1222,16 @@ async def test_full_access_outside_workspace_and_plan_override(tmp_path, workspa
     async def execute(name, *args):
         value = tools[name].execute(*args)
         return await value if inspect.isawaitable(value) else value
-    assert "越出工作区" in await execute("write_file", str(target), "external-content")
+    assert "越出工作区" in (await execute("write_file", str(target), "external-content"))["error"]
     engine.set_mode("full-access", persist=False)
-    assert "已写入" in await execute("write_file", str(target), "external-content")
+    assert (await execute("write_file", str(target), "external-content"))["ok"]
     assert "external-content" in await execute("read_file", str(target))
     assert "test.txt" in await execute("list_dir", str(outside))
     assert "test.txt" in await execute("glob_files", str(outside / "*.txt"))
     assert "external-content" in await execute("grep_files", "external-content", str(outside))
-    assert "受保护" in await execute("write_file", str(outside / ".env"), "blocked")
+    assert "受保护" in (await execute("write_file", str(outside / ".env"), "blocked"))["error"]
     engine.set_plan_mode(True)
-    assert "计划模式" in await execute("write_file", str(target), "blocked")
+    assert "计划模式" in (await execute("write_file", str(target), "blocked"))["error"]
     assert target.read_text(encoding="utf-8") == "external-content"
 
 
@@ -1236,7 +1263,7 @@ async def test_named_approval_model_uses_host_configuration(tmp_path, workspace,
     monkeypatch.setattr(approval, "build_llm_from_config", build)
     value = tools["write_file"].execute("named.txt", "approved")
     result = await value if asynchronous else value
-    assert "已写入" in result and len(seen) == 1
+    assert result["ok"] and len(seen) == 1
 
 
 @pytest.mark.asyncio
@@ -1251,13 +1278,21 @@ async def test_real_subagent_inherits_mode_and_supplies_its_own_evidence(tmp_pat
     stage = [0]
     def call(messages, **kwargs):
         stage[0] += 1
-        if stage[0] % 4 == 1:
+        if stage[0] in {1, 5}:
             return LLMCallResponse(type="tools_call", content="", tool_calls=[
-                {"name": "subagent", "id": f"sub-{stage[0]}", "arguments": {"task": "独立子任务-marker", "tools": ["write_file"], "max_turns": 3}}])
-        if stage[0] % 4 == 2:
+                {"name": "subagent", "id": f"sub-{stage[0]}", "arguments": {
+                    "task": "独立子任务-marker", "tools": ["read_file", "write_file"], "max_turns": 4,
+                }}])
+        if stage[0] == 6:
             return LLMCallResponse(type="tools_call", content="", tool_calls=[
-                {"name": "write_file", "id": f"call-{stage[0]}", "arguments": {"path": "child.txt", "content": "child-result"}}])
-        if stage[0] % 4 == 3:
+                {"name": "read_file", "id": "read-child", "arguments": {"path": "child.txt"}}])
+        if stage[0] in {2, 7}:
+            arguments = {"path": "child.txt", "content": "child-result"}
+            if stage[0] == 7:
+                arguments["read_version"] = _read_version(messages[-1]["content"])
+            return LLMCallResponse(type="tools_call", content="", tool_calls=[
+                {"name": "write_file", "id": f"call-{stage[0]}", "arguments": arguments}])
+        if stage[0] in {3, 8}:
             results.append(messages[-1]["content"])
             return LLMCallResponse(type="answer", content="子任务结束")
         return LLMCallResponse(type="answer", content="主任务结束")

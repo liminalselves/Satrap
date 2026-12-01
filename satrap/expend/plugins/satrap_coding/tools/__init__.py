@@ -56,7 +56,6 @@ from .constants import (
     _PROTECTED_DIRS,
     _PROTECTED_FILES,
     _SYSTEM_PROTECTED_ROOT,
-    _FILE_LINE_BREAK,
     _SUBAGENT_PROMPT,
     DEFAULT_SANDBOX_ROOT,
 )
@@ -87,7 +86,6 @@ from .paths import (
     _FileProtectionMixin,
     _session_sandbox_root,
     _in_sandbox,
-    _read_file_page,
 )
 from .shell import _resolve_shell_executable, _prepare_shell, _run_shell
 
