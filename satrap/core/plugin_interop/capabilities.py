@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from satrap.core.plugin_interop.telemetry import TelemetryAccess
     from satrap.core.plugin_interop.storage import PluginStorageAccess
     from satrap.core.plugin_interop.config_access import PluginConfigAccess
+    from satrap.core.type.plugin.background import BackgroundJobNotice
 
     SessionType = SimpleSession | AsyncSimpleSession
 
@@ -356,6 +357,18 @@ class PluginHost:
         - 不包含发话者和审批授权的环境资料
         """
         return environment_snapshot(self._runtime().session())
+
+    def report_background_job(self, notice: BackgroundJobNotice) -> None:
+        """
+        向当前宿主报告后台任务结束, 投递与唤醒由宿主决定
+
+        参数:
+        - notice: 插件在任务进入终态后生成的结果
+        """
+        session = self._runtime().session()
+        callback = getattr(session, "background_job_notifier", None)
+        if callable(callback):
+            callback(notice)
 
     @property
     def skills(self) -> SkillHostAccess:

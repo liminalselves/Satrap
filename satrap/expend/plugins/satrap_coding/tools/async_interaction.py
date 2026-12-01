@@ -12,12 +12,15 @@ from typing import Any
 
 from satrap.core.approval.policy import PermissionEngine
 from satrap.core.APICall.LLMCall import AsyncLLM
-from satrap.core.utils.TCBuilder import AsyncTool, AsyncToolsManager
+from satrap.core.utils.TCBuilder import AsyncTool, AsyncToolsManager, tool_error
 from .sync_interaction import ShellTool, _shell_definition
 from satrap.edictum import AsyncSimpleSession
 from .validation import require_bound_session
-from .constants import _SUBAGENT_PROMPT
-from .subagent import _AsyncCodingSubAgent
+from .subagent import (
+    _AsyncCodingSubAgent, _ExploreResult, _SubAgentToolCore, _explore_error, _explore_output,
+)
+from .subagent_jobs import SubagentJobs
+from .shell_jobs import ShellJobs
 from .approval import _parse_integer_argument, _ask_user_async, _approve_async
 from .paths import _tool_root, _resolve_path, _execution_guard, _full_access
 from .shell import _prepare_shell
@@ -84,7 +87,7 @@ class AsyncShellTool(AsyncTool):
 
     def __init__(
         self, engine: PermissionEngine, allowed_env: frozenset[str] = frozenset(),
-        default_timeout: int = 120,
+        default_timeout: int = 120, *, jobs: ShellJobs | None = None,
     ) -> None:
         """
         初始化 AsyncShellTool
@@ -93,12 +96,18 @@ class AsyncShellTool(AsyncTool):
         - engine: 执行引擎
         - allowed_env: 本会话 shell 子进程显式放行的环境变量名
         - default_timeout: 省略执行参数时使用的超时秒数
+        - jobs: 当前插件的后台 Shell 注册表, None 表示只开放前台调用
         """
         super().__init__()
         self.engine = engine
         self.allowed_env = allowed_env
         self.default_timeout = default_timeout
         self.params_dict = {**self.params_dict, "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "default": default_timeout, "description": "超时秒数"}}
+        self._jobs = jobs
+        if jobs is not None:
+            self.params_dict["background"] = {"type": "boolean", "default": False,
+                                               "description": "等待审批及实际启动后返回 job_id, 命令在后台继续"}
+            self.description += "设置 background=true 启动后台命令，随后可用 shell_control 读取结果。"
         self._session: AsyncSimpleSession | None = None
 
     def get_tool_defined(self) -> dict[str, Any]:
@@ -116,7 +125,8 @@ class AsyncShellTool(AsyncTool):
         cwd: str = "",
         timeout: int | float | str | None = None,
         shell: str = "auto",
-    ) -> str:
+        *, background: bool = False,
+    ) -> str | dict[str, object]:
         """
         异步审批并执行 Shell 命令
 
@@ -125,6 +135,7 @@ class AsyncShellTool(AsyncTool):
         - cwd: 工作目录, 默认空字符串表示工作区根目录
         - timeout: 超时秒数, None 表示使用实例配置, 范围 1-3600
         - shell: Shell 类型, 默认 auto 按系统选择
+        - background: 是否在确认进程实际启动后将其交给后台任务表
 
         返回:
         - 执行结果, 参数错误或审批拒绝说明; 未绑定会话时抛出 RuntimeError
@@ -132,6 +143,9 @@ class AsyncShellTool(AsyncTool):
         # Step.1 检查会话绑定并准备命令参数
         session = require_bound_session(self._session, self.tool_name)
         from . import _run_shell
+
+        if type(background) is not bool or (background and self._jobs is None):
+            return tool_error(self.tool_name, "后台执行参数无效或当前会话未注册后台 Shell", "invalid_arguments")
 
         timeout_value, error = _parse_integer_argument(
             self.default_timeout if timeout is None else timeout,
@@ -152,13 +166,20 @@ class AsyncShellTool(AsyncTool):
             logger.warning(f"[satrap_coding] Shell 准备失败: {e}")
             return f"错误: {e}"
         # Step.2 请求命令执行审批
-        allowed, message = await _approve_async(
-            session, self.engine, "shell", risk, description,
-            action={"command": command, "argv": args, "interpreter": args[0], "cwd": str(workdir_path),
-                    "timeout": timeout_value, "allowed_env": sorted(allowed_env)}, tool_name=self.tool_name
-        )
+        action: dict[str, Any] = {"command": command, "argv": args, "interpreter": args[0], "cwd": str(workdir_path),
+                                  "timeout": timeout_value, "allowed_env": sorted(allowed_env)}
+        if background:
+            action["background"] = True
+            description = f"后台运行: {description}"
+        allowed, message = await _approve_async(session, self.engine, "shell", risk, description, action=action, tool_name=self.tool_name)
         if not allowed:
             return message
+        if background and self._jobs is not None:
+            try:
+                return await self._jobs.start(args, workdir_path, timeout_value, allowed_env, check)
+            except ValueError as error:
+                logger.warning("[编程插件] 后台 Shell 未受理")
+                return tool_error(self.tool_name, str(error), "background_start_failed")
         # Step.3 在实际执行线程内核验来源与权限后运行固定参数
         cancelled = threading.Event()
 
@@ -192,61 +213,107 @@ class AsyncShellTool(AsyncTool):
         self._session = session
 
 
-class AsyncSubAgentTool(AsyncTool):
-    """子代理 (异步): 独立上下文, 继承主会话工具与审批策略"""
+class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
+    """异步委派单项任务或在会话并发限制内完成只读探索"""
 
-    tool_name = "subagent"
-    description = "把可独立完成的子任务交给独立上下文并返回结果摘要；任务说明需包含必要背景和预期输出"
-    params_dict = {
-        "task": {"type": "string", "minLength": 1, "description": "完整的子任务说明"},
-        "tools": {"type": "array", "items": {"type": "string"}, "description": "允许使用的工具名白名单；省略表示继承全部工具"},
-        "system_prompt": {"type": "string", "description": "需要覆盖默认行为时填写的子代理系统提示"},
-        "max_turns": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "最大工具迭代轮数"},
+    description = (
+        _SubAgentToolCore.description + "设置 background=true 可启动后台探索，返回的 job_id 供 subagent_control 使用。"
+    )
+    params_dict: dict[str, Any] = {
+        **_SubAgentToolCore.params_dict,
+        "background": {"type": "boolean", "default": False,
+                       "description": "后台执行只读探索并立即返回 job_id, 仅支持 explore"},
     }
 
-    def __init__(self, llm: AsyncLLM, tools_manager: AsyncToolsManager) -> None:
+    def __init__(self, llm: AsyncLLM, tools_manager: AsyncToolsManager, *, jobs: SubagentJobs | None = None) -> None:
         """
         初始化 AsyncSubAgentTool
 
         参数:
         - llm: 模型实例
         - tools_manager: 工具管理器实例
+        - jobs: 与控制工具共享的会话任务表, 独立构造时创建自己的任务表
         """
         super().__init__()
         self.llm = llm
         self.tools_manager = tools_manager
+        self._jobs = jobs if jobs is not None else SubagentJobs()
+        self._slots = self._jobs.slots
+        """同一会话工具实例的共享并发名额, 多批任务共同使用"""
 
     async def execute(
         self,
-        task: str,
+        task: str | list[str],
         tools: list[str] | None = None,
         system_prompt: str = "",
         max_turns: int | float | str = 20,
-    ) -> str:
+        *,
+        role: str = "",
+        timeout_seconds: int | None = None,
+        background: bool = False,
+    ) -> str | dict[str, object]:
         """
-        执行
+        异步执行角色限定的子任务
 
         参数:
-        - task: 任务描述
-        - tools: 工具集合
-        - system_prompt: 系统prompt
+        - task: 一项任务文本或多项相互独立的只读任务数组
+        - tools: 可选工具白名单, 省略时使用父会话和角色共同允许的工具
+        - system_prompt: 可选角色指令, 省略时使用角色默认提示
         - max_turns: 最大工具迭代轮数, 范围 1-100, 默认 20
+        - role: explore 或 worker, 省略时按任务输入形态选择
+        - timeout_seconds: 可选探索时限秒数, 默认 120, 从取得并发名额开始计时
+        - background: 是否脱离父轮次执行只读探索, 启用时默认选择 explore
 
         返回:
-        - str: 执行
+        - 单项任务文本或含逐项状态的批量结果, 无效委派返回明确错误
         """
-        max_turns_value, error = _parse_integer_argument(
-            max_turns,
-            "max_turns",
-            minimum=1,
-            maximum=100,
-        )
-        if error is not None or max_turns_value is None:
-            return error or "错误: max_turns 无效"
-        agent = _AsyncCodingSubAgent(
-            self.llm,
-            self.tools_manager,
-            system_prompt or _SUBAGENT_PROMPT,
-            tools,
-        )
-        return await agent.forward(task, max_turns_value)
+        try:
+            if type(background) is not bool:
+                raise ValueError("background 必须是布尔值")
+            if background and role not in ("", "explore"):
+                raise ValueError("后台任务仅支持 explore 角色")
+            if background:
+                role = "explore"
+            request = self._prepare_request(task, role, max_turns, timeout_seconds)
+            if isinstance(request, str):
+                return request
+            agents = [_AsyncCodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
+                      for _ in request.tasks]
+            if background and request.timeout_seconds is not None:
+                return self._jobs.start(request.tasks, agents, request.max_turns, request.timeout_seconds)
+        except ValueError as error:
+            return self._input_error(error)
+
+        if request.timeout_seconds is None:
+            async with self._slots:
+                return await agents[0].forward(request.tasks[0], request.max_turns)
+
+        results = await asyncio.gather(*(
+            self._run_exploration(index, description, agent, request.max_turns, request.timeout_seconds)
+            for index, (description, agent) in enumerate(zip(request.tasks, agents), 1)
+        ))
+        return _explore_output(request, results)
+
+    async def _run_exploration(
+        self, index: int, task: str, agent: _AsyncCodingSubAgent, max_turns: int, timeout_seconds: int,
+    ) -> _ExploreResult:
+        """
+        在共享并发限制内执行一项只读探索
+
+        参数:
+        - index: 任务在输入中的序号, 从 1 开始
+        - task: 输入任务正文
+        - agent: 已限定工具范围的异步子代理
+        - max_turns: 此任务的工具轮数上限
+        - timeout_seconds: 实际执行时限, 排队时间不计入
+
+        返回:
+        - 可与同批任务独立收集的终态结果
+        """
+        async with self._slots:
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    summary = await agent.forward(task, max_turns)
+                return {"index": index, "task": task, "status": "completed", "summary": summary}
+            except Exception as error:
+                return _explore_error(index, task, agent.context_id, error)

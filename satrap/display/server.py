@@ -940,6 +940,17 @@ class ChatHTTPServer(MiniHTTPServer):
             )
             return (200 if result.get("ok") else 400), result
 
+        if method == "POST" and clean == "/api/chat/steer":
+            payload = json.loads(body or b"{}")
+            steer_fields = ("conversation", "client_message_id", "text")
+            if (not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) for key in steer_fields)
+                    or not payload["conversation"].strip() or type(payload.get("expected_turn_id")) is not int
+                    or type(payload.get("expected_variant_index")) is not int):
+                return 400, {"ok": False, "code": "invalid_request", "error": "缺少或无效的会话、轮次版本及补充消息"}
+            result = svc.steer(payload["conversation"].strip(), payload["expected_turn_id"],
+                               payload["expected_variant_index"], payload["client_message_id"], payload["text"])
+            return (200 if result.get("ok") else 400 if result.get("code") == "invalid_request" else 409), result
+
         if method == "POST" and clean == "/api/chat/ask-user/answer":
             payload = json.loads(body or b"{}")
             conv = str(payload.get("conversation") or "").strip()

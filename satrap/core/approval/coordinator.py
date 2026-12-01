@@ -26,6 +26,7 @@ from satrap.core.approval.policy import (
 from satrap.core.APICall.LLMCall import build_llm_from_config
 from satrap.core.approval.state import SessionApproval, session_approval
 from satrap.core.call_context import current_call_origin, current_tool_workflow, current_tool_messages
+from satrap.core.framework.Base.execution.inbox import BACKGROUND_RESULT_PREFIX
 from satrap.core.utils.attributes import safe_getattr_callable
 
 from satrap.edictum import AsyncSimpleSession, SimpleSession
@@ -76,13 +77,16 @@ def _evidence(session: SimpleSession | AsyncSimpleSession) -> list[dict[str, obj
             if not isinstance(row, dict) or row.get("role") not in {"user", "assistant", "tool"}:
                 continue
             content = row.get("content")
-            item: dict[str, object] = {"source": source, "role": row["role"], "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)}
+            role = row["role"]
+            if role == "user" and isinstance(content, str) and content.startswith(BACKGROUND_RESULT_PREFIX):
+                role = "tool"   # 自动续跑提示与任务正文只能作为工具证据
+            item: dict[str, object] = {"source": source, "role": role, "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)}
             for key in ("tool_calls", "tool_call_id", "name"):
                 if row.get(key):
                     item[key] = row[key]
             size = len(json.dumps(item, ensure_ascii=False))
             if size > budget:
-                selected.append({"source": source, "role": row["role"], "content": str(item["content"])[:max(0, budget - 200)], "truncated": True})
+                selected.append({"source": source, "role": role, "content": str(item["content"])[:max(0, budget - 200)], "truncated": True})
                 budget = 0
                 break
             selected.append(item)

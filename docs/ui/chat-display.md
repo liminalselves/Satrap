@@ -66,6 +66,7 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 | GET | `/turns?conversation=xxx` | 对话轮次 (含工具调用明细) |
 | POST | `/turns/variant` | 切换最后一轮的回复版本 `{conversation, variant_index}` |
 | POST | `/send` | 发送 `{conversation, text, think?, attachments?}`, 立即返回, WS 推流; `think` 缺省时用会话默认; 预加载会话首次发送时接受 `model/temperature/system_prompt/project_id` 作为 `preload_settings` 校验并应用最新设置 |
+| POST | `/steer` | 向正在执行的轮次追加文本 `{conversation, expected_turn_id, expected_variant_index, client_message_id, text}`, 返回受理状态。目标结束或版本不匹配时返回 `409` |
 | POST | `/ask-user/answer` | 回填 ask_user 工具等待的用户回答 `{conversation, answer}` |
 | POST | `/upload` | 文件上传 `{conversation, file_name, file_data(base64)}`, 10MB 上限 |
 | POST | `/retry` | 重试最后一轮 `{conversation, think?}` (删除记录后按原输入重发; `think` 缺省用会话默认) |
@@ -100,7 +101,10 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 
 | 事件 | 内容 |
 | --- | --- |
-| `turn_start` | 新轮次开始 `{user_input, attachments}` |
+| `turn_start` | 新轮次开始 `{user_input, attachments}`。由任务完成唤起时含 `turn_source: "background"` |
+| `turn_input_update` | 补充输入状态 `{input_id, turn_id, variant_index, kind, text, status}`。状态为 `queued`、`applied` 或 `discarded` |
+| `background_job_update` | 后台 Shell 终态 `{job_id, kind, status}` |
+| `subagent_job_update` | 后台探索整批终态 `{job_id, status}` |
 | `thinking_delta` | 思考增量 `{delta}` |
 | `content_delta` | 回答增量 `{delta}` |
 | `tool_start` | 工具调用开始 `{name, arguments, call_id}` |
@@ -116,6 +120,8 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 ## 会话操作语义
 
 - **send**: 立即返回; run 在后台 task 执行, 流式经 WS 推送。同一会话不支持并发 send (上一轮未完成时拒绝)。`think` 未显式传入时使用会话默认 (来自 `conversation_meta`)。
+- **steer** 将补充文本指定给当前回复版本。同一 `client_message_id` 重试时保持原轮次、版本和正文。工具批次结束后, 补充内容进入下一条模型请求。`applied` 表示模型请求及补充内容已写入可恢复执行记录。历史与 `snapshot.turns` 的 `turn_inputs` 保留消息级状态和版本。
+- **后台续跑** 接受 `satrap_coding` 的任务终态。当前轮次仍能继续时直接交给下一条模型请求。空闲时合并已入队的结果, 开启一个 `background` 轮次。点击停止会暂停自动续跑, 直到下次显式发送。每次用户输入后最多连续开启 3 个后台轮次, 其余结果留在队列中。
 - **preload (预加载)**: 前端在打开聊天页 / 新建会话时预分配 ID 并后台加载 Session 与插件, 空会话不持久化; 未发送的预加载会话有 TTL (默认 300s) 过期回收。首次 send 时随 `preload_settings` 校验并应用最新设置。
 - **retry**: 删除最后一轮记录, 用相同输入重新发送。可传入 `think` 指定本轮思考强度, 缺省用会话默认。重试产生新的回复版本 (variant)。
 - **fork**: 复制指定轮次之前的上下文到新会话 (同一 model), 返回新 `conversation_id`。

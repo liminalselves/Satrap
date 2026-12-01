@@ -157,13 +157,27 @@ class FileRead:
                                                  f"读取工作区外文件: {self.path}", action=json.loads(self.action_json), tool_name=self.tool_name)
             if not allowed:
                 raise PermissionError(reason)
-        task = asyncio.create_task(asyncio.to_thread(self._read, reader))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
-        # 等待已开始的有界文件操作结束, 再让调用方回收产物及租约
+        return await run_file_read_in_thread(lambda: self._read(reader))
+
+
+async def run_file_read_in_thread(read: Callable[[], _T]) -> _T:
+    """
+    在线程读取文件, 读取线程退出后才向调用者确认取消
+
+    参数:
+    - read: 在线程执行的同步读取操作
+    """
+    task = asyncio.create_task(asyncio.to_thread(read))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        drained = asyncio.gather(task, return_exceptions=True)
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                continue   # 期限和卸载可能先后请求取消, 均等待已开始的读取退出
+        raise
 
 
 def prepare_file_read(

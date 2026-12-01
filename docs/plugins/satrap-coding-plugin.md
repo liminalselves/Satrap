@@ -39,15 +39,35 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | 文件 | read_file / write_file / edit_file / search_replace / list_dir / glob_files / grep_files | 工作区内操作, 外部单文件读取与写类按下表审批 |
 | 询问 | ask_user | 获取缺失信息, 建议提供 2-3 个推荐选项, 未配置输入通道时返回占位说明 |
 | 执行 | shell | 本机 Windows PowerShell/cmd 或 POSIX bash/sh, 默认按系统选择, 按三档模式审批, 计划模式禁用 |
+| 后台命令 | shell_control | 查询、读取输出尾部、等待或取消异步 Shell 命令 |
 | 任务 | todo_write | 会话级任务清单, `add` 接受单条文本或按顺序追加 `item` 中的文本数组, 另支持 `done`、`list`、`clear` |
-| 子代理 | subagent | 独立上下文, 继承主会话工具与审批策略 |
+| 子代理 | subagent | `explore` 批量只读调研, `worker` 单项执行, 共用主会话审批约束 |
+| 后台子代理 | subagent_control | 查询、等待、取消或接续异步后台探索 |
 | 命令 | /goal /plan | 目标与计划模式的用户侧接口 |
 | 技能 | goal / plan | 同命令的面向 Agent 的技能指令 |
 | 处理器 | satrap_coding.inject | 用户消息进入模型前注入目标块 |
 
 > `ask_user` 需要宿主特殊适配: 宿主必须设置 `session.user_input_provider`, 展示工具提出的问题, 等待用户回答并把回答回填到当前工具调用。未适配时工具只返回占位说明, 不会自动暂停并跨消息恢复
 
+### 子代理
+
+`subagent` 传入单条 `task` 时默认使用 `worker` 并返回文本。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
+
+```json
+{"task": ["梳理插件注册入口", "找出覆盖该入口的测试"], "role": "explore"}
+```
+
+每批最多 8 项, 异步会话的多批任务共享 3 个并发名额, 同步批次按输入顺序执行。探索任务从开始执行起默认限时 120 秒, 可通过 `timeout_seconds` 调整。同步工具在当前步骤返回后检查时限。批量结果按输入顺序返回 `results`, 每项包含 `index`、`task`、`status` 和 `summary` 或 `error`。任一项失败或超时时, 其余任务继续执行, 总结果的 `ok` 为 `false`。
+
+在异步会话调用 `subagent` 时设置 `background: true`, 可立即取得 `job_id` 并继续主任务。后台模式使用 `explore`, 前后台共用 3 个名额。后台单文件读取限于当前会话的工作区、上传目录和沙箱, 目录列表和搜索限于工作区。
+
+调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
+
+`message` 使用 `instructions` 向子任务补充指令, 批量任务须指定 `index`。返回的 `message_id` 可在子任务的 `messages` 中查询 `queued`、`applied` 或 `discarded`。运行中在下一次模型请求前处理补充指令, 已完成的子代理沿用自己的上下文继续执行。任务和上下文保存在当前会话内存中, 卸载插件会取消未结束的探索。
+
 ### Shell 平台选择与生命周期
+
+异步会话可用 `shell(command=..., background=true)` 启动后台命令。审批通过并实际创建进程后返回 `job_id`。每个会话可同时运行 2 个后台命令, `timeout` 仍按实际命令执行计时。`shell_control` 的 `status` 查询状态, `output` 读取当前输出尾部, `wait` 限时等待并返回输出, `cancel` 请求回收进程。进程退出并完成输出收尾后, Chat 可用结果摘要唤起主代理。
 
 `shell` 参数默认 `auto`: Windows 使用 PowerShell, POSIX 优先 bash, 缺少 bash 时使用 sh。也可显式选择 `powershell`、`cmd`、`bash` 或 `sh`; 不支持的系统组合和缺少解释器会明确报错。审批记录包含实际解释器绝对路径、完整 argv 和工作目录, 执行使用同一份参数。
 

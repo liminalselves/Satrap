@@ -19,6 +19,7 @@ from satrap.core.approval.policy import PermissionEngine
 from satrap.core.call_context import current_call_origin, current_tool_workflow
 from satrap.edictum import AsyncSimpleSession, SimpleSession, PluginHost, PluginInteractionError
 from .approval import _turn_identity
+from .subagent_context import background_exploration
 
 from satrap.core.log import logger
 
@@ -234,6 +235,8 @@ def _full_access(tool: _ToolBase) -> bool:
     返回:
     - 共享引擎明确为 full-access 时返回 True
     """
+    if background_exploration.get():
+        return False
     engine = getattr(tool, "engine", None)
     return isinstance(engine, PermissionEngine) and engine.mode == "full-access"
 

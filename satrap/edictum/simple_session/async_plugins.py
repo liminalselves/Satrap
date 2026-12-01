@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import inspect
 import traceback
 import weakref
 from pathlib import Path
@@ -367,7 +368,9 @@ async def install_plugin(
             tool.enable() if was_enabled else tool.disable()   # 安装回滚后保留已有工具的启用状态
         if cleanup is not None:
             try:
-                cleanup(self)
+                result = cleanup(self)
+                if inspect.isawaitable(result):
+                    await result
             except Exception:
                 logger.error(f"[edictum] 插件 {name} 安装回滚清理失败\n{traceback.format_exc()}")
         await self._plugin_interop.synchronize_skills_async()
@@ -418,7 +421,9 @@ async def uninstall_plugin(self: AsyncSimpleSession, name: str) -> bool:
     cleanup = plugin._cleanup
     if cleanup is not None:
         try:
-            cleanup(self)
+            result = cleanup(self)
+            if inspect.isawaitable(result):
+                await result
         except Exception as e:
             logger.warning(f"[edictum] 插件 {name} 清理回调失败: {e}")
     if plugin.resources is not None:

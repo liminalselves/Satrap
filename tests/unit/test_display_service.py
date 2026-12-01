@@ -1166,6 +1166,331 @@ def test_service_send_and_turns(tmp_path: Path, monkeypatch: Any):
     assert any(c["conversation_id"] == cid for c in convs)
 
 
+async def test_service_broadcasts_subagent_completion_for_current_runtime(tmp_path: Path, monkeypatch: Any):
+    """后台探索完成消息走会话实时队列, 被替换的会话不能继续发布"""
+    service = _make_service(tmp_path, monkeypatch)
+    try:
+        cid = await service.create_conversation()
+        queue = service.subscribe(cid)
+        conv = _must_conversation(service, cid)
+        notify = conv.session.subagent_job_notifier
+        assert notify is not None
+        notify("job-1", "completed")
+        event = queue.get_nowait()
+        assert event["type"] == "subagent_job_update"
+        assert (event["conversation_id"], event["job_id"], event["status"]) == (cid, "job-1", "completed")
+        assert set(event) == {"type", "conversation_id", "job_id", "status", "ts", "seq", "stream_id"}
+        old = service._conversations.pop(cid)
+        try:
+            notify("job-2", "cancelled")
+            assert queue.empty()
+        finally:
+            service._conversations[cid] = old
+    finally:
+        await service.close()
+
+
+async def test_chat_steer_targets_active_variant_and_replays_its_saved_input(tmp_path: Path, monkeypatch: Any) -> None:
+    """最终回答前接受的补充进入同轮, 中断恢复后重放同一份模型请求"""
+    from satrap.core.type import LLMErrorInfo
+
+    requests: list[list[dict[str, Any]]] = []
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class GuidedModel(_FakeAsyncLLM):
+        """首个模型回答期间留出投递窗口, 第二步模拟模型故障"""
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            step = len(requests)
+            if step == 1:
+                first_entered.set()
+                await release.wait()
+            if step == 2:
+                yield LLMCallStreamEvent(kind="error", error_info=LLMErrorInfo("model_call_failed", "暂时失败"))
+            else:
+                yield LLMCallStreamEvent(kind="done", response=LLMCallResponse(type="answer", content=f"回答 {step}"))
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: GuidedModel())
+    cid = await service.create_conversation()
+    queue = service.subscribe(cid)
+    server = ChatHTTPServer(service)
+    try:
+        sent = await service.send(cid, "读取现有测试")
+        await asyncio.wait_for(first_entered.wait(), 5)
+        payload = {"conversation": cid, "expected_turn_id": sent["turn_id"], "expected_variant_index": 0,
+                   "text": "先分析失败用例", "client_message_id": "steer-1"}
+
+        async def steer(**overrides):
+            """通过实际 HTTP 路由提交带轮次版本的补充消息"""
+            return await server._route("POST", "/api/chat/steer", json.dumps({**payload, **overrides}).encode("utf-8"))
+
+        assert (await steer(expected_variant_index=1))[0] == 409
+        status, receipt = await steer()
+        assert status == 200 and receipt["status"] == "queued"
+        assert await steer() == (status, receipt)
+        assert (await steer(text="另一条消息"))[0] == 409
+        release.set()
+        await _wait_conversation_task(service, cid)
+        assert (await steer(client_message_id="late-input"))[0] == 409
+        input_states = []
+        while not queue.empty():
+            event = queue.get_nowait()
+            if event["type"] == "turn_input_update":
+                input_states.append(event["status"])
+        assert input_states == ["queued", "applied"]
+        assert [item["content"] for item in requests[1] if item["role"] == "user"].count("先分析失败用例") == 1
+        run_id = (await service.list_runs(cid))["runs"][0]["id"]
+    finally:
+        await service.close()
+
+    resumed = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: GuidedModel())
+    try:
+        assert (await resumed.manage_run(cid, run_id, "resume"))["ok"]
+        await _wait_conversation_task(resumed, cid)
+        assert requests[1] == requests[2]
+        turns = resumed.list_turns(cid)
+        assert len(turns) == 1 and turns[0]["answer"] == "回答 3"
+        assert turns[0]["turn_inputs"][0]["status"] == "applied"
+        context = _must_conversation(resumed, cid).session.ctx.get_context()
+        assert sum(row.get("content") == "先分析失败用例" for row in context) == 1
+        assert (await resumed.retry(cid))["ok"]
+        await _wait_conversation_task(resumed, cid)
+        assert sum(row.get("content") == "读取现有测试" for row in requests[3]) == 1
+        assert not any(row.get("content") == "先分析失败用例" for row in requests[3])
+        assert (await resumed.select_variant(cid, turns[0]["turn_index"], 0))["ok"]
+        branch = await resumed.fork(cid, turns[0]["turn_index"] + 1)
+        assert branch["ok"]
+        copied = resumed.list_turns(branch["conversation_id"])[0]["turn_inputs"]
+        assert [(row["text"], row["status"]) for row in copied] == [("先分析失败用例", "applied")]
+        assert (await resumed.list_runs(branch["conversation_id"]))["runs"] == []
+        assert (await resumed.select_variant(cid, turns[0]["turn_index"], 1))["ok"]
+        assert not any(row.get("content") == "先分析失败用例" for row in _must_conversation(resumed, cid).session.ctx.get_context())
+    finally:
+        await resumed.close()
+
+
+async def test_chat_background_results_attach_when_busy_and_coalesce_when_idle(tmp_path: Path, monkeypatch: Any) -> None:
+    """同一完成投递按会话状态消费, 重复终态与同批到达的通知合并"""
+    from satrap.core.type.plugin.background import BackgroundJobNotice
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    background_entered = asyncio.Event()
+    requests: list[list[dict[str, Any]]] = []
+
+    class BackgroundModel(_FakeAsyncLLM):
+        """捕获模型请求并人为延长首次用户轮次"""
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            if len(requests) == 1:
+                entered.set()
+                await release.wait()
+            if len(requests) == 3:
+                background_entered.set()
+            yield LLMCallStreamEvent(kind="done", response=LLMCallResponse(type="answer", content="处理完成"))
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: BackgroundModel())
+    try:
+        cid = await service.create_conversation()
+        conv = _must_conversation(service, cid)
+        notify = conv.session.background_job_notifier
+        assert notify is not None
+        await service.send(cid, "开始任务")
+        await asyncio.wait_for(entered.wait(), 5)
+        notify(BackgroundJobNotice("child", 1, "subagent", "completed", "child-result-marker"))
+        release.set()
+        await _wait_conversation_task(service, cid)
+        assert len(requests) == 2 and "child-result-marker" in str(requests[1])
+        assert len(service.list_turns(cid)) == 1
+
+        shell = BackgroundJobNotice("shell", 1, "shell", "completed", "shell-result-marker")
+        notify(shell)
+        notify(shell)
+        notify(BackgroundJobNotice("child", 2, "subagent", "completed", "child-followup-marker"))
+        await asyncio.wait_for(background_entered.wait(), 5)
+        await _wait_conversation_task(service, cid)
+        turns = service.list_turns(cid)
+        assert len(turns) == 2 and turns[1]["turn_source"] == "background"
+        assert [row["kind"] for row in turns[1]["turn_inputs"]] == ["shell_result", "subagent_result"]
+        assert "shell-result-marker" in str(requests[2]) and "child-followup-marker" in str(requests[2])
+        assert str(requests[2]).count("shell-result-marker") == 1
+        assert (await service.retry(cid))["ok"]
+        await _wait_conversation_task(service, cid)
+        assert str(requests[3]).count("shell-result-marker") == 1
+        assert service.list_turns(cid)[1]["turn_source"] == "background"
+    finally:
+        await service.close()
+
+
+async def test_chat_stop_pauses_automatic_wake_and_discards_unused_steer(tmp_path: Path, monkeypatch: Any) -> None:
+    """停止后保留后台结果供下轮使用, 未送达的用户补充不进入其他轮次"""
+    from satrap.core.type.plugin.background import BackgroundJobNotice
+
+    entered = asyncio.Event()
+    requests: list[list[dict[str, Any]]] = []
+
+    class StoppableModel(_FakeAsyncLLM):
+        """仅阻塞可由用户停止的第一轮"""
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            if len(requests) == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            yield LLMCallStreamEvent(kind="done", response=LLMCallResponse(type="answer", content="下一轮完成"))
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: StoppableModel())
+    try:
+        cid = await service.create_conversation()
+        conv = _must_conversation(service, cid)
+        sent = await service.send(cid, "会被取消的任务")
+        await asyncio.wait_for(entered.wait(), 5)
+        assert service.steer(cid, sent["turn_id"], 0, "stop-steer", "未送出的补充")["ok"]
+        assert (await service.cancel(cid))["ok"]
+        notify = conv.session.background_job_notifier
+        assert notify is not None
+        notify(BackgroundJobNotice("after-stop", 1, "shell", "completed", "retained-result"))
+        await asyncio.sleep(0)
+        assert conv.task is not None and conv.task.done() and len(requests) == 1
+        assert service.list_turns(cid)[0]["turn_inputs"][0]["status"] == "discarded"
+        assert (await service.send(cid, "继续处理结果"))["ok"]
+        await _wait_conversation_task(service, cid)
+        assert len(requests) == 2 and "retained-result" in str(requests[1])
+        assert "未送出的补充" not in str(requests[1])
+    finally:
+        await service.close()
+
+
+async def test_chat_steer_waits_for_tool_batch_and_closes_at_final_request(tmp_path: Path, monkeypatch: Any) -> None:
+    """补充不会打断正在执行的工具批次, 最后一条模型请求开始后拒绝迟到追加"""
+    from satrap.core.utils.TCBuilder import AsyncTool
+
+    tool_entered = asyncio.Event()
+    release_tool = asyncio.Event()
+    final_entered = asyncio.Event()
+    release_final = asyncio.Event()
+    requests: list[list[dict[str, Any]]] = []
+
+    class BlockingTool(AsyncTool):
+        """保留工具开始与完成之间的用户追加输入窗口"""
+
+        tool_name = "blocking_probe"
+        description = "等待测试完成"
+        params_dict = {}
+
+        async def execute(self) -> str:
+            tool_entered.set()
+            await release_tool.wait()
+            return "tool-result"
+
+    class ToolModel(_FakeAsyncLLM):
+        """用一次工具调用耗尽工具预算, 随后等待最终回答"""
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            if len(requests) == 1:
+                result = LLMCallResponse(type="tools_call", content="", tool_calls=[{
+                    "id": "probe", "name": "blocking_probe", "arguments": {},
+                }])
+            else:
+                final_entered.set()
+                await release_final.wait()
+                result = LLMCallResponse(type="answer", content="处理完成")
+            yield LLMCallStreamEvent(kind="done", response=result)
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: ToolModel())
+    try:
+        cid = await service.create_conversation()
+        conv = _must_conversation(service, cid)
+        conv.session.add_tool(BlockingTool())
+        conv.session.default_max_iterations = 1
+        sent = await service.send(cid, "运行工具")
+        await asyncio.wait_for(tool_entered.wait(), 5)
+        assert service.steer(cid, sent["turn_id"], 0, "during-tool", "工具运行中追加")["status"] == "queued"
+        assert len(requests) == 1
+        release_tool.set()
+        await asyncio.wait_for(final_entered.wait(), 5)
+        assert [row["role"] for row in requests[1][-2:]] == ["tool", "user"]
+        assert requests[1][-1]["content"] == "工具运行中追加"
+        assert service.steer(cid, sent["turn_id"], 0, "final-late", "最终回答中追加")["code"] == "turn_conflict"
+        release_final.set()
+        await _wait_conversation_task(service, cid)
+        assert len(service.list_turns(cid)) == 1
+    finally:
+        release_tool.set()
+        release_final.set()
+        await service.close()
+
+
+@pytest.mark.parametrize("explicit_wait", [False, True])
+async def test_chat_actual_subagent_completion_is_delivered_once(
+    tmp_path: Path, monkeypatch: Any, explicit_wait: bool,
+) -> None:
+    """真实插件完成结果能唤醒空闲主轮次, 已由控制工具取走时不会再自动投递"""
+    child_can_finish = asyncio.Event()
+    model_received_result = asyncio.Event()
+    requests: list[list[dict[str, Any]]] = []
+
+    class DelegatingModel(_FakeAsyncLLM):
+        """主代理用流式入口委派, 子代理用独立普通调用执行"""
+
+        async def call(self, messages, **kwargs):
+            await child_can_finish.wait()
+            return LLMCallResponse(type="answer", content="job-result-through-plugin-host")
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            index = len(requests)
+            response = LLMCallResponse(type="answer", content="当前轮结束")
+            if index == 1:
+                response = LLMCallResponse(type="tools_call", content="", tool_calls=[{
+                    "id": "spawn", "name": "subagent", "arguments": {"task": "查看配置", "background": True},
+                }])
+            elif index == 2 and explicit_wait:
+                root_result = next(row["content"] for row in reversed(messages) if row["role"] == "tool")
+                job_id = json.loads(root_result)["job_id"]
+                child_can_finish.set()
+                response = LLMCallResponse(type="tools_call", content="", tool_calls=[{
+                    "id": "wait", "name": "subagent_control", "arguments": {"operation": "wait", "job_id": job_id},
+                }])
+            elif index == 3:
+                model_received_result.set()
+            yield LLMCallStreamEvent(kind="done", response=response)
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: DelegatingModel())
+    try:
+        assert (await service.set_plugin_enabled("satrap_coding", True))["ok"]
+        cid = await service.create_conversation()
+        assert (await service.send(cid, "委派一个后台探索"))["ok"]
+        if not explicit_wait:
+            await _wait_conversation_task(service, cid)
+            assert len(requests) == 2
+            child_can_finish.set()
+        await asyncio.wait_for(model_received_result.wait(), 5)
+        await _wait_conversation_task(service, cid)
+        assert str(requests[2]).count("job-result-through-plugin-host") == 1
+        turns = service.list_turns(cid)
+        assert len(turns) == (1 if explicit_wait else 2)
+        if explicit_wait:
+            assert not service._turn_input_store(cid).has_background()
+            assert "turn_inputs" not in turns[0]
+        else:
+            assert turns[1]["turn_source"] == "background"
+            assert turns[1]["turn_inputs"][0]["kind"] == "subagent_result"
+    finally:
+        child_can_finish.set()
+        await service.close()
+
+
 def test_service_model_policy_hot_update_defers_running_conversation(tmp_path: Path, monkeypatch: Any):
     """生成中的 Chat 会话应在本轮结束后安全应用最新上下文策略"""
     manager = ModelConfigManager(storage_path=tmp_path / "models.json")
@@ -2269,14 +2594,15 @@ async def test_concurrent_retry_must_reserve_conversation(tmp_path):
     async def run_turn(*args, **kwargs):
         counts["runs"] += 1
 
-    conv = SimpleNamespace(task=None, recorder=recorder, model="default", default_think="off", temperature=None,
-        temperature_lock=asyncio.Lock(), plugin_lock=asyncio.Lock(), session=SimpleNamespace(
+    session = SimpleNamespace(
         _context_config=LLMConfig(name="default"),
-        ctx=SimpleNamespace(del_last_chat=delete_turn, static_message=lambda: 0, get_context=lambda: []),
-    ))
+        command_handler=SimpleNamespace(_is_cmd=lambda _: False),
+        ctx=SimpleNamespace(conversation_id="audit_main", del_last_chat=delete_turn, static_message=lambda: 0, get_context=lambda: []),
+    )
+    conv = service_mod._Conversation("audit", cast(service_mod.AsyncSimpleSession, session), recorder, "default", default_think="off")
     service = ChatService.__new__(ChatService)
     service._model_cfg = _as_model_config(_FakeModelConfig())
-    service._conversations = {"audit": cast(service_mod._Conversation, conv)}
+    service._conversations = {"audit": conv}
     service._operations = {}
     service._broadcast = lambda conv, msg: None
     service._run_turn = run_turn

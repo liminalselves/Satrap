@@ -29,6 +29,7 @@ from satrap.core.approval.policy import (
 )
 from satrap.expend.plugins.satrap_coding.state import get_plugin_state
 from satrap.edictum.plugin.resources import PluginResources
+from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.config_text import comma_names
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
 from satrap.core.framework.Base import (
@@ -75,6 +76,8 @@ from .approval import (
     _approve_async,
 )
 from .subagent import _CodingSubAgent, _AsyncCodingSubAgent
+from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
+from .shell_jobs import AsyncShellControlTool, ShellJobs
 from .paths import (
     _workspace_root,
     _tool_root,
@@ -141,10 +144,44 @@ def get_tools(
     todos = cast(dict[str, Any], state["todos"])
 
     if isinstance(session, AsyncSimpleSession):
+        def notify_subagent(job_id: str, status: str) -> None:
+            """
+            将结束状态转发给当前宿主, 宿主可能在安装完成后绑定回调
+
+            参数:
+            - job_id: 已完成委派的会话内标识
+            - status: 整批任务汇总后的终态
+            """
+            notify = session.subagent_job_notifier
+            if notify is not None:
+                notify(job_id, status)
+
+        def report_job(notice: BackgroundJobNotice) -> None:
+            """
+            通过当前插件宿主转发结束结果, 独立工具使用所属会话回调
+
+            参数:
+            - notice: 已结束的后台工具任务
+            """
+            if plugin_host is not None:
+                plugin_host.report_background_job(notice)
+            elif session.background_job_notifier is not None:
+                session.background_job_notifier(notice)
+
+        jobs = cast("SubagentJobs | None", state.get("subagent_jobs"))
+        if jobs is None:
+            jobs = SubagentJobs(notify_subagent, report=report_job)
+            state["subagent_jobs"] = jobs
+        shell_jobs = cast("ShellJobs | None", state.get("shell_jobs"))
+        if shell_jobs is None:
+            shell_jobs = ShellJobs(report_job)
+            state["shell_jobs"] = shell_jobs
         tools: list[Any] = [
             AsyncAskUserTool(),
-            AsyncShellTool(engine, allowed_env, shell_timeout),
-            AsyncSubAgentTool(session.llm, session.tools_manager),
+            AsyncShellTool(engine, allowed_env, shell_timeout, jobs=shell_jobs),
+            AsyncShellControlTool(shell_jobs),
+            AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs),
+            AsyncSubagentControlTool(jobs),
             AsyncReadFileTool(),
             AsyncWriteFileTool(engine),
             AsyncEditFileTool(engine),

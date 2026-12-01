@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from time import monotonic
 from typing import Any
 
 from satrap.core.approval.policy import PermissionEngine
@@ -13,8 +14,7 @@ from satrap.core.APICall.LLMCall import LLM
 from satrap.core.utils.TCBuilder import Tool, ToolsManager
 from satrap.edictum import SimpleSession
 from .validation import require_bound_session
-from .constants import _SUBAGENT_PROMPT
-from .subagent import _CodingSubAgent
+from .subagent import _CodingSubAgent, _ExploreResult, _SubAgentToolCore, _explore_error, _explore_output
 from .approval import _parse_integer_argument, _ask_user_sync, _approve_sync
 from .paths import _tool_root, _resolve_path, _execution_guard, _full_access
 from .shell import _prepare_shell
@@ -200,17 +200,8 @@ class ShellTool(Tool):
         self._session = session
 
 
-class SubAgentTool(Tool):
-    """子代理: 独立上下文处理任务, 继承主会话工具与审批策略"""
-
-    tool_name = "subagent"
-    description = "把可独立完成的子任务交给独立上下文并返回结果摘要；任务说明需包含必要背景和预期输出"
-    params_dict = {
-        "task": {"type": "string", "minLength": 1, "description": "完整的子任务说明"},
-        "tools": {"type": "array", "items": {"type": "string"}, "description": "允许使用的工具名白名单；省略表示继承全部工具"},
-        "system_prompt": {"type": "string", "description": "需要覆盖默认行为时填写的子代理系统提示"},
-        "max_turns": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "最大工具迭代轮数"},
-    }
+class SubAgentTool(_SubAgentToolCore, Tool):
+    """同步委派单项任务或按顺序完成一批只读探索"""
 
     def __init__(self, llm: LLM, tools_manager: ToolsManager) -> None:
         """
@@ -226,35 +217,45 @@ class SubAgentTool(Tool):
 
     def execute(
         self,
-        task: str,
+        task: str | list[str],
         tools: list[str] | None = None,
         system_prompt: str = "",
         max_turns: int | float | str = 20,
-    ) -> str:
+        *,
+        role: str = "",
+        timeout_seconds: int | None = None,
+    ) -> str | dict[str, object]:
         """
-        执行
+        同步执行角色限定的子任务
 
         参数:
-        - task: 任务描述
-        - tools: 工具集合
-        - system_prompt: 系统prompt
+        - task: 一项任务文本或按顺序执行的只读任务数组
+        - tools: 可选工具白名单, 省略时使用父会话和角色共同允许的工具
+        - system_prompt: 可选角色指令, 省略时使用角色默认提示
         - max_turns: 最大工具迭代轮数, 范围 1-100, 默认 20
+        - role: explore 或 worker, 省略时按任务输入形态选择
+        - timeout_seconds: 可选探索时限秒数, 默认 120, 在同步执行步骤边界检查
 
         返回:
-        - str: 执行
+        - 单项任务文本或含逐项状态的批量结果, 无效委派返回明确错误
         """
-        max_turns_value, error = _parse_integer_argument(
-            max_turns,
-            "max_turns",
-            minimum=1,
-            maximum=100,
-        )
-        if error is not None or max_turns_value is None:
-            return error or "错误: max_turns 无效"
-        agent = _CodingSubAgent(
-            self.llm,
-            self.tools_manager,
-            system_prompt or _SUBAGENT_PROMPT,
-            tools,
-        )
-        return agent.forward(task, max_turns_value)
+        try:
+            request = self._prepare_request(task, role, max_turns, timeout_seconds)
+            if isinstance(request, str):
+                return request
+            agents = [_CodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
+                      for _ in request.tasks]
+        except ValueError as error:
+            return self._input_error(error)
+
+        if request.timeout_seconds is None:
+            return agents[0].forward(request.tasks[0], request.max_turns)
+
+        results: list[_ExploreResult] = []
+        for index, (description, agent) in enumerate(zip(request.tasks, agents), 1):
+            try:
+                summary = agent.forward(description, request.max_turns, deadline=monotonic() + request.timeout_seconds)
+                results.append({"index": index, "task": description, "status": "completed", "summary": summary})
+            except Exception as error:
+                results.append(_explore_error(index, description, agent.context_id, error))
+        return _explore_output(request, results)

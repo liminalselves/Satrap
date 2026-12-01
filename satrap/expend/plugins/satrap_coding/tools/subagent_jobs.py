@@ -1,0 +1,423 @@
+"""会话内后台探索任务, 调度和控制均在宿主事件循环执行"""
+
+from __future__ import annotations
+
+import asyncio
+from contextvars import Context
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+import traceback
+from uuid import uuid4
+
+from satrap.core.framework.Base.execution.inbox import collect_background_result
+from satrap.core.log import logger
+from satrap.core.type.plugin.background import BackgroundJobNotice
+from satrap.core.utils.TCBuilder import AsyncTool, tool_error
+
+from .approval import _parse_integer_argument
+from .background import BackgroundOwner, background_owner
+from .subagent import MAX_CONCURRENT_SUBAGENTS, _MAX_TASKS, _AsyncCodingSubAgent, _explore_error
+from .subagent_context import background_exploration
+
+_Status = Literal["queued", "running", "cancelling", "completed", "failed", "timed_out", "cancelled"]
+_TERMINAL = frozenset({"completed", "failed", "timed_out", "cancelled"})
+_JOB_LIMIT = 32   # 上限内优先回收最早创建的已结束任务
+_JobNotifier = Callable[[str, str], None]
+
+
+@dataclass
+class _Instruction:
+    """一条补充指令及其是否进入实际模型请求的状态"""
+
+    id: str
+    """供父代理在后续状态查询中关联本次补充"""
+    text: str
+    """带来源提示的补充文本, 仅用于当前子代理"""
+    status: Literal["queued", "staged", "applied", "discarded"] = "queued"
+    """正在构建请求时暂存, 请求准备完成才确认已应用"""
+
+    def public(self) -> dict[str, str]:
+        """暂存期间继续向父代理报告排队状态"""
+        return {"message_id": self.id, "status": "queued" if self.status == "staged" else self.status}
+
+
+@dataclass
+class _JobItem:
+    """同一子代理上的原始任务及后续探索状态"""
+
+    index: int
+    """原始输入顺序, 从 1 开始"""
+    task: str
+    """原始任务描述, 继续探索时保留用于识别"""
+    agent: _AsyncCodingSubAgent
+    """保留工具范围及已提交的子会话上下文"""
+    status: _Status = "queued"
+    """当前执行阶段, 收到取消请求后等待实际结束"""
+    future: asyncio.Task[None] | None = None
+    """当前执行所用的后台任务, 结束后释放"""
+    instructions: list[_Instruction] = field(default_factory=list[_Instruction])
+    """保留最近补充指令及其模型消费状态"""
+    summary: str | None = None
+    """最近一次执行成功时的模型回答"""
+    error: str | None = None
+    """最近一次异常结束的原因"""
+
+    def take_instructions(self) -> list[str]:
+        """按提交顺序将尚未处理的补充指令加入正在准备的请求"""
+        items = [item for item in self.instructions if item.status == "queued"]
+        for item in items:
+            item.status = "staged"
+        return [item.text for item in items]
+
+    def apply_instructions(self) -> None:
+        """模型请求准备完成时确认本次使用的补充指令"""
+        for item in self.instructions:
+            if item.status == "staged":
+                item.status = "applied"
+
+    def snapshot(self) -> dict[str, object]:
+        """输出可序列化的当前状态和可用结果"""
+        result: dict[str, object] = {"index": self.index, "task": self.task, "status": self.status}
+        if self.summary is not None:
+            result["summary"] = self.summary
+        if self.error is not None:
+            result["error"] = self.error
+        if self.instructions:
+            result["messages"] = [item.public() for item in self.instructions]
+        return result
+
+
+@dataclass
+class _Job:
+    """一次委派调用中的有序任务集合"""
+
+    id: str
+    """用于跨工具调用查询的会话内任务标识"""
+    owner: BackgroundOwner
+    """发起委派的路由和调用方身份, 嵌入式会话可无来源"""
+    items: list[_JobItem]
+    """按委派输入顺序排列的子任务"""
+    max_turns: int
+    """每次子代理执行的模型工具轮数上限"""
+    timeout_seconds: int
+    """每项任务从取得运行名额开始的时限, 完成后续跑重新计时"""
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    """状态发生变化时唤醒等待者"""
+    execution: int = 1
+    """整批结束后再次接续时递增, 用于完成通知去重"""
+
+    def notice(self) -> BackgroundJobNotice:
+        """整理本批次终态和逐项摘要, 保留任务输入顺序"""
+        summary = "\n".join(f"{item.index}. [{item.status}] {(item.summary or item.error or '')[:480]}" for item in self.items)
+        return BackgroundJobNotice(self.id, self.execution, "subagent", self.status, summary, wake=self.status != "cancelled")
+
+    @property
+    def status(self) -> str:
+        """汇总整批任务状态, 不同终态归为 partial"""
+        statuses = {item.status for item in self.items}
+        if len(statuses) == 1:
+            return self.items[0].status
+        for active in ("running", "cancelling", "queued"):
+            if active in statuses:
+                return active
+        return "partial"
+
+    def snapshot(self, item: _JobItem | None = None) -> dict[str, object]:
+        """
+        返回任务状态和按输入顺序排列的结果
+
+        参数:
+        - item: 指定时只返回这一项, 否则返回整批
+        """
+        items = self.items if item is None else [item]
+        status = self.status if item is None else item.status
+        return {"ok": True, "job_id": self.id, "status": status, "results": [entry.snapshot() for entry in items]}
+
+
+class SubagentJobs:
+    """管理一个异步会话中的后台探索及前后台共享运行名额"""
+
+    def __init__(
+        self, notify: _JobNotifier | None = None, *, report: Callable[[BackgroundJobNotice], None] | None = None,
+    ) -> None:
+        """
+        创建会话任务表
+
+        参数:
+        - notify: 整批到达终态时接收任务标识和状态的宿主回调
+        - report: 向主工作流交付整批完成结果的宿主接口
+        """
+        self.slots = asyncio.Semaphore(MAX_CONCURRENT_SUBAGENTS)
+        """供前台和后台子代理共同使用的并发名额"""
+        self._jobs: dict[str, _Job] = {}
+        self._notify = notify
+        self._report = report
+        self._closed = False
+
+    def start(
+        self, tasks: list[str], agents: list[_AsyncCodingSubAgent], max_turns: int, timeout_seconds: int,
+    ) -> dict[str, object]:
+        """
+        注册一批后台探索并立即返回状态
+
+        参数:
+        - tasks: 按原始输入顺序排列的任务文本
+        - agents: 对应任务的独立探索代理
+        - max_turns: 每次探索执行的模型工具轮数上限
+        - timeout_seconds: 取得名额后的单项执行时限
+        """
+        if self._closed:
+            raise ValueError("会话的后台探索已关闭")
+        if len(self._jobs) >= _JOB_LIMIT:
+            expired = next((job for job in self._jobs.values() if self._finished(job)), None)
+            if expired is None:
+                raise ValueError("后台任务已达到会话上限, 请等待已有任务结束")
+            del self._jobs[expired.id]
+        items = [_JobItem(index, task, agent) for index, (task, agent) in enumerate(zip(tasks, agents, strict=True), 1)]
+        job = _Job(uuid4().hex, background_owner(), items, max_turns, timeout_seconds)
+        self._jobs[job.id] = job
+        for item in items:
+            item.agent.tools_manager.tool_call_start = None
+            item.agent.tools_manager.tool_call_end = None
+            self._schedule(job, item, item.task)
+        return job.snapshot()
+
+    def _schedule(self, job: _Job, item: _JobItem, text: str | _Instruction) -> None:
+        """
+        以空调用上下文启动任务, 不继承发起轮次的身份或审批作用域
+
+        参数:
+        - job: 提供本次执行限制的委派任务
+        - item: 本次执行的子任务
+        - text: 启动输入或需要跟踪送达状态的补充指令
+        """
+        future = asyncio.create_task(self._run(job, item, text), context=Context())
+        item.future = future
+        future.add_done_callback(lambda finished: self._done(job, item, finished), context=Context())
+
+    async def _run(self, job: _Job, item: _JobItem, text: str | _Instruction) -> None:
+        """
+        占用一个运行名额并串行处理同一上下文中的补充指令
+
+        参数:
+        - job: 记录并发运行状态的委派任务
+        - item: 本次探索的子任务
+        - text: 初始输入或需要跟踪送达状态的补充指令
+        """
+        await asyncio.sleep(0)   # 先让启动调用关联 Task 并返回排队状态
+        async with self.slots:
+            item.status = "running"
+            job.changed.set()
+            background_exploration.set(True)   # 任务使用独立上下文, 工作线程继承相同的文件访问边界
+            async with asyncio.timeout(job.timeout_seconds):
+                while True:
+                    if isinstance(text, _Instruction):
+                        text.status = "staged"
+                    prompt = text.text if isinstance(text, _Instruction) else text
+                    item.summary = await item.agent.forward(prompt, job.max_turns, take_followups=item.take_instructions,
+                                                            on_model_request=item.apply_instructions)
+                    followup = next((entry for entry in item.instructions if entry.status == "queued"), None)
+                    if followup is None:
+                        break
+                    text = followup   # 模型返回最终回答时刚收到的指令进入下一轮
+            self._settle(job, item)   # 在返回事件循环前确定终态, 后续指令可以安全开始新执行
+
+    def _done(self, job: _Job, item: _JobItem, future: asyncio.Task[None]) -> None:
+        """
+        回收已退出的执行并发布终态, 包括尚未开始就被取消的任务
+
+        参数:
+        - job: 执行所属的委派任务
+        - item: 已经退出的子任务
+        - future: 已经结束的异步执行对象
+        """
+        if item.future is future:
+            error = None if future.cancelled() else future.exception()
+            self._settle(job, item, cancelled=future.cancelled(), error=error)
+
+    def _settle(self, job: _Job, item: _JobItem, *, cancelled: bool = False, error: BaseException | None = None) -> None:
+        """
+        汇总单项结果并在整批完成时通知宿主
+
+        参数:
+        - job: 执行所属的委派任务
+        - item: 需要记录结果的子任务
+        - cancelled: 执行已响应取消
+        - error: 执行失败时的原始异常
+        """
+        if cancelled or item.status == "cancelling":
+            item.status, item.summary = "cancelled", None
+        elif error is not None:
+            item.summary = None
+            if isinstance(error, Exception):
+                result = _explore_error(item.index, item.task, item.agent.context_id, error)
+                item.status, item.error = result["status"], result.get("error")
+            else:
+                item.status, item.error = "failed", "子任务异常退出"
+        else:
+            item.status = "completed"
+        item.future = None
+        for instruction in item.instructions:
+            if instruction.status in ("queued", "staged"):
+                instruction.status = "discarded"
+        job.changed.set()
+        if not self._closed and self._finished(job):
+            try:
+                if self._notify is not None:
+                    self._notify(job.id, job.status)
+                if self._report is not None:
+                    self._report(job.notice())
+            except Exception:
+                logger.error(f"[编程子代理] 发布后台任务完成事件失败, job_id={job.id}\n{traceback.format_exc()}")
+
+    @staticmethod
+    def _finished(job: _Job, item: _JobItem | None = None) -> bool:
+        """
+        判断指定范围是否全部到达终态
+
+        参数:
+        - job: 未指定子任务时检查的整批任务
+        - item: 可选的单项等待目标
+        """
+        return item.status in _TERMINAL if item is not None else all(entry.status in _TERMINAL for entry in job.items)
+
+    @staticmethod
+    def _cancel(job: _Job, item: _JobItem) -> None:
+        """
+        请求取消执行, 保留状态直到底层协程退出
+
+        参数:
+        - job: 需要唤醒等待者的委派任务
+        - item: 接收取消请求的子任务
+        """
+        future = item.future
+        if future is not None and not future.done() and item.status != "cancelling":
+            item.status = "cancelling"
+            future.cancel()
+            job.changed.set()
+
+    async def control(
+        self, operation: str, job_id: str, index: int | None, timeout_seconds: int, instructions: str,
+    ) -> dict[str, object]:
+        """
+        对调用方可见的后台任务执行单次控制操作
+
+        参数:
+        - operation: status, wait, cancel 或 message
+        - job_id: 后台委派返回的任务标识
+        - index: 从 1 开始的子任务位置, None 表示整批
+        - timeout_seconds: wait 的最长阻塞时间, 超时即返回当前状态
+        - instructions: message 需要发送的补充文本
+        """
+        job = self._jobs.get(job_id)
+        if self._closed or job is None or job.owner != background_owner():
+            raise ValueError("当前调用方的后台任务不存在或会话已关闭")
+        if index is not None and not 1 <= index <= len(job.items):
+            raise ValueError("index 超出任务批次范围")
+        item = None if index is None else job.items[index - 1]
+
+        if operation == "wait":
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    while not self._finished(job, item):
+                        job.changed.clear()
+                        await job.changed.wait()
+            except TimeoutError:
+                return {**job.snapshot(item), "wait_timed_out": True}
+            if item is None or len(job.items) == 1:
+                collect_background_result(job.notice().input_id)
+        elif operation == "cancel":
+            for entry in job.items if item is None else [item]:
+                self._cancel(job, entry)
+        elif operation == "message":
+            if item is None and len(job.items) == 1:
+                item = job.items[0]
+            if item is None or not instructions.strip():
+                raise ValueError("message 需要非空 instructions, 批量任务还需要指定 index")
+            message = _Instruction(uuid4().hex, f"[父代理补充指令]\n{instructions}")
+            if item.status not in ("completed", "queued", "running"):
+                raise ValueError("只能向排队中、运行中或已完成的任务补充指令")
+            if len(item.instructions) >= 32:
+                expired = next((entry for entry in item.instructions if entry.status in ("applied", "discarded")), None)
+                if expired is None:
+                    raise ValueError("当前子任务待处理的补充指令已达上限")
+                item.instructions.remove(expired)
+            item.instructions.append(message)
+            if item.status == "completed":
+                if self._finished(job):
+                    job.execution += 1
+                item.status, item.summary = "queued", None
+                self._schedule(job, item, message)
+                job.changed.set()
+            return {**job.snapshot(item), "message": message.public()}
+        elif operation != "status":
+            raise ValueError("operation 必须是 status、wait、cancel 或 message")
+        return job.snapshot(item)
+
+    def close(self) -> None:
+        """停止接受任务并请求取消所有未退出的探索"""
+        self._closed = True
+        for job in self._jobs.values():
+            for item in job.items:
+                self._cancel(job, item)
+
+    async def drain(self) -> None:
+        """等候已取消的探索退出, 然后释放保留的子会话上下文"""
+        futures = [item.future for job in self._jobs.values() for item in job.items if item.future is not None]
+        if futures:
+            await asyncio.shield(asyncio.gather(*futures, return_exceptions=True))
+        self._jobs.clear()
+
+
+class AsyncSubagentControlTool(AsyncTool):
+    """供父代理查询、等待、取消或接续会话内的后台探索"""
+
+    tool_name = "subagent_control"
+    description = "控制 subagent 启动的后台探索。查询、等待、取消可用于整批或一项；补充指令用于指定子任务。"
+    params_dict: dict[str, Any] = {
+        "operation": {"type": "string", "enum": ["status", "wait", "cancel", "message"],
+                      "description": "查询状态、有限等待、取消任务或发送补充指令"},
+        "job_id": {"type": "string", "minLength": 1, "description": "后台委派返回的 job_id"},
+        "index": {"type": "integer", "minimum": 1, "description": "起始于 1 的任务序号, 省略时查询、等待或取消整批"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30,
+                            "description": "wait 最长等待秒数, 超时返回当前状态并保留任务"},
+        "instructions": {"type": "string", "minLength": 1, "description": "message 要追加给子代理的补充指令"},
+    }
+
+    def __init__(self, jobs: SubagentJobs) -> None:
+        """
+        绑定子代理工具所在会话的任务表
+
+        参数:
+        - jobs: 当前会话的后台探索任务表
+        """
+        super().__init__()
+        self._jobs = jobs
+
+    async def execute(
+        self, operation: str, job_id: str, *, index: int | None = None, timeout_seconds: int = 30,
+        instructions: str = "",
+    ) -> dict[str, object]:
+        """
+        校验控制参数并对指定任务执行操作
+
+        参数:
+        - operation: status, wait, cancel 或 message
+        - job_id: 启动后台探索后返回的任务标识
+        - index: 可选的任务序号, 从 1 开始
+        - timeout_seconds: wait 的最长等待时间, 默认 30 秒
+        - instructions: message 要发送的补充文本
+        """
+        try:
+            if not isinstance(job_id, str) or not job_id.strip() or not isinstance(instructions, str):
+                raise ValueError("job_id 必须是非空文本, instructions 必须是文本")
+            if index is not None:
+                index, error = _parse_integer_argument(index, "index", minimum=1, maximum=_MAX_TASKS)
+                if error is not None:
+                    raise ValueError(error)
+            duration, error = _parse_integer_argument(timeout_seconds, "timeout_seconds", minimum=1, maximum=60)
+            if error is not None or duration is None:
+                raise ValueError(error or "timeout_seconds 无效")
+            return await self._jobs.control(operation, job_id, index, duration, instructions)
+        except ValueError as error:
+            return tool_error(self.get_tool_name(), str(error), "invalid_arguments")

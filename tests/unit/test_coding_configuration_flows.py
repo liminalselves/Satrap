@@ -74,6 +74,9 @@ async def test_factory_configuration_isolated_without_host_paths(
             "todo_write": ["operation"], "list_dir": [], "glob_files": ["pattern"],
             "grep_files": ["pattern"],
         }
+        if asynchronous:
+            expected_required["subagent_control"] = ["operation", "job_id"]
+            expected_required["shell_control"] = ["operation", "job_id"]
         assert {name: tool.get_tool_defined()["function"]["parameters"]["required"]
                 for name, tool in maps[0].items()} == expected_required
         replacements = maps[0]["search_replace"].get_tool_defined()["function"]["parameters"]["properties"]["replacements"]
@@ -530,6 +533,10 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     assert desc["tools"]["read_file"] and desc["tools"]["shell"]
     assert desc["skills"]["goal"] and desc["handlers"]["satrap_coding.inject"]
     assert desc["commands"]["plan"]
+    result = _satrap_coding_plugin_session.tools_manager.execute_tool(
+        "subagent", {"task": "只读检查", "role": "explore", "tools": ["read_file"]},
+    )
+    assert result == "回复"
     assert desc.get("mcp", {}) == {}
 
     # list_capabilities 每项带 name / enabled / description

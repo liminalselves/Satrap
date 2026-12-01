@@ -8,9 +8,10 @@ satrap_coding 插件级共享状态: 工具/命令/处理器共享同一实例
 """
 from __future__ import annotations
 
+import asyncio
 from threading import RLock
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Awaitable, cast
 
 from satrap.expend.plugins.satrap_coding.core.goal_state import GoalState
 from satrap.core.plugin_interop.environment import environment_snapshot
@@ -23,6 +24,8 @@ from satrap.core.utils.attributes import safe_getattr
 
 if TYPE_CHECKING:
     from satrap.edictum import AsyncSimpleSession, SimpleSession
+    from .tools.subagent_jobs import SubagentJobs
+    from .tools.shell_jobs import ShellJobs
 
     SessionType = SimpleSession | AsyncSimpleSession
     """插件支持的会话类型"""
@@ -112,8 +115,34 @@ def reset_plugin_state(session: SessionType) -> None:
     参数:
     - session: 会话
     """
+    _detach_plugin_state(session)
+
+
+def _detach_plugin_state(session: SessionType) -> list[SubagentJobs | ShellJobs]:
+    """
+    停止后台任务并断开插件状态, 返回待回收的异步任务表
+
+    参数:
+    - session: 正在清理编程插件的会话
+    """
     with getattr(session, "_registry_lock", _FALLBACK_LOCK):
         state = getattr(session, "_coding_plugin_state", None)
-        if state is not None:
-            delattr(session, "_coding_plugin_state")
-            session_approval(session).set_plan_mode(False)   # 只解除 coding 计划限制, 保留宿主审批模式
+        if state is None:
+            return []
+        jobs = [cast("SubagentJobs | ShellJobs", state[key]) for key in ("subagent_jobs", "shell_jobs") if key in state]
+        for registry in jobs:
+            registry.close()
+        delattr(session, "_coding_plugin_state")
+        session_approval(session).set_plan_mode(False)   # 只解除 coding 计划限制, 保留宿主审批模式
+        return jobs
+
+
+def cleanup(session: SessionType) -> Awaitable[object] | None:
+    """
+    插件卸载回调, 异步宿主等待现有探索和命令退出后再释放资源
+
+    参数:
+    - session: 正在卸载编程插件的会话
+    """
+    jobs = _detach_plugin_state(session)
+    return asyncio.gather(*(registry.drain() for registry in jobs)) if jobs else None

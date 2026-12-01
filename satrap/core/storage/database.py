@@ -28,6 +28,7 @@ _RESTORABLE_TABLES = frozenset({
     "agent_runs",
     "agent_steps",
     "agent_step_inputs",
+    "agent_turn_inputs",
     "state_scopes",
     "state_checkpoints",
     "state_snapshots",
@@ -130,6 +131,7 @@ def snapshot_session_domain(database: str | Path, session_id: str) -> dict[str, 
         related_pattern = _related_scope_pattern(session_id)
         selectors: dict[str, tuple[str, tuple[object, ...]]] = {
             "agent_runs": ("scope = ? OR scope LIKE ? ESCAPE '\\'", (session_id, related_pattern)),
+            "agent_turn_inputs": ("scope = ? OR scope LIKE ? ESCAPE '\\'", (session_id, related_pattern)),
             "agent_steps": (
                 "run_id IN (SELECT id FROM agent_runs WHERE scope = ? OR scope LIKE ? ESCAPE '\\')",
                 (session_id, related_pattern),
@@ -183,7 +185,7 @@ def snapshot_session_domain(database: str | Path, session_id: str) -> dict[str, 
         if "context_catalog" in tables:
             selectors["context_catalog"] = ("session_id=? OR (session_id IS NULL AND (context_id=? OR context_id LIKE ? ESCAPE '\\'))", (session_id, session_id, related_pattern))
             for table, (where, params) in list(selectors.items()):
-                column = {"chat_history": "conversation_id", "conversation_data_backups": "conversation_id", "state_scopes": "scope_id", "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "agent_runs": "scope", "agent_steps": "scope", "agent_step_inputs": "scope"}.get(table)
+                column = {"chat_history": "conversation_id", "conversation_data_backups": "conversation_id", "state_scopes": "scope_id", "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "agent_runs": "scope", "agent_steps": "scope", "agent_step_inputs": "scope", "agent_turn_inputs": "scope"}.get(table)
                 if column:
                     original = f"{column} = ? OR {column} LIKE ? ESCAPE '\\'"
                     expanded = f"({original}) AND {column} NOT IN (SELECT context_id FROM context_catalog WHERE session_id IS NOT NULL AND session_id<>?) OR {column} IN (SELECT context_id FROM context_catalog WHERE session_id=?)"
@@ -231,7 +233,7 @@ def restore_session_domain(
     """
     database_path = Path(database)
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    if records.get("agent_step_inputs"):
+    if records.get("agent_step_inputs") or records.get("agent_turn_inputs"):
         from satrap.core.framework.Base.execution.store import RunStore
 
         RunStore(database_path, session_id)  # 兼容尚未加载恢复功能的旧数据库结构
@@ -322,12 +324,14 @@ def restore_session_domain(
                     raise ValueError("执行步骤引用了归档外的任务")
                 if table == "agent_step_inputs" and (row.get("run_id") not in run_ids or (row.get("run_id"), row.get("step_key")) not in step_ids):
                     raise ValueError("请求正文引用了归档外的模型步骤")
+                if table == "agent_turn_inputs" and row.get("run_id") is not None and (row.get("run_id"), row.get("step_key")) not in step_ids:
+                    raise ValueError("轮次输入引用了归档外的模型步骤")
                 if table == "agent_step_inputs":
                     body = json.loads(row.get("body") or "{}")
                     if not isinstance(body, dict) or body.get("version") != 2 or (body.get("base") is not None and (not isinstance(body["base"], str) or (row.get("run_id"), body["base"]) not in step_ids)):
                         raise ValueError("请求正文版本无效或引用了其他任务的步骤")
                 scope_column = {
-                    "agent_runs": "scope",
+                    "agent_runs": "scope", "agent_turn_inputs": "scope",
                     "chat_history": "conversation_id", "state_scopes": "scope_id",
                     "conversation_data_backups": "conversation_id",
                     "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "memories": "scope",
@@ -501,7 +505,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
             )
         catalog_owners = dict(connection.execute("SELECT context_id, session_id FROM context_catalog")) if "context_catalog" in tables else {}
         scopes = {session_id} | {identity for identity, owner in catalog_owners.items() if owner == session_id}
-        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope")):
+        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope"), ("agent_turn_inputs", "scope")):
             if table in tables:
                 suffix = " WHERE namespace='conversation'" if table.startswith("state_") else ""
                 for row in connection.execute(f"SELECT DISTINCT {column} FROM {table}{suffix}"):
@@ -514,7 +518,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
         for table in ("agent_step_inputs", "agent_steps"):
             if table in tables and "agent_runs" in tables:
                 connection.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT id FROM agent_runs WHERE scope IN ({placeholders}))", params)
-        for table, column in (("agent_runs", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
+        for table, column in (("agent_turn_inputs", "scope"), ("agent_runs", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
             if table in tables:
                 connection.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", params)
         for table in ("session_configs", SESSION_OVERRIDE_TABLE):

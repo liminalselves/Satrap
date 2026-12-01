@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from satrap.core.storage.file_lock import FileLock
 from . import codec
+from .inbox import INBOX_SCHEMA, TurnInput, TurnInputLease
 
 from satrap.core.utils.context.utils import _message_content_json, _protocol_payload_json
 from satrap.core.utils.vision import content_text_projection
@@ -100,7 +101,7 @@ class RunStore:
                     PRIMARY KEY(run_id, step_key)
                 );
                 CREATE INDEX IF NOT EXISTS agent_runs_page ON agent_runs(scope, created_at DESC, id DESC);
-            """)
+            """ + INBOX_SCHEMA)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -349,7 +350,10 @@ class RunStore:
                 return {**request, "_prepared": metadata.get("_prepared", {})}, body["depth"]
             return read(key, set())
 
-    def start_model_step(self, run_id: str, key: str, request: dict[str, Any]) -> None:
+    def start_model_step(
+        self, run_id: str, key: str, request: dict[str, Any],
+        *, inputs: tuple[TurnInput, ...] = (), input_lease: TurnInputLease | None = None,
+    ) -> None:
         """
         请求正文与执行意图原子保存, 完成前不发起模型调用
 
@@ -357,6 +361,8 @@ class RunStore:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
         - request: 完整模型请求, 包含消息及调用参数
+        - inputs: 随本步请求原子绑定的补充输入
+        - input_lease: 指定输入归属的展示轮次和回复版本
         """
         from satrap.core.utils.media import persist_request_media
         request = {**request, "messages": persist_request_media(request["messages"], str(self.database), self.scope)}
@@ -374,6 +380,16 @@ class RunStore:
             if cursor.rowcount != 1:
                 raise RunConflictError("任务不存在或不在执行中")
             db.execute("INSERT INTO agent_step_inputs VALUES (?,?,?)", (run_id, key, body))
+            if inputs and input_lease is None:
+                raise ValueError("补充输入缺少目标轮次")
+            if input_lease is not None:
+                for item in inputs:
+                    bound = db.execute("""
+                        UPDATE agent_turn_inputs SET run_id=?, step_key=?, turn_id=?, variant_index=?
+                        WHERE scope=? AND id=? AND step_key IS NULL AND discarded=0
+                    """, (run_id, key, input_lease.turn_id, input_lease.variant_index, self.scope, item.id))
+                    if bound.rowcount != 1:
+                        raise RunConflictError("补充输入已改变, 无法保存模型请求")
 
     def start_step(self, run_id: str, key: str, kind: str, value: Any, policy: str = "manual") -> None:
         """
@@ -396,7 +412,7 @@ class RunStore:
             if cursor.rowcount != 1:
                 raise RunConflictError("任务不存在或不在执行中")
 
-    def finish_step(self, run_id: str, key: str, result: Any) -> None:
+    def finish_step(self, run_id: str, key: str, result: Any, *, collected: list[str] | None = None) -> None:
         """
         完整结果一次落盘, 不按流式 token 写入
 
@@ -404,6 +420,7 @@ class RunStore:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
         - result: 步骤结果或最终回答, 保存时须可序列化
+        - collected: 随本工具步骤返回并消除重复投递的后台结果标识
         """
         with self.connect() as db:
             cursor = db.execute(
@@ -412,6 +429,11 @@ class RunStore:
             )
             if cursor.rowcount != 1:
                 raise RunConflictError("步骤不存在或已经结束")
+            if collected:
+                db.executemany("""
+                    UPDATE agent_turn_inputs SET discarded=1 WHERE scope=? AND id=? AND turn_id IS NULL
+                    AND step_key IS NULL AND kind IN ('subagent_result', 'shell_result')
+                """, [(self.scope, input_id) for input_id in collected])
 
     def authorize_retry(self, run_id: str, key: str) -> None:
         """

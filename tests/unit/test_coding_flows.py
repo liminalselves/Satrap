@@ -447,12 +447,13 @@ def _install_tools(session: SimpleSession) -> dict[str, Any]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_factory_tool_set(tmp_path: Any, asynchronous: bool):
-    """同步与异步会话均注册 11 个无重名工具, 异步集全部为 AsyncTool"""
+    """同步会话注册基础工具, 异步会话还注册后台任务控制工具"""
     expected = {
         "ask_user", "shell", "subagent", "read_file", "write_file",
         "edit_file", "search_replace", "todo_write", "list_dir", "glob_files", "grep_files",
     }
     if asynchronous:
+        expected.update({"subagent_control", "shell_control"})
         session = AsyncSimpleSession(
             "conv-a", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"), enable_checkpoint=True,
         )
@@ -1281,3 +1282,484 @@ async def test_real_subagent_inherits_mode_and_supplies_its_own_evidence(tmp_pat
     assert (await value if asynchronous else value) == "主任务结束"
     assert "approval_required" in str(results[-1])
     assert (workspace / "child.txt").read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_subagent_rechecks_parent_tools_and_restricts_roles(tmp_path: Path, asynchronous: bool) -> None:
+    """子代理只公布角色允许的工具, 父会话撤销或替换工具后不能继续使用旧对象"""
+    from satrap.expend.tools.agent import AsyncSubAgent, SubAgent
+
+    if asynchronous:
+        session = await _make_async_session(tmp_path)
+        session.add_tool(AsyncSubAgent(session.llm, session.tools_manager))
+        agent_type = tools_mod._AsyncCodingSubAgent
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        session.add_tool(SubAgent(session.llm, session.tools_manager))
+        agent_type = tools_mod._CodingSubAgent
+    parent = session.tools_manager
+    explorer = agent_type(session.llm, parent, "", role="explore")
+    worker = agent_type(session.llm, parent, "")
+    assert set(explorer.tools_manager.tools) == {"read_file", "list_dir", "glob_files", "grep_files"}
+    assert {"write_file", "shell"} <= worker.tools_manager.tools.keys()
+    assert {"subagent", "sub_agent", "subagent_control"}.isdisjoint(worker.tools_manager.tools)
+    for arguments in (
+        {"task": "检查", "role": "explore", "tools": ["write_file"]},
+        {"task": "检查", "tools": ["subagent"]},
+        {"task": "检查", "tools": ["sub_agent"]},
+        {"task": "检查", "tools": ["missing"]},
+        {"task": ["第一项", "第二项"], "role": "worker"},
+        {"task": ["第一项", " "]},
+    ):
+        result = parent.execute_tool("subagent", arguments)
+        assert (await result if asynchronous else result)["error_type"] == "invalid_arguments"
+
+    scoped = agent_type(session.llm, parent, "", ["list_dir"], role="explore")
+    parent.effectiveness_guard = lambda name: name != "list_dir"
+    assert not scoped.tools_manager.get_tools_definitions()
+    rejected = scoped.tools_manager.execute_tool("list_dir", {})
+    assert (await rejected if asynchronous else rejected)["error_type"] == "disabled"
+    result = parent.execute_tool("subagent", {"task": "检查", "tools": ["list_dir"]})
+    assert (await result if asynchronous else result)["error_type"] == "invalid_arguments"
+
+    parent.effectiveness_guard = None
+    assert scoped.tools_manager.get_tools_definitions()
+    parent.tools.pop("list_dir")
+    assert not scoped.tools_manager.get_tools_definitions()
+    rejected = scoped.tools_manager.execute_tool("list_dir", {})
+    assert (await rejected if asynchronous else rejected)["error_type"] == "disabled"
+
+
+async def test_async_subagent_batches_share_slots_and_preserve_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """异步运行同一会话的多批任务, 共享并发名额并按输入顺序返回"""
+    import asyncio
+
+    session = await _make_async_session(tmp_path)
+    entered: list[str] = []
+    completed: list[str] = []
+    saturated = asyncio.Event()
+    release = asyncio.Event()
+    second_completed = asyncio.Event()
+    active = 0
+    peak = 0
+
+    async def respond(messages, **kwargs):
+        """控制各项完成顺序, 并记录模型看到的工具范围"""
+        nonlocal active, peak
+        task = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        assert {row["function"]["name"] for row in kwargs["tools"]} == {"read_file", "list_dir", "glob_files", "grep_files"}
+        active += 1
+        peak = max(peak, active)
+        entered.append(task)
+        if active == 3:
+            saturated.set()
+        try:
+            await release.wait()
+            if task == "第一项":
+                await second_completed.wait()
+            completed.append(task)
+            if task == "第二项":
+                second_completed.set()
+            return LLMCallResponse(type="answer", content=f"完成{task}")
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(session.llm, "call", respond)
+    manager = session.tools_manager
+    batches = asyncio.gather(
+        manager.execute_tool("subagent", {"task": ["第一项", "第二项", "第三项"]}),
+        manager.execute_tool("subagent", {"task": ["第四项", "第五项"]}),
+    )
+    try:
+        await asyncio.wait_for(saturated.wait(), timeout=3)
+        background = await manager.execute_tool("subagent", {"task": ["第六项", "第七项"], "background": True})
+        await asyncio.sleep(0)
+        assert len(entered) == peak == 3
+        cancelled = await manager.execute_tool("subagent_control", {
+            "operation": "cancel", "job_id": background["job_id"], "index": 2,
+        })
+        assert cancelled["status"] == "cancelling"
+    finally:
+        release.set()
+        first, second = await asyncio.wait_for(batches, timeout=3)
+    assert completed.index("第二项") < completed.index("第一项") and peak == 3
+    background = await manager.execute_tool("subagent_control", {"operation": "wait", "job_id": background["job_id"]})
+    assert [item["status"] for item in background["results"]] == ["completed", "cancelled"]
+    assert "第六项" in entered and "第七项" not in entered
+    for batch, tasks in ((first, ["第一项", "第二项", "第三项"]), (second, ["第四项", "第五项"])):
+        assert batch["ok"] is True and batch["role"] == "explore"
+        assert batch["results"] == [
+            {"index": index, "task": task, "status": "completed", "summary": f"完成{task}"}
+            for index, task in enumerate(tasks, 1)
+        ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_subagent_explore_timeout_and_failure_are_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool) -> None:
+    """同步在步骤边界检查时限, 异步取消超时任务, 其余条目保留各自结果"""
+    import asyncio
+    from satrap.core.framework.Base.execution import engine
+    from satrap.core.type.model import LLMErrorInfo
+    from satrap.expend.plugins.satrap_coding.tools import subagent as subagent_module
+
+    seen: list[str] = []
+    ticks = 10.0
+    cancelled = False
+
+    def model_response(messages):
+        """生成可控的成功、失败和同步超时"""
+        nonlocal ticks
+        task = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        seen.append(task)
+        if task == "超时":
+            ticks += 2
+            return LLMCallResponse(type="answer", content="过时的结果")
+        if task == "失败":
+            return LLMCallResponse(type="error", content="", error_info=LLMErrorInfo("model_call_failed", "测试模型失败"))
+        return LLMCallResponse(type="answer", content="正常结果")
+
+    async def async_response(messages, **kwargs):
+        """在超时时等待框架的任务取消"""
+        nonlocal cancelled
+        task = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        if task == "超时":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        return model_response(messages)
+
+    if asynchronous:
+        session = await _make_async_session(tmp_path)
+        monkeypatch.setattr(session.llm, "call", async_response)
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        monkeypatch.setattr(session.llm, "call", lambda messages, **kwargs: model_response(messages))
+        for module in (engine, subagent_module, sync_interaction):
+            monkeypatch.setattr(module, "monotonic", lambda: ticks)
+    result = session.tools_manager.execute_tool("subagent", {"task": ["超时", "失败", "成功"], "timeout_seconds": 1})
+    batch = await result if asynchronous else result
+    assert batch["ok"] is False
+    assert [item["status"] for item in batch["results"]] == ["timed_out", "failed", "completed"]
+    assert "测试模型失败" in batch["results"][1]["error"]
+    assert batch["results"][2]["summary"] == "正常结果"
+    if asynchronous:
+        assert cancelled
+    else:
+        assert seen == ["超时", "失败", "成功"]
+
+
+async def test_background_subagent_outlives_parent_and_controls_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """主轮次完成后仍能管理后台任务, 等待超时与取消只影响指定操作和子任务"""
+    import asyncio
+    from satrap.core.call_context import bind_call_origin, current_call_origin, current_tool_workflow
+    from satrap.core.type.conversation import CallOrigin
+
+    session = await _make_async_session(tmp_path)
+    manager = session.tools_manager
+    origin = CallOrigin("adapter", "bot", "group", "room", "author", "message-1", "turn-1")
+    entered: asyncio.Queue[str] = asyncio.Queue()
+    release = asyncio.Event()
+    cancelling = asyncio.Event()
+    finish_cancel = asyncio.Event()
+    events: list[tuple[str, str]] = []
+    session.subagent_job_notifier = lambda job_id, status: events.append((job_id, status))
+    job_id = ""
+
+    async def respond(messages, **kwargs):
+        """模拟主代理继续回答与后台探索分别执行"""
+        nonlocal job_id
+        task = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        if task == "发起后台调研":
+            if messages[-1]["role"] != "tool":
+                return LLMCallResponse(type="tools_call", content="", tool_calls=[{
+                    "name": "subagent", "id": "background", "arguments": {"task": ["保留", "取消"], "background": True},
+                }])
+            result = json.loads(messages[-1]["content"])
+            assert result["status"] == "queued"
+            job_id = result["job_id"]
+            return LLMCallResponse(type="answer", content="主代理已继续")
+        assert current_call_origin() is None and current_tool_workflow() is None
+        entered.put_nowait(task)
+        try:
+            await release.wait()
+            return LLMCallResponse(type="answer", content="调研结果")
+        except asyncio.CancelledError:
+            cancelling.set()
+            await finish_cancel.wait()
+            raise
+
+    monkeypatch.setattr(session.llm, "call", respond)
+    with bind_call_origin(origin):
+        assert await asyncio.wait_for(session.run("发起后台调研"), 5) == "主代理已继续"
+    assert {await asyncio.wait_for(entered.get(), 5) for _ in range(2)} == {"保留", "取消"}
+    with bind_call_origin(replace(origin, actor_id="other")):
+        unavailable = await manager.execute_tool("subagent_control", {"operation": "status", "job_id": job_id})
+        assert unavailable["ok"] is False
+
+    async def control(operation: str, **options: Any) -> dict[str, Any]:
+        """从同一发起者的后续轮次调用控制工具"""
+        with bind_call_origin(replace(origin, source_message_id="message-2", request_id="turn-2")):
+            return await manager.execute_tool("subagent_control", {"operation": operation, "job_id": job_id, **options})
+
+    waited = await control("wait", timeout_seconds=1)
+    assert waited["wait_timed_out"] is True and waited["status"] == "running"
+    assert (await control("cancel", index=2))["status"] == "cancelling"
+    await asyncio.wait_for(cancelling.wait(), 5)
+    assert (await control("status", index=2))["status"] == "cancelling"
+    release.set()
+    assert (await control("wait", index=1))["results"][0]["summary"] == "调研结果"
+    assert events == []
+    finish_cancel.set()
+    result = await control("wait")
+    assert result["status"] == "partial"
+    assert [item["status"] for item in result["results"]] == ["completed", "cancelled"]
+    assert events == [(job_id, "partial")]
+
+
+async def test_background_subagent_applies_followups_at_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型轮次之间读取补充指令, 最终回答期间收到的指令和后续接续均保留历史"""
+    import asyncio
+
+    session = await _make_async_session(tmp_path)
+    manager = session.tools_manager
+    entered: asyncio.Queue[int] = asyncio.Queue()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    history: list[list[dict[str, Any]]] = []
+
+    async def respond(messages, **kwargs):
+        """在第一个工具步骤与首次最终回答之前留下投递时间窗"""
+        history.append(messages)
+        step = len(history)
+        entered.put_nowait(step)
+        if step == 1:
+            await release_first.wait()
+            return LLMCallResponse(type="tools_call", content="", tool_calls=[{
+                "name": "list_dir", "id": "read-dir", "arguments": {},
+            }])
+        if step == 2:
+            await release_second.wait()
+        return LLMCallResponse(type="answer", content=f"回答-{step}")
+
+    monkeypatch.setattr(session.llm, "call", respond)
+    job = await manager.execute_tool("subagent", {"task": "原任务", "background": True})
+
+    async def control(operation: str, **options: Any) -> dict[str, Any]:
+        """操作同一个后台子会话"""
+        return await manager.execute_tool("subagent_control", {"operation": operation, "job_id": job["job_id"], **options})
+
+    assert await asyncio.wait_for(entered.get(), 5) == 1
+    queued = await control("message", instructions="补充甲")
+    assert queued["status"] == "running" and queued["message"]["status"] == "queued"
+    assert (await control("message", instructions="补充乙"))["status"] == "running"
+    release_first.set()
+    assert await asyncio.wait_for(entered.get(), 5) == 2
+    assert (await control("status"))["results"][0]["messages"][0] == {
+        "message_id": queued["message"]["message_id"], "status": "applied",
+    }
+    assert [message["role"] for message in history[1][-3:]] == ["tool", "user", "user"]
+    assert [message["content"].splitlines()[-1] for message in history[1][-2:]] == ["补充甲", "补充乙"]
+    await control("message", instructions="模型返回前补充")
+    release_second.set()
+    assert (await control("wait"))["results"][0]["summary"] == "回答-3"
+    assert await asyncio.wait_for(entered.get(), 5) == 3
+    assert any(message.get("content") == "回答-2" for message in history[2])
+    assert "模型返回前补充" in history[2][-1]["content"]
+    assert (await control("message", instructions="收尾后继续"))["status"] == "queued"
+    assert (await control("wait"))["results"][0]["summary"] == "回答-4"
+    assert await asyncio.wait_for(entered.get(), 5) == 4
+    assert any(message.get("content") == "回答-3" for message in history[3])
+    assert "收尾后继续" in history[3][-1]["content"]
+
+
+async def test_uninstall_coding_waits_for_background_file_operation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """通过目录安装的插件卸载时等待已开始的工作线程, 且关闭后不发布终态"""
+    import asyncio
+    from threading import Event
+
+    session = AsyncSimpleSession("unload", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"))
+    await session.initialize()
+    plugin_dir = Path(tools_mod.__file__).resolve().parents[1]
+    await session.install_plugin(str(plugin_dir), {"workspace_root": str(tmp_path)})
+    manager = session.tools_manager
+    control = manager.tools["subagent_control"]
+    entered = asyncio.Event()
+    release = Event()
+    events: list[tuple[str, str]] = []
+    session.subagent_job_notifier = lambda job_id, status: events.append((job_id, status))
+    loop = asyncio.get_running_loop()
+
+    def search(*args: Any) -> str:
+        """在另一个线程中等待测试释放工作区操作"""
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return "搜索结束"
+
+    async def respond(messages, **kwargs):
+        """触发会在线程内执行的目录搜索"""
+        return LLMCallResponse(type="tools_call", content="", tool_calls=[{
+            "name": "list_dir", "id": "unload-search", "arguments": {},
+        }])
+
+    monkeypatch.setattr(manager.tools["list_dir"], "_execute", search)
+    monkeypatch.setattr(session.llm, "call", respond)
+    job = await manager.execute_tool("subagent", {"task": "扫描工作区", "background": True})
+    await asyncio.wait_for(entered.wait(), 5)
+    try:
+        uninstall = asyncio.create_task(session.uninstall_plugin("satrap_coding"))
+        await asyncio.sleep(0)
+        assert "subagent" not in manager.tools
+        assert not uninstall.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(uninstall, 5)
+    assert events == [] and not hasattr(session, "_coding_plugin_state")
+    assert (await control.execute("status", job["job_id"]))["ok"] is False
+
+
+async def test_background_subagent_cannot_use_parent_external_file_access(tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """后台读取在宿主全权限模式中仍限制到会话目录, 并且不发起父轮次审批"""
+    from satrap.expend.plugins.satrap_coding.state import get_plugin_state
+
+    session = await _make_async_session(tmp_path)
+    manager = session.tools_manager
+    engine = get_plugin_state(session)["engine"]
+    engine.set_mode("full-access", persist=False)
+    approval = AsyncMock()
+    session.approval_provider = approval
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external-marker", encoding="utf-8")
+    (workspace / "inside.txt").write_text("workspace-marker", encoding="utf-8")
+    seen: list[str] = []
+
+    async def respond(messages, **kwargs):
+        """尝试读取会话内外文件, 并尝试列举外部目录"""
+        if messages[-1]["role"] != "tool":
+            return LLMCallResponse(type="tools_call", content="", tool_calls=[
+                {"name": "read_file", "id": "inside", "arguments": {"path": "inside.txt"}},
+                {"name": "read_file", "id": "outside", "arguments": {"path": str(outside)}},
+                {"name": "list_dir", "id": "external-dir", "arguments": {"path": str(tmp_path)}},
+            ])
+        seen.extend(message["content"] for message in messages if message["role"] == "tool")
+        return LLMCallResponse(type="answer", content="调研结束")
+
+    monkeypatch.setattr(session.llm, "call", respond)
+    job = await manager.execute_tool("subagent", {"task": "检查文件", "background": True})
+    result = await manager.execute_tool("subagent_control", {"operation": "wait", "job_id": job["job_id"]})
+    assert result["status"] == "completed"
+    assert len(seen) == 3 and "workspace-marker" in seen[0]
+    assert "后台探索只能读取" in seen[1] and "external-marker" not in seen[1]
+    assert "错误" in seen[2] and "outside.txt" not in seen[2]
+    approval.assert_not_called()
+
+
+@pytest.mark.parametrize("should_cancel", [False, True])
+async def test_background_shell_launches_after_approval_and_reports_on_exit(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, should_cancel: bool,
+) -> None:
+    """通过真实进程验证审批、活跃输出、显式等待和取消后的终态通知"""
+    import asyncio
+    import sys
+    from satrap.core.type.plugin.background import BackgroundJobNotice
+
+    async def wait_for_live_output(job_id: str) -> dict[str, Any]:
+        """
+        等到后台命令已输出首行但还未退出
+
+        参数:
+        - job_id: 要查询的真实后台命令
+        """
+        async with asyncio.timeout(5):
+            while True:
+                live = await control("output", job_id)
+                if "正在运行" in live["stdout"]:
+                    return live
+                await asyncio.sleep(0.01)
+
+    session = await _make_async_session(tmp_path)
+    manager = session.tools_manager
+    approved = asyncio.Event()
+    approval_started = asyncio.Event()
+    release = workspace / "release"
+    started = workspace / "started"
+    notices: list[BackgroundJobNotice] = []
+    session.background_job_notifier = notices.append
+    code = (
+        "from pathlib import Path\nimport sys, time\n"
+        "Path(sys.argv[1]).touch()\nprint('正在运行', flush=True)\n"
+        "while not Path(sys.argv[2]).exists(): time.sleep(0.01)\nprint('执行结束', flush=True)\n"
+    )
+    argv = [sys.executable, "-I", "-u", "-X", "utf8", "-c", code, str(started), str(release)]
+    monkeypatch.setattr(async_interaction, "_prepare_shell", lambda *args: (argv, RiskLevel.WRITE, "测试后台命令"))
+
+    async def approve(request: ApprovalRequest) -> ApprovalResult:
+        """
+        等待测试允许启动并回填原审批请求
+
+        参数:
+        - request: 发起轮次的精确审批请求
+        """
+        assert "后台运行" in request.description
+        approval_started.set()
+        await approved.wait()
+        return ApprovalResult.for_request(request, "allow", "测试批准", "user")
+
+    async def control(operation: str, job_id: str) -> dict[str, Any]:
+        """
+        调用会话控制工具
+
+        参数:
+        - operation: 任务控制操作
+        - job_id: 后台任务标识
+        """
+        return await manager.execute_tool("shell_control", {"operation": operation, "job_id": job_id})
+
+    session.approval_provider = approve
+    launch = asyncio.create_task(manager.execute_tool("shell", {"command": "test", "background": True, "timeout": 10}))
+    try:
+        await asyncio.wait_for(approval_started.wait(), 5)
+        assert not started.exists() and not launch.done()
+        approved.set()
+        result = await asyncio.wait_for(launch, 5)
+        assert result["ok"] is True and result["status"] == "running"
+        live = await wait_for_live_output(result["job_id"])
+        assert live["status"] == "running" and notices == []
+        if should_cancel:
+            assert (await control("cancel", result["job_id"]))["status"] == "cancelling"
+        else:
+            release.touch()
+        final = await asyncio.wait_for(control("wait", result["job_id"]), 5)
+        assert final["status"] == ("cancelled" if should_cancel else "completed")
+        assert len(notices) == 1 and notices[0].wake is (not should_cancel)
+        assert "正在运行" in final["stdout"]
+        if not should_cancel:
+            assert final["exit_code"] == 0 and "执行结束" in final["stdout"]
+    finally:
+        approved.set()
+        release.touch()
+        from satrap.expend.plugins.satrap_coding.state import cleanup
+        pending = cleanup(session)
+        if pending is not None:
+            await pending
+
+
+async def test_background_shell_start_failure_has_no_completion_wake(tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """实际启动失败直接返回工具错误, 不把失败启动交给后台通知"""
+    from satrap.expend.plugins.satrap_coding.state import get_plugin_state
+    from satrap.expend.plugins.satrap_coding.tools import shell_jobs
+
+    session = await _make_async_session(tmp_path)
+    get_plugin_state(session)["engine"].set_mode("full-access", persist=False)
+    notices: list[Any] = []
+    session.background_job_notifier = notices.append
+    monkeypatch.setattr(async_interaction, "_prepare_shell", lambda *args: (["test-shell"], RiskLevel.READ, "测试启动失败"))
+    launcher = Mock(side_effect=FileNotFoundError("测试解释器不存在"))
+    monkeypatch.setattr(shell_jobs, "_start_shell", launcher)
+    result = await session.tools_manager.execute_tool("shell", {"command": "test", "background": True})
+    assert result["ok"] is False and result["error_type"] == "background_start_failed"
+    assert "job_id" not in result and notices == []
+    launcher.assert_called_once()

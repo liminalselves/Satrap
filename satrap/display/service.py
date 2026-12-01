@@ -21,7 +21,7 @@ import mimetypes, base64
 
 from satrap.core.type.plugin.compatibility import PluginEnvironment
 
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 import asyncio
@@ -101,11 +101,17 @@ MSG_TOOL_START = "tool_start"
 MSG_TOOL_END = "tool_end"
 MSG_ASK_USER = "ask_user"
 MSG_ASK_USER_END = "ask_user_end"
+MSG_SUBAGENT_JOB_UPDATE = "subagent_job_update"
 MSG_TURN_DONE = "turn_done"
 MSG_ERROR = "error"
 
 from satrap.edictum.simple_session.recovery import store_for_session, prepare_session_recovery
 from satrap.core.framework.Base.execution.engine import configuration
+from satrap.core.framework.Base.execution.inbox import (
+    BACKGROUND_TURN_PROMPT, TurnInput, TurnInputLease, TurnInputStore, bind_turn_inputs,
+)
+from satrap.core.framework.Base.execution.store import RunStore
+from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.media import visual_enabled, MAX_MEDIA_ITEMS, MAX_MEDIA_BYTES
 from satrap.core.config.conversation_data import ConversationDataConflict
 from satrap.core.config.conversation_runtime import perform_data_operation
@@ -171,6 +177,20 @@ class _Conversation:
     """未发送预加载会话的超时清理任务"""
     task: asyncio.Task[Any] | None = None
     """当前正在执行的 run task (None 表示空闲)"""
+    turn_input: TurnInputLease | None = None
+    """当前回复版本的用户输入通道, 收尾或取消时关闭"""
+    input_store: TurnInputStore | None = None
+    """当前主工作流的持久化输入队列, 首次使用时打开"""
+    turn_source: str = "user"
+    """当前展示轮次是用户发送还是后台通知唤起"""
+    wake_pending: bool = False
+    """当前运行时已收到后台完成消息, 等待调度检查"""
+    wake_scheduled: bool = False
+    """是否已安排一次合并后台通知的调度"""
+    wake_paused: bool = False
+    """用户主动停止后暂停自动续跑, 下一次用户输入恢复"""
+    wake_count: int = 0
+    """从最近一次用户输入起连续开启的自动轮次数"""
     pending_model_config: LLMConfig | None = None
     """当前轮次结束后需要应用的最新模型配置"""
     subscribers: set[_SubscriberQueue] = field(
@@ -389,6 +409,153 @@ class ChatService:
         """仅持有者可以释放占用; 取消端完成收尾前保持忙状态"""
         if operation.state != "cancelling" and self._operations.get(conversation_id) is operation:
             self._operations.pop(conversation_id)
+            conv = self._conversations.get(conversation_id)
+            if conv is not None:
+                self._schedule_background_turn(conv)
+
+    def _turn_input_store(self, conversation_id: str) -> TurnInputStore:
+        """
+        读取当前 Chat 主工作流的轮次输入队列
+
+        参数:
+        - conversation_id: 活跃或已卸载的 Chat 会话标识
+        """
+        conv = self._conversations.get(conversation_id)
+        if conv is None:
+            return TurnInputStore(RunStore(self._chat_db_path, conversation_id + "_main"))
+        if conv.input_store is None:
+            conv.input_store = TurnInputStore(store_for_session(conv.session))
+        return conv.input_store
+
+    def _publish_turn_input(self, conv: _Conversation, item: TurnInput) -> None:
+        """
+        广播指定轮次输入状态, 只向当前运行时订阅者发布
+
+        参数:
+        - conv: 当前轮次所属运行时
+        - item: 已持久化的输入状态
+        """
+        if self._conversations.get(conv.conversation_id) is conv:
+            self._broadcast(conv, {"type": "turn_input_update", **item.public()})
+
+    def _receive_background_job(self, conv: _Conversation, notice: BackgroundJobNotice) -> None:
+        """
+        将已结束插件任务送入当前主会话, 由运行时选择消费时点
+
+        参数:
+        - conv: 发起任务的会话实例
+        - notice: 插件生成的任务终态和结果摘要
+        """
+        if self._conversations.get(conv.conversation_id) is not conv:
+            return
+        if notice.kind == "shell":
+            self._broadcast(conv, {"type": "background_job_update", "job_id": notice.job_id,
+                                   "kind": notice.kind, "status": notice.status})
+        if not notice.wake:
+            return
+        text = json.dumps({"job_id": notice.job_id, "execution": notice.execution, "kind": notice.kind,
+                           "status": notice.status, "summary": notice.summary[:4096]}, ensure_ascii=False)
+        item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result", text)
+        try:
+            if self._turn_input_store(conv.conversation_id).enqueue(item):
+                conv.wake_pending = True
+                self._schedule_background_turn(conv)
+        except Exception:
+            logger.error(f"[聊天] 后台任务结果入队失败, 会话={conv.conversation_id}, job_id={notice.job_id}\n{traceback.format_exc()}")
+
+    def _schedule_background_turn(self, conv: _Conversation) -> None:
+        """
+        在下一次事件循环调度时合并待处理的后台完成通知
+
+        参数:
+        - conv: 仍在服务中的目标会话
+        """
+        if (not conv.wake_pending or conv.wake_scheduled or conv.wake_paused or conv.wake_count >= 3
+                or conv.conversation_id in self._operations or (conv.task is not None and not conv.task.done())
+                or self._conversations.get(conv.conversation_id) is not conv):
+            return
+        conv.wake_scheduled = True
+
+        async def wake() -> None:
+            """申请一次普通轮次占用, 没有结果可消费时直接释放"""
+            try:
+                await self._wake_background(conv.conversation_id, conv)
+            except Exception:
+                logger.error(f"[聊天] 后台任务唤醒失败, 会话={conv.conversation_id}\n{traceback.format_exc()}")
+            finally:
+                conv.wake_scheduled = False
+
+        asyncio.create_task(wake(), context=Context())
+
+    @_exclusive_conversation_operation
+    async def _wake_background(self, conversation_id: str, expected: _Conversation) -> dict[str, Any]:
+        """
+        为仍待消费的后台结果开启一个可恢复的 Chat 轮次
+
+        参数:
+        - conversation_id: 独占操作使用的会话标识
+        - expected: 产生通知时的会话实例
+        """
+        if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
+            return {"ok": False}
+        inbox = self._turn_input_store(conversation_id)
+        expected.wake_pending = inbox.has_background()
+        if not expected.wake_pending:
+            return {"ok": False}
+        self._require_model(expected.model)
+        generation = await self._generation_parameters(expected)
+        if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
+            return {"ok": False}
+        turn = expected.recorder.start_turn(BACKGROUND_TURN_PROMPT)
+        expected.wake_count += 1
+        self._broadcast(expected, {"type": "turn_start", "user_input": BACKGROUND_TURN_PROMPT,
+                                   "turn_source": "background", **turn})
+        self._start_turn_task(
+            expected, turn, self._run_turn(expected, BACKGROUND_TURN_PROMPT, expected.default_think,
+                                           context_start=expected.session.ctx.static_message(), generation_parameters=generation),
+            source="background",
+        )
+        return {"ok": True, **turn}
+
+    def _discard_turn_inputs(self, conv: _Conversation) -> None:
+        """
+        关闭当前版本并作废无法继续送达的用户输入
+
+        参数:
+        - conv: 正在完成或停止当前轮次的运行时
+        """
+        lease = conv.turn_input
+        if lease is not None and self._conversations.get(conv.conversation_id) is conv:
+            lease.seal()
+            inbox = self._turn_input_store(conv.conversation_id)
+            for item in inbox.discard_pending(lease.turn_id, lease.variant_index):
+                self._publish_turn_input(conv, item)
+
+    def _attach_turn_inputs(self, conversation_id: str, turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """
+        给展示历史附上对应版本的补充输入和后台轮次来源
+
+        参数:
+        - conversation_id: 读取历史的会话标识
+        - turns: 当前历史窗口中的展示轮次
+        """
+        if not turns:
+            return turns
+        records = self._turn_input_store(conversation_id).history([turn["id"] for turn in turns])
+        by_turn: dict[int, list[dict[str, object]]] = {}
+        for item in records:
+            if item.turn_id is not None:
+                by_turn.setdefault(item.turn_id, []).append(item.public())
+        conv = self._conversations.get(conversation_id)
+        for turn in turns:
+            if turn["id"] in by_turn:
+                turn["turn_inputs"] = by_turn[turn["id"]]
+            meta = turn.get("response_metadata") or {}
+            if meta.get("turn_source") == "background" or turn.get("user_input") == BACKGROUND_TURN_PROMPT or (
+                turn.get("generating") and conv is not None and conv.turn_source == "background"
+            ):
+                turn["turn_source"] = "background"
+        return turns
 
     def _broadcast(self, conv: _Conversation, msg: dict[str, Any]) -> None:
         """
@@ -422,7 +589,8 @@ class ChatService:
         """
         conv = self._conversations.get(conversation_id)
         limit = history_limit + 1 if history_limit is not None else None
-        turns = conv.recorder.snapshot_turns(limit=limit) if conv else self.list_turns(conversation_id, limit=limit, latest=limit is not None, all_variants=limit is None)
+        turns = (self._attach_turn_inputs(conversation_id, conv.recorder.snapshot_turns(limit=limit)) if conv
+                 else self.list_turns(conversation_id, limit=limit, latest=limit is not None, all_variants=limit is None))
         pagination = {}
         if history_limit is not None:
             has_more = len(turns) > history_limit
@@ -1375,6 +1543,7 @@ class ChatService:
             return await self._request_user_input(conv, question, options)
 
         session.user_input_provider = user_input_provider
+        self._bind_plugin_frontend_notifier(conv)
 
         async def approval_provider(request: ApprovalRequest) -> ApprovalResult:
             """
@@ -1657,11 +1826,11 @@ class ChatService:
         """
         conv = self._conversations.get(conversation_id)
         if conv is not None:
-            return conv.recorder.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants)
+            return self._attach_turn_inputs(conversation_id, conv.recorder.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants))
         # 会话不在内存 (如重启后): 用只读 recorder 查库
         rec = DisplayRecorder(db_path=self._display_db_path, conversation_id=conversation_id)
         try:
-            return rec.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants)
+            return self._attach_turn_inputs(conversation_id, rec.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants))
         finally:
             rec.close()
 
@@ -1995,6 +2164,7 @@ class ChatService:
             return await self._request_user_input(conv, question, options)
 
         session.user_input_provider = user_input_provider
+        self._bind_plugin_frontend_notifier(conv)
 
         async def approval_provider(request: ApprovalRequest) -> ApprovalResult:
             """
@@ -2169,6 +2339,74 @@ class ChatService:
             logger.info(f"[聊天] 预加载会话已转为正式会话: {conv.conversation_id}")
             return conv
 
+    def steer(
+        self, conversation_id: str, expected_turn_id: int, expected_variant_index: int, client_message_id: str, text: str,
+    ) -> dict[str, Any]:
+        """
+        将用户补充消息受理到指定的活跃回复版本
+
+        参数:
+        - conversation_id: 目标会话
+        - expected_turn_id: 客户端当前观察到的轮次标识
+        - expected_variant_index: 客户端当前观察到的回复版本
+        - client_message_id: 客户端发送前生成, 重试时保持相同
+        - text: 在下一个模型步骤使用的用户原文
+        """
+        try:
+            text_size = len(text.encode("utf-8"))
+            client_message_id.encode("utf-8")
+        except UnicodeEncodeError:
+            logger.warning(f"[聊天] 补充消息包含无效字符, 会话={conversation_id}")
+            return {"ok": False, "code": "invalid_request", "error": "消息标识及补充文本须为有效 UTF-8 文本"}
+        if (type(expected_turn_id) is not int or expected_turn_id <= 0
+                or type(expected_variant_index) is not int or expected_variant_index < 0
+                or not client_message_id.strip() or len(client_message_id) > 128
+                or not text.strip() or text_size > 16384):
+            logger.warning(f"[聊天] 补充消息参数无效, 会话={conversation_id}")
+            return {"ok": False, "code": "invalid_request", "error": "轮次标识、回复版本、客户端消息标识或文本无效"}
+        conv = self._conversations.get(conversation_id)
+        item = TurnInput(f"user:{client_message_id}", "user_steer", text, expected_turn_id, expected_variant_index)
+        inbox = self._turn_input_store(conversation_id)
+        previous = inbox.get(item.id)
+        if previous is not None:
+            if (previous.turn_id, previous.variant_index, previous.text) != (expected_turn_id, expected_variant_index, text):
+                logger.warning(f"[聊天] 补充消息标识冲突, 会话={conversation_id}")
+                return {"ok": False, "code": "input_conflict", "error": "同一消息标识已用于不同输入"}
+            return {"ok": True, **previous.public()}
+        lease = conv.turn_input if conv is not None else None
+        if (conv is None or lease is None or not lease.accepting or conv.task is None or conv.task.done()
+                or (lease.turn_id, lease.variant_index) != (expected_turn_id, expected_variant_index)):
+            logger.debug(f"[聊天] 补充消息错过目标版本, 会话={conversation_id}, turn_id={expected_turn_id}")
+            return {"ok": False, "code": "turn_conflict", "error": "目标轮次已结束、正在收尾或回复版本已变更"}
+        if sum(entry.kind == "user_steer" for entry in inbox.pending(expected_turn_id, expected_variant_index)) >= 32:
+            return {"ok": False, "code": "input_limit", "error": "本轮排队的补充消息已达上限"}
+        if not inbox.enqueue(item):
+            return {"ok": False, "code": "input_conflict", "error": "消息标识已由其他请求受理"}
+        conv.wake_count = 0
+        self._publish_turn_input(conv, item)
+        return {"ok": True, **item.public()}
+
+    def _start_turn_task(
+        self, conv: _Conversation, turn: Mapping[str, Any], runner: Coroutine[Any, Any, None], *,
+        accepting: bool = True, source: str = "user",
+    ) -> None:
+        """
+        在已占用的 Chat 运行时登记轮次和输入通道
+
+        参数:
+        - conv: 由独占操作占用的会话运行时
+        - turn: 展示记录返回的轮次和回复版本
+        - runner: 负责运行并收尾该轮次的异步任务
+        - accepting: 是否在模型循环启动前即开放补充输入
+        - source: 用户发送或后台完成唤起
+        """
+        conv.turn_source = source
+        conv.turn_input = TurnInputLease(
+            conv.session.ctx.conversation_id, int(turn["turn_id"]), int(turn["variant_index"]),
+            lambda item: self._publish_turn_input(conv, item), accepting=accepting,
+        )
+        conv.task = asyncio.create_task(runner)
+
     @_exclusive_conversation_operation
     async def send(
         self,
@@ -2254,6 +2492,8 @@ class ChatService:
             display_text = "\n".join(att_lines) + "\n" + text if text.strip() else "\n".join(att_lines)
 
         turn = conv.recorder.start_turn(text, attachments=attachments)
+        conv.wake_count = 0
+        conv.wake_paused = False
         from satrap.core.telemetry.capture import bind_scope, record_message
         from satrap.core.type.telemetry import MetricScope
 
@@ -2273,7 +2513,8 @@ class ChatService:
                 **turn,
             },
         )
-        conv.task = asyncio.ensure_future(
+        self._start_turn_task(
+            conv, turn,
             self._run_turn(
                 conv,
                 display_text,
@@ -2281,7 +2522,7 @@ class ChatService:
                 img_urls=img_urls, video_urls=video_urls,
                 context_start=context_start,
                 generation_parameters=generation_parameters,
-            )
+            ), accepting=not conv.session.command_handler._is_cmd(text),
         )
         return {"ok": True, "conversation_id": conversation_id, **turn}
 
@@ -2324,9 +2565,10 @@ class ChatService:
                     trace.incomplete = True
             record_debug("chat", "start", metadata={"resume_run_id": resume_run_id,
                          "reply_version": version})
-            await self._run_turn_traced(conv, text, think, img_urls=img_urls, video_urls=video_urls,
-                                        context_start=context_start, resume_run_id=resume_run_id, model_metadata=model_metadata,
-                                        generation_parameters=generation_parameters)
+            with bind_turn_inputs(conv.turn_input):
+                await self._run_turn_traced(conv, text, think, img_urls=img_urls, video_urls=video_urls,
+                                             context_start=context_start, resume_run_id=resume_run_id, model_metadata=model_metadata,
+                                             generation_parameters=generation_parameters)
 
     async def _run_turn_traced(
         self,
@@ -2361,6 +2603,8 @@ class ChatService:
                 # 显式 None 清除上轮覆盖, 整个工具循环不再读取可变偏好
             response_model: dict[str, object] = model_metadata if model_metadata is not None else {
                 "model": conv.model, "model_id": getattr(conv.session.llm, "model", conv.model_id)}
+            if conv.turn_source == "background":
+                response_model = {**response_model, "turn_source": "background"}
             try:
                 await self._refresh_session_plugins(conv)
                 conv.session.recovery_origin = conv.recorder.recovery_origin()
@@ -2382,6 +2626,7 @@ class ChatService:
                 with bind_file_receiver(receive_file):
                     result = (await conv.session.resume_run(resume_run_id) if resume_run_id is not None
                               else await conv.session.run(text, img_urls=img_urls, video_urls=video_urls, thinking=think))
+                self._discard_turn_inputs(conv)
                 answer = result.message if isinstance(result, CommandAction) else result
                 from satrap.core.log.debug.capture import record_debug
 
@@ -2400,7 +2645,8 @@ class ChatService:
                 record_session_completed()
                 self._broadcast(
                     conv,
-                    {"type": MSG_TURN_DONE, "answer": answer, "context_stats": context_stats, **completed},
+                    {"type": MSG_TURN_DONE, "answer": answer, "context_stats": context_stats, **completed,
+                     **({"turn_source": "background"} if conv.turn_source == "background" else {})},
                 )
                 record_debug("chat_delivery", "end", status="queued", metadata={"client_acknowledged": False, "context_stats": context_stats})
             except asyncio.CancelledError:
@@ -2462,6 +2708,10 @@ class ChatService:
                 run = store.get(run_id)
                 if action == "abort":
                     await conv.session.abort_run(run_id)
+                    origin = run["payload"].get("origin") or {}
+                    if "turn_id" in origin and "variant_index" in origin:
+                        for item in TurnInputStore(store).discard_pending(int(origin["turn_id"]), int(origin["variant_index"])):
+                            self._publish_turn_input(conv, item)
                     return {"ok": True}
                 if action == "authorize_retry":
                     await conv.session.retry_uncertain_step(run_id, step_id)
@@ -2488,8 +2738,11 @@ class ChatService:
                 replay_model = {key: old_metadata[key] for key in ("model", "model_id") if key in old_metadata} if run["status"] == "completed" else None
                 context_start = int(run["payload"].get("context_start", conv.session.ctx.static_message()))
                 self._broadcast(conv, {"type": "turn_start", "retry": True, "resumed": True, **turn})
-                conv.task = asyncio.ensure_future(self._run_turn(conv, "", conv.default_think,
-                                                                context_start=context_start, resume_run_id=run_id, model_metadata=replay_model))
+                self._start_turn_task(
+                    conv, turn, self._run_turn(conv, "", conv.default_think,
+                                              context_start=context_start, resume_run_id=run_id, model_metadata=replay_model),
+                    accepting=False, source="background" if run["payload"].get("user_input") == BACKGROUND_TURN_PROMPT else "user",
+                )
                 return {"ok": True, **turn}
             except (ValueError, RuntimeError, KeyError) as exc:
                 return {"ok": False, "error": str(exc)}
@@ -2572,9 +2825,13 @@ class ChatService:
                     int(retry_turn["previous_variant"]),
                     previous_context,
                 )
-            if previous_context is None or previous_context:
-                await conv.session.ctx.del_last_chat(1)
+            await self._remove_variant_context(conv, previous_context, original_context)
             text = str(retry_turn["user_input"])
+            source = "background" if text == BACKGROUND_TURN_PROMPT else "user"
+            if source == "background":
+                self._turn_input_store(conversation_id).copy_background_for_retry(
+                    int(retry_turn["turn_id"]), int(retry_turn["previous_variant"]), int(retry_turn["variant_index"]),
+                )
             display_text = text
             if attachments:
                 att_lines = [f"[附件: {item.get('name', 'file')}]" for item in attachments]
@@ -2591,9 +2848,11 @@ class ChatService:
                     "turn_id": retry_turn["turn_id"],
                     "turn_index": retry_turn["turn_index"],
                     "variant_index": retry_turn["variant_index"],
+                    **({"turn_source": "background"} if source == "background" else {}),
                 },
             )
-            conv.task = asyncio.ensure_future(
+            self._start_turn_task(
+                conv, retry_turn,
                 self._run_turn(
                     conv,
                     display_text,
@@ -2601,7 +2860,7 @@ class ChatService:
                     img_urls=img_urls, video_urls=video_urls,
                     context_start=context_start,
                     generation_parameters=generation_parameters,
-                )
+                ), accepting=not conv.session.command_handler._is_cmd(text), source=source,
             )
             return {
                 "ok": True,
@@ -2618,6 +2877,24 @@ class ChatService:
             if isinstance(e, asyncio.CancelledError):
                 raise
             return {"ok": False, "error": f"回退模型上下文失败: {e}"}
+
+    async def _remove_variant_context(
+        self, conv: _Conversation, delta: list[dict[str, Any]] | None, current: list[dict[str, Any]],
+    ) -> None:
+        """
+        回退一整个展示版本, 包括同一轮追加的用户和任务输入
+
+        参数:
+        - conv: 锁保护下将要切换回复版本的会话
+        - delta: 展示记录保存的该版本模型消息增量, None 表示旧记录缺少增量
+        - current: 用于确认多输入版本仍位于历史末尾的原工作流快照
+        """
+        if delta == []:
+            return
+        turns = sum(message.get("role") == "user" for message in delta or ())
+        if turns > 1 and delta is not None and current[-len(delta):] != delta:
+            raise ValueError("回复版本的多条输入与当前模型历史不匹配")
+        await conv.session.ctx.del_last_chat(max(turns, 1))
 
     @_exclusive_conversation_operation
     async def select_variant(
@@ -2688,8 +2965,7 @@ class ChatService:
         async with conv.plugin_lock:
             original_context = copy.deepcopy(conv.session.ctx.get_context())
             try:
-                if current_context is None or current_context:
-                    await conv.session.ctx.del_last_chat(1)
+                await self._remove_variant_context(conv, current_context, original_context)
                 if target_context:
                     await conv.session.ctx.add_turn_messages(target_context)
                 turn = conv.recorder.activate_variant(turn_index, variant_index)
@@ -2828,7 +3104,10 @@ class ChatService:
                 async with new_conv.plugin_lock:
                     await self._refresh_session_plugins(new_conv)
                 context_messages = src.recorder.active_context_before(turn_index)
-                copied = src.recorder.copy_turns_to(new_conv.recorder, turn_index)
+                turn_copies: dict[tuple[int, int], int] = {}
+                copied = src.recorder.copy_turns_to(new_conv.recorder, turn_index, turn_copies=turn_copies)
+                if turn_copies:
+                    self._turn_input_store(new_cid).copy_display_history(self._turn_input_store(conversation_id), turn_copies)
                 source_root = self._storage.session_artifacts(self._platform_id, conversation_id)
                 target_root = self._storage.session_artifacts(self._platform_id, new_cid)
 
@@ -3671,6 +3950,22 @@ class ChatService:
             return {"ok": False, "error": str(e)}
         return self._plugin_update_result(await self._reconcile_chat_plugins())
 
+    def _bind_plugin_frontend_notifier(self, conv: _Conversation) -> None:
+        """将后台插件任务的结束通知绑定到当前会话实例"""
+        def subagent_job_notifier(job_id: str, status: str) -> None:
+            """
+            在宿主循环广播当前会话的后台探索终态, 任务正文仍通过控制工具读取
+
+            参数:
+            - job_id: 会话内的后台任务标识
+            - status: 整批任务的终态
+            """
+            if self._conversations.get(conv.conversation_id) is conv:
+                self._broadcast(conv, {"type": MSG_SUBAGENT_JOB_UPDATE, "job_id": job_id, "status": status})
+
+        conv.session.subagent_job_notifier = subagent_job_notifier
+        conv.session.background_job_notifier = lambda notice: self._receive_background_job(conv, notice)
+
     def _plugin_frontend_host(
         self,
         name: str,
@@ -3991,6 +4286,10 @@ class ChatService:
         if operation and operation.state == "cancelling":
             return {"ok": False, "error": "任务正在取消"}
         was_running = operation is None or operation.state == "running"
+        if conv is not None:
+            conv.wake_paused = True
+            if conv.turn_input is not None:
+                conv.turn_input.seal()
         if operation:
             operation.state = "cancelling"
         task.cancel()
@@ -4002,6 +4301,7 @@ class ChatService:
             if operation and self._operations.get(conversation_id) is operation:
                 self._operations.pop(conversation_id)
         if conv and was_running:
+            self._discard_turn_inputs(conv)
             completed = conv.recorder.end_turn("", response_metadata={"model": conv.model, "model_id": conv.model_id}) or {}
             self._broadcast(conv, {"type": MSG_TURN_DONE, "answer": "", **completed})
         logger.info(f"[聊天] 会话 {conversation_id} 已取消")

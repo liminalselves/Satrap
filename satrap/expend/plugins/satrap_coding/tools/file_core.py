@@ -14,6 +14,7 @@ import re
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from .approval import _parse_integer_argument
+from .subagent_context import background_exploration
 from .paths import (
     _tool_root,
     _full_access,
@@ -71,6 +72,8 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
             sandbox_root=_session_sandbox_root(getattr(self, "_session", None), self.sandbox_root),
             system_root=_SYSTEM_PROTECTED_ROOT,
         )
+        if background_exploration.get() and read.external:
+            raise PermissionError("后台探索只能读取会话工作区、上传目录和会话沙箱内的文件")
         return read, start, page_size
 
     def _execute(self, path: str, offset: int = 0, limit: int = 200) -> str:

@@ -7,9 +7,7 @@
 from __future__ import annotations
 
 from functools import partial
-import asyncio
-
-from satrap.core.file_access.reads import read_error
+from satrap.core.file_access.reads import read_error, run_file_read_in_thread
 from satrap.core.utils.TCBuilder import AsyncTool
 from satrap.edictum import AsyncSimpleSession
 from .file_core import (
@@ -62,7 +60,7 @@ class AsyncListDirTool(_ListDirToolCore, AsyncTool):
         - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
         """
         environment = _tool_environment(self)
-        return await asyncio.to_thread(self._read_in_environment, partial(self._execute, path), environment)
+        return await run_file_read_in_thread(partial(self._read_in_environment, partial(self._execute, path), environment))
 
     def _bind(self, session: AsyncSimpleSession) -> None:
         """
@@ -86,7 +84,7 @@ class AsyncGlobFilesTool(_GlobFilesToolCore, AsyncTool):
         - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
         """
         environment = _tool_environment(self)
-        return await asyncio.to_thread(self._read_in_environment, partial(self._execute, pattern), environment)
+        return await run_file_read_in_thread(partial(self._read_in_environment, partial(self._execute, pattern), environment))
 
     def _bind(self, session: AsyncSimpleSession) -> None:
         """
@@ -112,7 +110,7 @@ class AsyncGrepFilesTool(_GrepFilesToolCore, AsyncTool):
         - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
         """
         environment = _tool_environment(self)
-        return await asyncio.to_thread(self._read_in_environment, partial(self._execute, pattern, path, glob), environment)
+        return await run_file_read_in_thread(partial(self._read_in_environment, partial(self._execute, pattern, path, glob), environment))
 
     def _bind(self, session: AsyncSimpleSession) -> None:
         """

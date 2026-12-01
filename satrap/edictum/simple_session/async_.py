@@ -6,6 +6,8 @@
 """
 
 from __future__ import annotations
+
+from satrap.core.type.plugin.background import BackgroundJobNotice
 from contextlib import nullcontext
 from satrap.core.type.model import RequestContextBlock
 
@@ -103,6 +105,10 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         self.default_agent_prompt_enabled = default_agent_prompt_enabled
         self.recoverable = recoverable
         self.plugin_environment = plugin_environment or PluginEnvironment()
+        self.subagent_job_notifier: Callable[[str, str], None] | None = None
+        """宿主可接收后台子代理整批终态, 参数依次为任务标识和状态"""
+        self.background_job_notifier: Callable[[BackgroundJobNotice], None] | None = None
+        """当前宿主接收后台工具结果, 决定是否送入主工作流"""
         super().__init__(
             session_id,
             content_callback,

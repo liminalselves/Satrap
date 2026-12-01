@@ -6,12 +6,13 @@
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from contextlib import nullcontext
 import asyncio
 import inspect
 import copy
-from typing import Any, Generator, TYPE_CHECKING, TypedDict, Unpack, cast
+from time import monotonic
+from typing import Any, Callable, Generator, TYPE_CHECKING, TypedDict, Unpack, cast
 
 from satrap.core.type.model import RequestContextBlock
 
@@ -24,6 +25,7 @@ from .errors import ModelCallError
 from satrap.core.call_context import bind_tool_workflow
 from .store import RunStore, RunConflictError, RunNeedsAttention, fingerprint
 from .flow import ModelStep, agent_flow
+from .inbox import TurnInputStore, capture_job_result_collection, lease_for_run
 
 if TYPE_CHECKING:
     from ..async_workflow import AsyncModelWorkflowFramework
@@ -46,6 +48,10 @@ class ExecutionOptions(TypedDict, total=False):
     recoverable: bool
     initial_response: LLMCallResponse | None
     request_blocks: tuple[RequestContextBlock, ...]
+    take_followups: Callable[[], list[str]] | None
+    """非持久化执行在模型轮次边界接收的补充输入"""
+    on_model_request: Callable[[], None] | None
+    """模型请求准备完成后确认非持久化输入已纳入本次请求"""
 
 
 @dataclass
@@ -84,6 +90,8 @@ class InvokeTool:
 
     call: dict[str, Any]
     messages: list[dict[str, Any]]
+    collected_results: list[str] = field(default_factory=list[str])
+    """工具显式等待并返回的后台结果通知, 与步骤结果同时保存"""
 
 
 @dataclass
@@ -183,6 +191,8 @@ def execute(
     video_urls: list[str] | None = None,
     recoverable: bool = True, initial_response: LLMCallResponse | None = None,
     request_blocks: tuple[RequestContextBlock, ...] = (),
+    take_followups: Callable[[], list[str]] | None = None,
+    on_model_request: Callable[[], None] | None = None,
 ) -> Generator[Action, Any, str]:
     """
     驱动共用 Agent 循环, 按固定策略选择是否持久化步骤
@@ -200,6 +210,8 @@ def execute(
     - recoverable: 是否记录执行步骤, 默认 True; workflow 入口显式传入自身配置
     - initial_response: 已取得的首次模型响应, 默认 None, 仅用于非持久化兼容执行
     - request_blocks: 本轮固定资料, 默认空元组, 恢复时使用任务保存的快照
+    - take_followups: 非持久化循环在模型轮次边界读取的补充输入, 默认不读取
+    - on_model_request: 请求已准备好时发布输入消费状态, 默认无回调
 
     返回:
     - 固定执行指令生成器, 成功时返回最终回答, 失败或取消向外传播
@@ -208,6 +220,9 @@ def execute(
         raise ValueError("普通执行不能恢复任务")
     if initial_response is not None and recoverable:
         raise ValueError("已有模型响应不能作为可恢复任务的起点")
+    if take_followups is not None and recoverable:
+        raise ValueError("可恢复任务不能接收未持久化的补充输入")
+    resuming = run_id is not None
     store = RunStore(wf.ctx.db_path, wf.ctx.conversation_id) if recoverable else None
     # Step.1 获取执行权并准备新任务或恢复输入
     with store.claim() if store is not None else nullcontext():
@@ -268,7 +283,29 @@ def execute(
         wf.last_run_id = run_id
         wf.reset_context_stats()
         frozen_blocks = restore_request_blocks(payload.get("request_blocks", []))
-        flow = agent_flow(payload["user_input"], payload["max_iterations"])
+        lease = lease_for_run(wf.ctx.conversation_id, payload.get("origin")) if store is not None else None
+        inbox = TurnInputStore(store) if store is not None and (lease is not None or resuming) else None
+
+        def continue_after_reply(key: str) -> bool:
+            """
+            判断提前返回的答复之后是否还有已记录或待处理的输入
+
+            参数:
+            - key: 下一模型请求的步骤标识, 恢复时优先遵循已记录步骤
+            """
+            if store is None or run_id is None:
+                return False
+            if resuming and store.step(run_id, key) is not None:
+                return True
+            if lease is None or inbox is None:
+                return False
+            if inbox.pending(lease.turn_id, lease.variant_index):
+                return True
+            lease.seal()
+            return False
+
+        flow = agent_flow(payload["user_input"], payload["max_iterations"], take_followups=take_followups,
+                          continue_after_reply=continue_after_reply if lease is not None or resuming else None)
         step = next(flow)
         # Step.2 执行模型与工具步骤, 仅可恢复模式读取和保存执行记录
         try:
@@ -277,6 +314,17 @@ def execute(
                 if store is not None and context_fingerprint != store.history_signature():
                     raise RunConflictError("执行期间会话历史已改变, 已停止后续步骤")
                 saved = store.step(run_id, step.key) if store is not None and run_id is not None else None
+                inputs = ()
+                if isinstance(step, ModelStep) and inbox is not None and run_id is not None:
+                    if step.final and lease is not None:
+                        lease.seal()
+                    if saved is not None:
+                        inputs = tuple(inbox.saved_step(run_id, step.key))
+                    elif lease is not None:
+                        if not step.final:
+                            lease.accepting = True   # 恢复运行跨过已记录步骤后才接收新输入
+                        inputs = tuple(inbox.pending(lease.turn_id, lease.variant_index))
+                    step.messages.extend(item.model_message() for item in inputs)
                 if saved is not None and saved["status"] == "completed":
                     value = saved["result"]
                 elif isinstance(step, ModelStep):
@@ -292,9 +340,14 @@ def execute(
                                    "thinking": payload["thinking"], "img_urls": payload["img_urls"],
                                    "_prepared": prepared_metadata(prepared)}
                         if store is not None and run_id is not None:
-                            store.start_model_step(run_id, step.key, request)
+                            store.start_model_step(run_id, step.key, request, inputs=inputs, input_lease=lease)
+                            if lease is not None:
+                                for item in inputs:
+                                    lease.notify(replace(item, turn_id=lease.turn_id, variant_index=lease.variant_index, step_key=step.key))
                     elif saved is not None and store is not None and run_id is not None:
                         request, _ = store.model_request(run_id, step.key)
+                    if on_model_request is not None:
+                        on_model_request()
                     response = yield InvokeModel(request, payload["stream"], callback, seeded)
                     if not isinstance(response, LLMCallResponse):
                         raise ModelCallError("模型调用失败")
@@ -311,9 +364,10 @@ def execute(
                             store.start_step(run_id, step.key, "tool", step.call, policy)
                         elif saved["recovery_policy"] != "retry":
                             raise RunNeedsAttention(f"工具步骤 {step.key} 的执行结果未知, 请确认是否重试")
-                    value = yield InvokeTool(step.call, step.messages)
+                    action = InvokeTool(step.call, step.messages)
+                    value = yield action
                     if store is not None and run_id is not None:
-                        store.finish_step(run_id, step.key, value)
+                        store.finish_step(run_id, step.key, value, collected=action.collected_results)
                 if isinstance(step, ModelStep):
                     stored_request = saved["input"] if saved is not None and saved["status"] == "completed" else request
                     if "_prepared" in stored_request:
@@ -376,7 +430,7 @@ async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[Ex
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
             elif isinstance(action, InvokeTool):
-                with bind_tool_workflow(wf, action.messages):
+                with bind_tool_workflow(wf, action.messages), capture_job_result_collection(action.collected_results):
                     tool_message, tool_result = await wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, await asyncio.to_thread(freeze_tool_result, tool_result, wf.llm))
             elif isinstance(action, Commit):
@@ -430,12 +484,15 @@ async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[Ex
         raise
 
 
-def _run_sync_scoped(wf: ModelWorkflowFramework, **kwargs: Unpack[ExecutionOptions]) -> str:
+def _run_sync_scoped(
+    wf: ModelWorkflowFramework, *, deadline: float | None = None, **kwargs: Unpack[ExecutionOptions],
+) -> str:
     """
     原生同步执行共用 Agent 指令
 
     参数:
     - wf: 同步工作流
+    - deadline: 可选绝对单调时钟时间, 到期后停止启动后续步骤
     - kwargs: execute 的可选参数, recoverable 默认 True, 普通入口须显式传入 False
 
     返回:
@@ -445,6 +502,8 @@ def _run_sync_scoped(wf: ModelWorkflowFramework, **kwargs: Unpack[ExecutionOptio
     try:
         action = next(driver)
         while True:
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError("同步工作流已到达执行时限")
             if isinstance(action, FreezeInput):
                 value = user_media_content(action.text, action.images, action.videos, wf.llm)
             elif isinstance(action, Prepare):
@@ -525,12 +584,13 @@ async def run_async(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[ExecutionO
         return await _run_async_scoped(wf, **kwargs)
 
 
-def run_sync(wf: ModelWorkflowFramework, **kwargs: Unpack[ExecutionOptions]) -> str:
+def run_sync(wf: ModelWorkflowFramework, *, deadline: float | None = None, **kwargs: Unpack[ExecutionOptions]) -> str:
     """
     在工作流媒体与取消作用域中执行同步任务
 
     参数:
     - wf: 实际同步工作流
+    - deadline: 可选绝对单调时钟时间, 当前阻塞操作返回后检查
     - kwargs: 执行参数
 
     返回:
@@ -539,4 +599,4 @@ def run_sync(wf: ModelWorkflowFramework, **kwargs: Unpack[ExecutionOptions]) -> 
     from satrap.core.utils.media_store import media_scope
     from satrap.core.utils.media_frames import cancellable_media
     with media_scope(wf.ctx.db_path, wf.ctx.conversation_id), cancellable_media():
-        return _run_sync_scoped(wf, **kwargs)
+        return _run_sync_scoped(wf, deadline=deadline, **kwargs)

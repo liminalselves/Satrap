@@ -46,7 +46,9 @@ config_schema:
 tools:
   ask_user: 向用户提问并等待回复, 用于获取缺失信息或确认意图; 需要宿主通过 session.user_input_provider 特殊适配提问展示和回答回填
   shell: 在本机执行 shell 命令 (Windows PowerShell/cmd, POSIX bash/sh), 默认按系统选择, 按三档模式审批, 计划模式禁用
-  subagent: 在独立上下文中运行子代理处理任务, 用于并行调研/独立子任务
+  shell_control: 查询、读取、等待或取消已审批的异步后台命令
+  subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, worker 支持单项执行
+  subagent_control: 查询、等待或取消异步后台探索, 也可向指定任务补充指令
   read_file: 分页读取单个文件, 外部文件按宿主三档模式审批
   write_file: 写入或追加内容到工作区内文件 (需批准)
   edit_file: 在文件中精确替换一段文本 (old -> new)

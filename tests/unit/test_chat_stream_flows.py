@@ -20,11 +20,12 @@ from satrap.core.utils.TCBuilder import AsyncToolsManager, Tool, ToolsManager
 from satrap.display.recorder import _truncate_arguments
 from satrap.core.type import LLMCallResponse, LLMCallStreamEvent, TokenUsage
 from satrap.display import DisplayRecorder as _display_recorder_DisplayRecorder
-from satrap.edictum import SimpleSession
+from satrap.edictum import AsyncSimpleSession, SimpleSession
 
 async def test_slow_websocket_recovers_reply_and_pending_question(tmp_path):
     recorder = _display_stream_DisplayRecorder(str(tmp_path / "display.db"), "audit")
-    conv = cast(_Conversation, SimpleNamespace(conversation_id="audit", model="default", temperature=None, recorder=recorder, subscribers=set(), pending_user_inputs={}, task=None))
+    session = cast(AsyncSimpleSession, SimpleNamespace(ctx=SimpleNamespace(db_path=str(tmp_path / "chat.db"), conversation_id="audit_main")))
+    conv = _Conversation("audit", session, recorder, "default")
     service = ChatService.__new__(ChatService)
     service._conversations = {"audit": conv}
     service._orphan_queues = {}
