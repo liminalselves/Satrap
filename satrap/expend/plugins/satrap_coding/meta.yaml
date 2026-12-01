@@ -32,6 +32,13 @@ config_schema:
     maximum: 3600
     integer: true
     description: "shell 命令默认超时秒数 (1-3600 整数, 单次调用可覆盖)"
+  subagent_max_concurrency:
+    type: number
+    default: 3
+    minimum: 1
+    maximum: 32
+    integer: true
+    description: "异步会话内前后台子代理共享的并发上限 (1-32 整数)"
   protected_dirs:
     type: string
     default: ""

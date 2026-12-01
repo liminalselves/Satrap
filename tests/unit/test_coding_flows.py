@@ -1366,11 +1366,58 @@ async def test_subagent_rechecks_parent_tools_and_restricts_roles(tmp_path: Path
     assert (await rejected if asynchronous else rejected)["error_type"] == "disabled"
 
 
-async def test_async_subagent_batches_share_slots_and_preserve_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("execution", ["sync", "async", "background"])
+async def test_subagent_accepts_32_tasks_and_three_hour_timeout(tmp_path: Path, execution: str) -> None:
+    """通过实际工具管理器验证批量上限, 执行时限和后台任务序号"""
+    if execution == "sync":
+        sync_session = _make_session(tmp_path)
+        _install_tools(sync_session)
+    else:
+        async_session = await _make_async_session(tmp_path)
+
+    async def submit(arguments: dict[str, Any]) -> dict[str, Any]:
+        """用当前会话工具管理器提交委派参数"""
+        if execution == "sync":
+            return sync_session.tools_manager.execute_tool("subagent", arguments)
+        return await async_session.tools_manager.execute_tool("subagent", arguments)
+
+    tasks = [f"调研项 {index}" for index in range(1, 33)]
+    arguments = {"task": tasks, "timeout_seconds": 10_800}
+    if execution == "background":
+        arguments["background"] = True
+    assert (await submit({**arguments, "task": [*tasks, "超出批量上限"]}))["error_type"] == "invalid_arguments"
+    assert (await submit({**arguments, "timeout_seconds": 10_801}))["error_type"] == "invalid_arguments"
+
+    result = await submit(arguments)
+    assert result["ok"], result
+    if execution == "background":
+        manager = async_session.tools_manager
+        job = {"job_id": result["job_id"]}
+        last = await manager.execute_tool("subagent_control", {**job, "operation": "status", "index": 32})
+        assert last["ok"] and last["results"][0]["index"] == 32
+        invalid = await manager.execute_tool("subagent_control", {**job, "operation": "status", "index": 33})
+        assert invalid["error_type"] == "invalid_arguments"
+        result = await manager.execute_tool("subagent_control", {**job, "operation": "wait"})
+    assert result["ok"], result
+    assert [(item["index"], item["task"]) for item in result["results"]] == list(enumerate(tasks, 1))
+    assert {item["status"] for item in result["results"]} == {"completed"}
+
+
+@pytest.mark.parametrize("configured_limit", [None, 2, 4], ids=["default", "lower", "higher"])
+async def test_async_subagent_batches_share_slots_and_preserve_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_limit: int | None,
+) -> None:
     """异步运行同一会话的多批任务, 共享并发名额并按输入顺序返回"""
     import asyncio
 
-    session = await _make_async_session(tmp_path)
+    session = AsyncSimpleSession("conv-a", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"), enable_checkpoint=True)
+    await session.initialize()
+    plugin_dir = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
+    config: dict[str, Any] = {"workspace_root": str(tmp_path)}
+    if configured_limit is not None:
+        config["subagent_max_concurrency"] = configured_limit
+    await session.install_plugin(str(plugin_dir), config)
+    expected_peak = 3 if configured_limit is None else configured_limit
     entered: list[str] = []
     completed: list[str] = []
     saturated = asyncio.Event()
@@ -1387,7 +1434,7 @@ async def test_async_subagent_batches_share_slots_and_preserve_order(tmp_path: P
         active += 1
         peak = max(peak, active)
         entered.append(task)
-        if active == 3:
+        if active == expected_peak:
             saturated.set()
         try:
             await release.wait()
@@ -1410,7 +1457,7 @@ async def test_async_subagent_batches_share_slots_and_preserve_order(tmp_path: P
         await asyncio.wait_for(saturated.wait(), timeout=3)
         background = await manager.execute_tool("subagent", {"task": ["第六项", "第七项"], "background": True})
         await asyncio.sleep(0)
-        assert len(entered) == peak == 3
+        assert len(entered) == peak == expected_peak
         cancelled = await manager.execute_tool("subagent_control", {
             "operation": "cancel", "job_id": background["job_id"], "index": 2,
         })
@@ -1418,7 +1465,7 @@ async def test_async_subagent_batches_share_slots_and_preserve_order(tmp_path: P
     finally:
         release.set()
         first, second = await asyncio.wait_for(batches, timeout=3)
-    assert completed.index("第二项") < completed.index("第一项") and peak == 3
+    assert completed.index("第二项") < completed.index("第一项") and peak == expected_peak
     background = await manager.execute_tool("subagent_control", {"operation": "wait", "job_id": background["job_id"]})
     assert [item["status"] for item in background["results"]] == ["completed", "cancelled"]
     assert "第六项" in entered and "第七项" not in entered
@@ -1559,7 +1606,14 @@ async def test_background_subagent_applies_followups_at_boundaries(tmp_path: Pat
     """模型轮次之间读取补充指令, 最终回答期间收到的指令和后续接续均保留历史"""
     import asyncio
 
-    session = await _make_async_session(tmp_path)
+    session = AsyncSimpleSession("conv-a", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"), enable_checkpoint=True)
+    await session.initialize()
+    plugin_dir = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
+    config: dict[str, Any] = {"workspace_root": str(tmp_path)}
+    if configured_limit is not None:
+        config["subagent_max_concurrency"] = configured_limit
+    await session.install_plugin(str(plugin_dir), config)
+    expected_peak = 3 if configured_limit is None else configured_limit
     manager = session.tools_manager
     entered: asyncio.Queue[int] = asyncio.Queue()
     release_first = asyncio.Event()

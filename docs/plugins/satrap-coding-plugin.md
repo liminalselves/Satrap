@@ -57,9 +57,9 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 {"task": ["梳理插件注册入口", "找出覆盖该入口的测试"], "role": "explore"}
 ```
 
-每批最多 8 项, 异步会话的多批任务共享 3 个并发名额, 同步批次按输入顺序执行。探索任务从开始执行起默认限时 120 秒, 可通过 `timeout_seconds` 调整。同步工具在当前步骤返回后检查时限。批量结果按输入顺序返回 `results`, 每项包含 `index`、`task`、`status` 和 `summary` 或 `error`。任一项失败或超时时, 其余任务继续执行, 总结果的 `ok` 为 `false`。
+每批最多 32 项, 异步会话的前后台子代理共享 `subagent_max_concurrency` 个并发名额 (默认 3), 同步批次按输入顺序执行。探索任务从开始执行起默认限时 120 秒, 可通过 `timeout_seconds` 设为 1 到 10,800 秒 (最长 3 小时)。同步工具在当前步骤返回后检查时限。批量结果按输入顺序返回 `results`, 每项包含 `index`、`task`、`status` 和 `summary` 或 `error`。任一项失败或超时时, 其余任务继续执行, 总结果的 `ok` 为 `false`。
 
-在异步会话调用 `subagent` 时设置 `background: true`, 可立即取得 `job_id` 并继续主任务。后台模式使用 `explore`, 前后台共用 3 个名额。后台单文件读取限于当前会话的工作区、上传目录和沙箱, 目录列表和搜索限于工作区。
+在异步会话调用 `subagent` 时设置 `background: true`, 可立即取得 `job_id` 并继续主任务。后台模式使用 `explore`。后台单文件读取限于当前会话的工作区、上传目录和沙箱, 目录列表和搜索限于工作区。
 
 调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
 
@@ -202,6 +202,7 @@ meta.yaml 声明 `config_schema`, 支持以下配置项 (全局默认 + 按会�
 | data_root | path | 会话缓存 | 目标数据根, 选择规则见“数据目录” |
 | sandbox_root | path | 项目根/.satrap/sandbox | 文件免审批目录; 宿主会话路径优先, 内部敏感路径和计划模式仍受保护 |
 | shell_timeout | number | 120 | 1-3600 的整数秒; 按工具实例保存; 模型调用可省略 timeout, 单次调用可覆盖; 工厂拒绝超出范围或非整数的生效值 |
+| subagent_max_concurrency | number | 3 | 1-32 的整数, 异步会话的前台和后台子代理共用, 安装插件时生效 |
 | protected_dirs | string | - | 额外保护目录名 (逗号分隔, 忽略大小写); 按工具实例保存, 空配置仅保留内置保护 |
 | allowed_env_vars | string | - | Shell 子进程显式放行的环境变量名 (逗号分隔); 其他密钥类变量默认剥离 |
 

@@ -30,10 +30,13 @@ from satrap.core.log import logger
 _LLMT = TypeVar("_LLMT", LLM, AsyncLLM)
 _ManagerT = TypeVar("_ManagerT", ToolsManager, AsyncToolsManager)
 _SubagentRole = Literal["explore", "worker"]
-_MAX_TASKS = 8
+_MAX_TASKS = 32
 _EXPLORE_TIMEOUT_SECONDS = 120
-MAX_CONCURRENT_SUBAGENTS = 3
-"""同一异步工具实例可同时运行的子代理数"""
+_MAX_EXPLORE_TIMEOUT_SECONDS = 3 * 60 * 60
+DEFAULT_SUBAGENT_CONCURRENCY = 3
+"""未配置时, 同一异步会话可同时运行的子代理数"""
+MAX_SUBAGENT_CONCURRENCY = 32
+"""同一异步会话可配置的并发上限"""
 _DELEGATION_TOOLS = frozenset({"subagent", "sub_agent", "subagent_control"})
 _READ_ONLY_TOOLS = frozenset({
     ReadFileTool, ListDirTool, GlobFilesTool, GrepFilesTool,
@@ -94,7 +97,7 @@ class _SubAgentToolCore(_ToolBase):
                   "description": "可选工具白名单, 在父会话与角色允许的范围内进一步收窄"},
         "system_prompt": {"type": "string", "description": "可选角色指令, 工具范围仍由角色和父会话决定"},
         "max_turns": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "每项任务最大工具迭代轮数"},
-        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600,
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": _MAX_EXPLORE_TIMEOUT_SECONDS,
                             "description": "explore 每项任务的时限秒数, 省略时为 120"},
     }
     """向模型公开的角色选择, 工具白名单和执行限制"""
@@ -132,7 +135,9 @@ class _SubAgentToolCore(_ToolBase):
         if selected == "explore":
             if timeout_seconds is None:
                 timeout_seconds = _EXPLORE_TIMEOUT_SECONDS
-            timeout_seconds, error = _parse_integer_argument(timeout_seconds, "timeout_seconds", minimum=1, maximum=3600)
+            timeout_seconds, error = _parse_integer_argument(
+                timeout_seconds, "timeout_seconds", minimum=1, maximum=_MAX_EXPLORE_TIMEOUT_SECONDS,
+            )
             if error is not None or timeout_seconds is None:
                 raise ValueError(error or "timeout_seconds 无效")
         return _SubagentRequest(tasks, batch, selected, turns, timeout_seconds)

@@ -16,7 +16,7 @@ from satrap.core.utils.TCBuilder import AsyncTool, tool_error
 
 from .approval import _parse_integer_argument
 from .background import BackgroundOwner, background_owner
-from .subagent import MAX_CONCURRENT_SUBAGENTS, _MAX_TASKS, _AsyncCodingSubAgent, _explore_error
+from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, _MAX_TASKS, _AsyncCodingSubAgent, _explore_error
 from .subagent_context import background_exploration
 
 _Status = Literal["queued", "running", "cancelling", "completed", "failed", "timed_out", "cancelled"]
@@ -139,6 +139,7 @@ class SubagentJobs:
 
     def __init__(
         self, notify: _JobNotifier | None = None, *, report: Callable[[BackgroundJobNotice], None] | None = None,
+        max_concurrency: int = DEFAULT_SUBAGENT_CONCURRENCY,
     ) -> None:
         """
         创建会话任务表
@@ -146,8 +147,9 @@ class SubagentJobs:
         参数:
         - notify: 整批到达终态时接收任务标识和状态的宿主回调
         - report: 向主工作流交付整批完成结果的宿主接口
+        - max_concurrency: 前后台共享的并发上限, 由工具工厂校验, 默认 3
         """
-        self.slots = asyncio.Semaphore(MAX_CONCURRENT_SUBAGENTS)
+        self.slots = asyncio.Semaphore(max_concurrency)
         """供前台和后台子代理共同使用的并发名额"""
         self._jobs: dict[str, _Job] = {}
         self._notify = notify
@@ -378,7 +380,8 @@ class AsyncSubagentControlTool(AsyncTool):
         "operation": {"type": "string", "enum": ["status", "wait", "cancel", "message"],
                       "description": "查询状态、有限等待、取消任务或发送补充指令"},
         "job_id": {"type": "string", "minLength": 1, "description": "后台委派返回的 job_id"},
-        "index": {"type": "integer", "minimum": 1, "description": "起始于 1 的任务序号, 省略时查询、等待或取消整批"},
+        "index": {"type": "integer", "minimum": 1, "maximum": _MAX_TASKS,
+                  "description": "起始于 1 的任务序号, 省略时查询、等待或取消整批"},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30,
                             "description": "wait 最长等待秒数, 超时返回当前状态并保留任务"},
         "instructions": {"type": "string", "minLength": 1, "description": "message 要追加给子代理的补充指令"},

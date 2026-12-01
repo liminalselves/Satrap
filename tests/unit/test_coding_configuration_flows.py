@@ -483,7 +483,17 @@ def test_factory_rejects_invalid_default_timeout(tmp_path: Path, value: object) 
     finally:
         reset_plugin_state(session)
 
+@pytest.mark.parametrize("value", [0, 33, 1.5, True])
+def test_factory_rejects_invalid_subagent_concurrency(tmp_path: Path, value: object) -> None:
+    """非法并发配置在工具初始化前返回对应配置键"""
+    session = SimpleSession("invalid-concurrency", MagicMock(spec=LLM), db_path=str(tmp_path / "chat.db"))
+    try:
+        with pytest.raises(ValueError, match="subagent_max_concurrency"):
+            coding.get_tools(session, {"subagent_max_concurrency": value})
+    finally:
+        reset_plugin_state(session)
 _satrap_coding_plugin_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
+
 
 class _satrap_coding_plugin_FakeLLM(LLM):
     """记录调用参数的同步 fake LLM"""

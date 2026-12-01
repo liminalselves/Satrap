@@ -74,7 +74,7 @@ from .approval import (
     _approve_sync,
     _approve_async,
 )
-from .subagent import _CodingSubAgent, _AsyncCodingSubAgent
+from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .shell_jobs import AsyncShellControlTool, ShellJobs
 from .paths import (
@@ -130,6 +130,12 @@ def get_tools(
     )
     if error is not None or shell_timeout is None:
         raise ValueError(error or "shell_timeout 无效")
+    subagent_concurrency, error = _parse_integer_argument(
+        cfg.get("subagent_max_concurrency", DEFAULT_SUBAGENT_CONCURRENCY),
+        "subagent_max_concurrency", minimum=1, maximum=MAX_SUBAGENT_CONCURRENCY,
+    )
+    if error is not None or subagent_concurrency is None:
+        raise ValueError(error or "subagent_max_concurrency 无效")
     allowed_env = parse_allowed_env_vars(cfg)
     protected_dirs = frozenset(
         name.strip().lower()
@@ -168,7 +174,7 @@ def get_tools(
 
         jobs = cast("SubagentJobs | None", state.get("subagent_jobs"))
         if jobs is None:
-            jobs = SubagentJobs(notify_subagent, report=report_job)
+            jobs = SubagentJobs(notify_subagent, report=report_job, max_concurrency=subagent_concurrency)
             state["subagent_jobs"] = jobs
         shell_jobs = cast("ShellJobs | None", state.get("shell_jobs"))
         if shell_jobs is None:
