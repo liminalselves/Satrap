@@ -506,6 +506,8 @@ class ChatService:
         generation = await self._generation_parameters(expected)
         if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
             return {"ok": False}
+        if inbox.store.has_unfinished_run_at_current_history():
+            return {"ok": False}   # 保留结果队列, 等待原任务恢复或放弃后再投递
         turn = expected.recorder.start_turn(BACKGROUND_TURN_PROMPT)
         expected.wake_count += 1
         self._broadcast(expected, {"type": "turn_start", "user_input": BACKGROUND_TURN_PROMPT,
@@ -2704,13 +2706,15 @@ class ChatService:
         async with conv.plugin_lock:
             try:
                 await conv.session.initialize()
-                store = store_for_session(conv.session)
+                inbox = self._turn_input_store(conversation_id)
+                store = inbox.store
+                conv.wake_pending = inbox.has_background()   # 重启后从持久队列恢复待投递状态
                 run = store.get(run_id)
                 if action == "abort":
                     await conv.session.abort_run(run_id)
                     origin = run["payload"].get("origin") or {}
                     if "turn_id" in origin and "variant_index" in origin:
-                        for item in TurnInputStore(store).discard_pending(int(origin["turn_id"]), int(origin["variant_index"])):
+                        for item in inbox.discard_pending(int(origin["turn_id"]), int(origin["variant_index"])):
                             self._publish_turn_input(conv, item)
                     return {"ok": True}
                 if action == "authorize_retry":

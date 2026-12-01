@@ -1328,6 +1328,78 @@ async def test_chat_background_results_attach_when_busy_and_coalesce_when_idle(t
         await service.close()
 
 
+@pytest.mark.parametrize("action", ["resume", "abort", "restart_then_abort"])
+async def test_chat_background_wake_waits_for_unfinished_turn(tmp_path: Path, monkeypatch: Any, action: str) -> None:
+    """后台结果不能抢先修改失败轮次的恢复基线, 恢复或放弃后仍能消费"""
+    from satrap.core.type.plugin.background import BackgroundJobNotice
+
+    entered = asyncio.Event()
+    fail = asyncio.Event()
+    wake_checked = asyncio.Event()
+    delivered = asyncio.Event()
+    requests: list[list[dict[str, Any]]] = []
+
+    class RecoveringModel(_FakeAsyncLLM):
+        """首次模型请求等通知入队后失败, 后续请求正常回答"""
+
+        async def stream_call(self, messages, **kwargs):
+            requests.append(copy.deepcopy(messages))
+            if len(requests) == 1:
+                entered.set()
+                await fail.wait()
+                yield LLMCallStreamEvent(kind="done", response=False)
+                return
+            if "wait-for-recovery-marker" in str(messages):
+                delivered.set()
+            yield LLMCallStreamEvent(kind="done", response=LLMCallResponse(type="answer", content="处理完成"))
+
+    service = _make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "build_llm", lambda _: RecoveringModel())
+    wake = service._wake_background
+
+    async def watch_wake(conversation_id, expected):
+        """暴露一次实际的后台调度结果, 避免用固定延时判断是否唤醒"""
+        try:
+            return await wake(conversation_id, expected)
+        finally:
+            wake_checked.set()
+
+    monkeypatch.setattr(service, "_wake_background", watch_wake)
+    try:
+        cid = await service.create_conversation()
+        notify = _must_conversation(service, cid).session.background_job_notifier
+        assert notify is not None
+        turn = await service.send(cid, "必须能恢复的任务")
+        await asyncio.wait_for(entered.wait(), 5)
+        notify(BackgroundJobNotice("child", 1, "subagent", "completed", "wait-for-recovery-marker"))
+        fail.set()
+        await _wait_conversation_task(service, cid)
+        await asyncio.wait_for(wake_checked.wait(), 5)
+        runs = (await service.list_runs(cid))["runs"]
+        assert len(service.list_turns(cid)) == 1
+        assert len(runs) == 1 and runs[0]["status"] == "failed"
+        assert service._turn_input_store(cid).has_background()
+        if action == "restart_then_abort":
+            await service.close()
+            service = _make_service(tmp_path, monkeypatch)
+            monkeypatch.setattr(service_mod, "build_llm", lambda _: RecoveringModel())
+        result = await service.manage_run(cid, runs[0]["id"], "resume" if action == "resume" else "abort")
+        assert result["ok"], result
+        await asyncio.wait_for(delivered.wait(), 5)
+        await _wait_conversation_task(service, cid)
+        turns = service.list_turns(cid)
+        if action == "resume":
+            assert result["turn_id"] == turn["turn_id"]
+            assert requests[0] == requests[1] and len(turns) == 1
+            assert turns[0]["answer"] == "处理完成"
+        else:
+            assert len(turns) == 2 and turns[1]["turn_source"] == "background"
+        assert not service._turn_input_store(cid).has_background()
+    finally:
+        fail.set()
+        await service.close()
+
+
 async def test_chat_stop_pauses_automatic_wake_and_discards_unused_steer(tmp_path: Path, monkeypatch: Any) -> None:
     """停止后保留后台结果供下轮使用, 未送达的用户补充不进入其他轮次"""
     from satrap.core.type.plugin.background import BackgroundJobNotice

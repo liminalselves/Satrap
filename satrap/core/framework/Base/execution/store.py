@@ -483,6 +483,23 @@ class RunStore:
         rows = db.execute("SELECT * FROM chat_history WHERE conversation_id=? ORDER BY id", (self.scope,)).fetchall()
         return fingerprint([dict(row) for row in rows])
 
+    def has_unfinished_run_at_current_history(self) -> bool:
+        """
+        检查当前历史是否仍被未结束的任务用作恢复基线
+
+        返回:
+        - 当前历史与运行中, 失败, 中断或待人工确认任务的基线一致时返回 True
+        """
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT DISTINCT context_fingerprint FROM agent_runs
+                WHERE scope=? AND status IN ('running','failed','interrupted','needs_attention')
+            """, (self.scope,)).fetchall()
+            if not rows:
+                return False
+            current = self.history_signature(db)
+        return any(row["context_fingerprint"] == current for row in rows)
+
     def commit_messages(self, run_id: str, messages: list[dict[str, Any]], result: str) -> None:
         """
         消息追加与完成标记在同一事务提交, 重复恢复不重复写入
