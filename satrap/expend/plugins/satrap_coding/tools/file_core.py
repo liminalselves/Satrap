@@ -326,7 +326,9 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
                 return rules
             try:
                 with source.open(encoding="utf-8-sig", errors="surrogateescape") as stream:
-                    return (*rules, (directory, GitIgnoreSpec.from_lines(stream, pattern_factory=ignore_pattern)))
+                    patterns = [pattern for pattern in map(ignore_pattern, stream) if pattern.include is not None]
+                # 直接传入已编译规则, 避免不同 PathSpec 版本对规则工厂的类型限制
+                return (*rules, (directory, GitIgnoreSpec(patterns))) if patterns else rules
             except (OSError, ValueError) as e:
                 raise ValueError(f"无法读取忽略规则 {source}: {e}") from e
 

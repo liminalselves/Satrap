@@ -791,11 +791,13 @@ async def test_grep_files_pages_visible_matches_and_honors_nested_ignores(
 ) -> None:
     """同步与异步工具在普通目录应用各级忽略规则, 按稳定顺序接续第 101 条"""
     (workspace / ".gitignore").write_text("ignored/\n*.tmp\n!keep.tmp\n", encoding="utf-8")
-    for directory in ("src/deep", "ignored", ".git"):
+    for directory in ("src/deep/comments", "ignored", ".git"):
         (workspace / directory).mkdir(parents=True)
     (workspace / "z.txt").write_text("needle last\n", encoding="utf-8")
     (workspace / "a.txt").write_text("needle earlier\n" * 100, encoding="utf-8")
     (workspace / "src" / ".gitignore").write_text("!reopen.tmp\nlocal.txt\n", encoding="utf-8")
+    (workspace / "src" / "deep" / ".gitignore").write_text("", encoding="utf-8")
+    (workspace / "src" / "deep" / "comments" / ".gitignore").write_text("# 仅包含注释\n\n", encoding="utf-8")
     for name in ("ignored/hidden.txt", ".git/protected.txt", ".env", "src/reopen.tmp",
                  "src/local.txt", "src/deep/found.txt", "keep.tmp", "skip.tmp"):
         (workspace / name).write_text(f"needle {name}\n", encoding="utf-8")
