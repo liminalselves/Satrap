@@ -10,7 +10,7 @@ from satrap.edictum import SimpleSession
 
 from .approval import _approve_sync
 from .validation import require_bound_session
-from .write_core import _EditFileCore, _FileWriteCore, _SearchReplaceCore, _WriteFileCore
+from .write_core import _ApplyPatchCore, _EditFileCore, _FileWriteCore, _SearchReplaceCore, _WriteFileCore
 
 
 class _SyncFileWriter(_FileWriteCore, Tool):
@@ -89,3 +89,22 @@ class SearchReplaceTool(_SearchReplaceCore, _SyncFileWriter):
         - read_version: read_file 返回的当前版本
         """
         return self._run(path, read_version, {"replacements": replacements})
+
+
+class ApplyPatchTool(_ApplyPatchCore, Tool):
+    """同步协调多文件预检, 审批与提交"""
+
+    def execute(self, files: list[dict[str, object]]) -> dict[str, object] | str:
+        """使用 files 指定的路径, 文件版本和操作参数提交一批变更"""
+        session = require_bound_session(cast(SimpleSession | None, self._session), self.tool_name)
+        batch = self._prepare_batch(files, session)
+        if isinstance(batch, dict):
+            return batch
+        if self._batch_requires_approval(batch, session):
+            allowed, message = _approve_sync(
+                session, self.engine, "file_write", RiskLevel.WRITE, f"批量变更 {len(batch.files)} 个文件",
+                action=batch.action(), tool_name=self.tool_name,
+            )
+            if not allowed:
+                return message
+        return batch.commit()

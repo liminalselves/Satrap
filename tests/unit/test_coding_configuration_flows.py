@@ -77,6 +77,7 @@ async def test_factory_configuration_isolated_without_host_paths(
             "ask_user": ["question"], "shell": ["command"], "subagent": ["task"],
             "read_file": ["path"], "write_file": ["path", "content"],
             "edit_file": ["path", "read_version", "new"], "search_replace": ["path", "read_version", "replacements"],
+            "apply_patch": ["files"],
             "todo_write": ["operation"], "list_dir": [], "glob_files": ["pattern"],
             "grep_files": ["pattern"],
             "workspace_diff": [],
@@ -549,7 +550,8 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     """安装: 工具/命令/技能/处理器与能力描述一致 (search/memory 已移交 base_take)"""
     plugin = _satrap_coding_plugin_session.list_plugins()[0]
     assert plugin.name == "satrap_coding"
-    assert len(plugin.tools) == 12
+    assert len(plugin.tools) == 13
+    assert plugin.tools["apply_patch"] is True
     assert plugin.tools["workspace_diff"] is True
     assert set(plugin.commands) == {"goal", "plan"}
     assert set(plugin.skills) == {"goal", "plan"}

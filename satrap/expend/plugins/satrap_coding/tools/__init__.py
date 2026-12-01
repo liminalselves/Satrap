@@ -42,8 +42,8 @@ from satrap.core.utils.attributes import safe_getattr_callable
 
 from .sync_interaction import AskUserTool, ShellTool, SubAgentTool
 from satrap.edictum import AsyncSimpleSession, SimpleSession, PluginHost
-from .async_write import AsyncWriteFileTool, AsyncEditFileTool, AsyncSearchReplaceTool
-from .sync_write import WriteFileTool, EditFileTool, SearchReplaceTool
+from .async_write import AsyncApplyPatchTool, AsyncWriteFileTool, AsyncEditFileTool, AsyncSearchReplaceTool
+from .sync_write import ApplyPatchTool, WriteFileTool, EditFileTool, SearchReplaceTool
 from .async_read import (
     AsyncReadFileTool,
     AsyncListDirTool,
@@ -191,6 +191,7 @@ def get_tools(
             AsyncWriteFileTool(engine),
             AsyncEditFileTool(engine),
             AsyncSearchReplaceTool(engine),
+            AsyncApplyPatchTool(engine),
             AsyncTodoWriteTool(todos),
             AsyncListDirTool(),
             AsyncGlobFilesTool(),
@@ -206,6 +207,7 @@ def get_tools(
             WriteFileTool(engine),
             EditFileTool(engine),
             SearchReplaceTool(engine),
+            ApplyPatchTool(engine),
             TodoWriteTool(todos),
             ListDirTool(),
             GlobFilesTool(),

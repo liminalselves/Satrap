@@ -9,6 +9,7 @@ import stat
 from bisect import bisect_right
 from codecs import BOM_UTF8
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -69,15 +70,91 @@ def _snapshot(path: Path, *, writable: bool = False) -> tuple[bytes | None, File
     - writable: 同时核验操作系统对已有文件的写权限
     """
     try:
-        stream = path.open("r+b" if writable else "rb")
+        stream = open(
+            path, "r+b" if writable else "rb",
+            opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
+        )  # 在常规文件核验前避免阻塞在外部替换出的 FIFO 上
     except FileNotFoundError:
         return None, None
     with stream:
-        original = file_stamp(os.fstat(stream.fileno()))
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise FileEditError("invalid_arguments", "目标必须为普通文件")
+        original = file_stamp(info)
         raw = stream.read()
         if not unchanged_file(path, stream.fileno(), original):
             raise FileEditError("stale_file", "文件在读取期间发生变化, 请重新读取", lines=(1, 200))
     return raw, FileVersion(original, hashlib.sha256(raw).hexdigest())
+
+
+def file_edit_lock(path: Path) -> FileLock:
+    """为规范路径 path 构造与单文件编辑共用的跨进程锁"""
+    key = hashlib.sha256(os.fsencode(path_key(path))).hexdigest()
+    return FileLock(Path(get_db_path()).resolve().parent / "locks" / "file-edits" / f"{key}.lock", timeout=2)
+
+
+@dataclass
+class StagedEdit:
+    """已准备的同目录临时文件, 移入目标后由目标路径持有"""
+
+    path: Path  # 临时文件的规范路径
+    moved: bool = False  # 已通过 rename 或 replace 移走时无需清理原名称
+    retained: bool = False  # 自动回滚失败时保留原始文件供用户恢复
+
+    def replace(self, target: Path) -> None:
+        """将临时文件原子发布到已有的目标路径 target"""
+        os.replace(self.path, target)
+        self.moved = True
+
+    def create(self, target: Path) -> None:
+        """以无覆盖方式原子创建目标路径 target"""
+        try:
+            if os.name == "nt":
+                os.rename(self.path, target)  # Windows 的 rename 要求目标不存在
+                self.moved = True
+            else:
+                os.link(self.path, target)  # POSIX 用硬链接实现无覆盖发布
+        except FileExistsError as error:
+            raise FileEditError("stale_file", "目标文件已被创建, 请重新读取", lines=(1, 200)) from error
+
+    def cleanup(self) -> None:
+        """回收仍在临时名称下的文件"""
+        if not self.moved and not self.retained:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning(f"[satrap_coding] 无法清理文件修改临时文件, 路径={self.path}, 原因={error}")
+
+
+def stage_edit(
+    target: Path, content: bytes, existed: bool, resources: ExitStack, *, copy_from: Path | None = None,
+) -> StagedEdit:
+    """
+    在与目标相同的目录准备持久化字节和权限
+
+    参数:
+    - target: 此次发布或恢复的目标文件路径
+    - content: 将要写入临时文件的完整原始字节
+    - existed: 是否需要继承现有目标的权限
+    - resources: 发布流程持有的资源栈, 退出时清理未使用的临时文件
+    - copy_from: 跨文件系统移动时提供继承权限的原始文件
+    """
+    with NamedTemporaryFile(dir=target.parent, prefix=".satrap-edit-", delete=False) as stream:
+        staged = StagedEdit(Path(stream.name))
+        resources.callback(staged.cleanup)
+        metadata = target if existed else copy_from
+        if metadata is not None:
+            copy_windows_dacl(metadata, staged.path)
+        stream.write(content)
+        stream.flush()
+        if metadata is not None:
+            info = metadata.stat()
+            if os.name != "nt":
+                staged.path.chmod(stat.S_IMODE(info.st_mode))
+            if copy_from is not None:
+                os.utime(staged.path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        os.fsync(stream.fileno())
+    return staged
 
 
 @dataclass(frozen=True)
@@ -88,7 +165,7 @@ class FileChange:
     operation: str  # 请求本次修改的工具名
     before: bytes | None  # 原始文件字节, None 表示目标不存在
     version: FileVersion | None  # 用于等待后复核的文件身份和内容
-    after: bytes  # 审批和原子提交共用的最终字节
+    after: bytes | None  # 审批和发布共用的最终字节, None 表示移除原路径
     ranges: tuple[tuple[int, int], ...]  # 发生字节变化的原始 1 基行范围
 
     @property
@@ -99,14 +176,48 @@ class FileChange:
     def action(self) -> dict[str, object]:
         """生成对应提交字节的审批材料和完整 diff"""
         previous = (self.before or b"").decode("utf-8", errors="backslashreplace")
-        updated = self.after.decode("utf-8", errors="backslashreplace")
+        updated = (self.after or b"").decode("utf-8", errors="backslashreplace")
         return {
             "path": str(self.path), "existed": self.before is not None,
             "before_sha256": self.version.digest if self.version else hashlib.sha256(b"").hexdigest(),
             "before": previous, "after": updated,
-            "diff": "".join(difflib.unified_diff(previous.splitlines(True), updated.splitlines(True),
-                                                 fromfile=str(self.path), tofile=str(self.path))),
+            "diff": "".join(difflib.unified_diff(
+                previous.splitlines(True), updated.splitlines(True),
+                fromfile=str(self.path) if self.before is not None else "/dev/null",
+                tofile=str(self.path) if self.after is not None else "/dev/null",
+            )),
         }
+
+    def receipt(self) -> dict[str, object]:
+        """返回实际发布或验证为无变化的逐文件结果"""
+        return {
+            "ok": True, "path": str(self.path), "changed": self.changed,
+            "applied": int(self.changed) if self.operation in {"write_file", "file_delete"} else len(self.ranges),
+            "changed_ranges": [{"start_line": first, "end_line": last} for first, last in self.ranges],
+        }
+
+    def verify(self, check: Callable[[], None], cancelled: Event | None = None) -> None:
+        """
+        在同一规范路径的写锁内复核原始版本与当前授权
+
+        参数:
+        - check: 前置权限和来源校验
+        - cancelled: 异步调用取消后停止后续发布的信号
+        """
+        check()
+        if self.before is None:
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileEditError("stale_file", "目标文件已被创建, 请重新读取", lines=(1, 200))
+        else:
+            current, stamp = _snapshot(self.path, writable=self.changed and self.after is not None)
+            if stamp != self.version or current != self.before:
+                raise FileEditError("stale_file", "文件在提交前发生变化, 请重新读取", lines=(1, 200))
+        if cancelled is not None and cancelled.is_set():
+            raise FileEditError("cancelled", "已取消文件修改")
 
     def commit(self, check: Callable[[], None], cancelled: Event | None = None) -> dict[str, object]:
         """
@@ -116,56 +227,24 @@ class FileChange:
         - check: 提交前重新核验权限和来源的回调
         - cancelled: 异步调用取消时阻止尚未发布的变更
         """
-        result: dict[str, object] = {
-            "ok": True, "path": str(self.path), "changed": self.changed,
-            "applied": int(self.changed) if self.operation == "write_file" else len(self.ranges),
-            "changed_ranges": [{"start_line": first, "end_line": last} for first, last in self.ranges],
-        }
-        key = hashlib.sha256(os.fsencode(path_key(self.path))).hexdigest()
-        lock = FileLock(Path(get_db_path()).resolve().parent / "locks" / "file-edits" / f"{key}.lock", timeout=2)
-        staged: Path | None = None
+        result = self.receipt()
         published = False
-
-        def verify() -> None:
-            """在锁内复核工具权限, 原文件身份和取消状态"""
-            check()
-            current, stamp = _snapshot(self.path, writable=self.changed and self.before is not None)
-            if stamp != self.version or current != self.before:
-                raise FileEditError("stale_file", "文件在提交前发生变化, 请重新读取", lines=(1, 200))
-            if cancelled is not None and cancelled.is_set():
-                raise FileEditError("cancelled", "已取消文件修改")
-
         try:
-            with lock:
-                verify()
+            with file_edit_lock(self.path), ExitStack() as resources:
+                self.verify(check, cancelled)
                 if not self.changed:
                     return result
+                assert self.after is not None  # 单文件入口只负责发布文本
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                with NamedTemporaryFile(dir=self.path.parent, prefix=".satrap-edit-", delete=False) as stream:
-                    staged = Path(stream.name)
-                    if self.before is not None:
-                        copy_windows_dacl(self.path, staged)
-                    stream.write(self.after)
-                    stream.flush()
-                    if self.before is not None and os.name != "nt":
-                        staged.chmod(stat.S_IMODE(self.path.stat().st_mode))
-                    os.fsync(stream.fileno())
-                verify()
+                staged = stage_edit(self.path, self.after, self.before is not None, resources)
+                self.verify(check, cancelled)
                 check()
                 if cancelled is not None and cancelled.is_set():
                     raise FileEditError("cancelled", "已取消文件修改")
                 if self.before is None:
-                    try:
-                        if os.name == "nt":
-                            os.rename(staged, self.path)  # Windows 的 rename 要求目标不存在
-                            staged = None
-                        else:
-                            os.link(staged, self.path)  # POSIX 用硬链接实现无覆盖发布
-                    except FileExistsError as error:
-                        raise FileEditError("stale_file", "目标文件已被创建, 请重新读取", lines=(1, 200)) from error
+                    staged.create(self.path)
                 else:
-                    os.replace(staged, self.path)
-                    staged = None
+                    staged.replace(self.path)
                 published = True
             return result
         except FileEditError as error:
@@ -178,12 +257,6 @@ class FileChange:
                 return result
             code = "permission_denied" if isinstance(error, PermissionError) else "write_failed"
             return tool_error(self.operation, str(error), code)
-        finally:
-            if staged is not None:
-                try:
-                    staged.unlink(missing_ok=True)
-                except OSError as error:
-                    logger.warning(f"[satrap_coding] 无法清理文件修改临时文件, 路径={staged}, 原因={error}")
 
 
 @dataclass(frozen=True)
@@ -307,7 +380,7 @@ def prepare_change(
 
     参数:
     - path: 已通过宿主保护检查的真实目标
-    - operation: write_file, edit_file 或 search_replace
+    - operation: write_file, edit_file, search_replace 或 file_delete
     - session: 工具绑定的会话, 用于查找实际执行者记录
     - read_version: read_file 返回的当前文件版本, 新建文件可以省略
     - arguments: 操作特有的参数
@@ -321,6 +394,8 @@ def prepare_change(
         before, version = _snapshot(path)
     if observed is not None and version != observed.version:
         raise FileEditError("stale_file", "文件版本已变化, 请重新读取", lines=(1, 200))
+    if operation == "file_delete":
+        return FileChange(path, operation, before, version, None, ())
     body = (before or b"").removeprefix(BOM_UTF8)
     bom = BOM_UTF8 if before and before.startswith(BOM_UTF8) else b""
     starts = [0] if body else []

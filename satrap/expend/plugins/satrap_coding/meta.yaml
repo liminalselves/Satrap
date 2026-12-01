@@ -60,6 +60,7 @@ tools:
   write_file: 新建文件, 或在读取已有文件后覆盖或追加
   edit_file: 按读到的版本精确匹配文本或替换指定行范围
   search_replace: 基于同一个已读版本批量替换互不重叠的文本或行范围
+  apply_patch: 同批新建、修改、移动或删除 UTF-8 文本文件, 整批预检和审批
   todo_write: 管理任务清单, 用于多步任务跟踪
   list_dir: 列出工作区内目录内容
   glob_files: 按 glob 模式递归搜索文件

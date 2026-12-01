@@ -886,7 +886,8 @@ def test_pagination_stable_ties_scope_filters_and_no_payload_reads(tmp_path):
 
 @pytest.mark.parametrize("module,names,policy", [
     (coding_tools, ("ReadFileTool", "ListDirTool", "GlobFilesTool", "GrepFilesTool"), "retry"),
-    (coding_tools, ("WriteFileTool", "EditFileTool", "SearchReplaceTool", "TodoWriteTool", "AskUserTool", "ShellTool", "SubAgentTool"), "manual"),
+    (coding_tools, ("WriteFileTool", "EditFileTool", "SearchReplaceTool", "ApplyPatchTool",
+                    "TodoWriteTool", "AskUserTool", "ShellTool", "SubAgentTool"), "manual"),
     (base_tools, ("ReadDocumentTool",), "retry"),
     (memory_tools, ("ListMemoriesTool", "GetMemoryTool"), "retry"),
     (memory_tools, ("AddMemoryTool", "UpdateMemoryTool", "DeleteMemoryTool"), "manual"),

@@ -459,7 +459,7 @@ async def test_factory_tool_set(tmp_path: Any, asynchronous: bool):
     expected = {
         "ask_user", "shell", "subagent", "read_file", "write_file",
         "edit_file", "search_replace", "todo_write", "list_dir", "glob_files", "grep_files",
-        "workspace_diff",
+        "workspace_diff", "apply_patch",
     }
     if asynchronous:
         expected.update({"subagent_control", "shell_control"})

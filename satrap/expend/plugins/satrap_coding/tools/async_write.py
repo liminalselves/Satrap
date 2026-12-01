@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from threading import Event
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import cast
 
 from satrap.core.approval.policy import RiskLevel
@@ -12,7 +13,26 @@ from satrap.edictum import AsyncSimpleSession
 
 from .approval import _approve_async
 from .validation import require_bound_session
-from .write_core import _EditFileCore, _FileWriteCore, _SearchReplaceCore, _WriteFileCore
+from .write_core import _ApplyPatchCore, _EditFileCore, _FileWriteCore, _SearchReplaceCore, _WriteFileCore
+
+
+async def _commit_async(commit: Callable[[Event], dict[str, object]]) -> dict[str, object]:
+    """在线程中运行 commit, 取消时等待实际发布或回滚完成"""
+    cancelled = Event()
+    task = asyncio.create_task(asyncio.to_thread(commit, cancelled))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled.set()
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        result = task.result()
+        if (result.get("ok") and result.get("changed")) or result.get("rollback_failed"):
+            return result  # 返回已发生的发布或尚未恢复的文件
+        raise
 
 
 class _AsyncFileWriter(_FileWriteCore, AsyncTool):
@@ -41,21 +61,7 @@ class _AsyncFileWriter(_FileWriteCore, AsyncTool):
             )
             if not allowed:
                 return message
-        cancelled = Event()
-        task = asyncio.create_task(asyncio.to_thread(change.commit, check, cancelled))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled.set()
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-            result = task.result()
-            if result.get("ok") and result.get("changed"):
-                return result  # 发布已经完成, 返回实际写入回执
-            raise
+        return await _commit_async(partial(change.commit, check))
 
 
 class AsyncWriteFileTool(_WriteFileCore, _AsyncFileWriter):
@@ -105,3 +111,23 @@ class AsyncSearchReplaceTool(_SearchReplaceCore, _AsyncFileWriter):
         - read_version: read_file 返回的当前版本
         """
         return await self._run(path, read_version, {"replacements": replacements})
+
+
+class AsyncApplyPatchTool(_ApplyPatchCore, AsyncTool):
+    """异步协调多文件预检, 审批与提交"""
+
+    async def execute(self, files: list[dict[str, object]]) -> dict[str, object] | str:
+        """使用 files 指定的路径, 文件版本和操作参数, 在线程中提交整批变更"""
+        session = require_bound_session(cast(AsyncSimpleSession | None, self._session), self.tool_name)
+        batch = await asyncio.to_thread(self._prepare_batch, files, session)
+        if isinstance(batch, dict):
+            return batch
+        if self._batch_requires_approval(batch, session):
+            action = await asyncio.to_thread(batch.action)
+            allowed, message = await _approve_async(
+                session, self.engine, "file_write", RiskLevel.WRITE, f"批量变更 {len(batch.files)} 个文件",
+                action=action, tool_name=self.tool_name,
+            )
+            if not allowed:
+                return message
+        return await _commit_async(batch.commit)

@@ -6,15 +6,19 @@ from pathlib import Path
 
 from satrap.core.approval.policy import PermissionEngine
 from satrap.core.log import logger
+from satrap.core.type.plugin_interop import PluginInteractionError
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.core.utils.TCBuilder.utils import tool_error
 from satrap.edictum import AsyncSimpleSession, SimpleSession
 
+from .file_batch import BatchFileEdit, FileEditBatch
 from .file_io import FileChange, FileEditError, prepare_change
+from .file_snapshot import path_key
 from .paths import _FileProtectionMixin, _execution_guard, _full_access, _in_sandbox, _resolve_path, _tool_root
 
 
 _PATH = {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"}
+_CONTENT = {"type": "string", "description": "要写入的内容"}
 _VERSION = {"type": "string", "minLength": 1, "description": "当前工作流从 read_file 取得的文件版本"}
 _NEW = {"type": "string", "description": "替换文本，按行模式下空字符串删除所选行"}
 _TEXT_FIELDS = {
@@ -26,6 +30,20 @@ _LINE_FIELDS = {
     "end_line": {"type": "integer", "minimum": 1, "description": "结束行号，包含该行"},
     "expected_old": {"type": "string", "description": "可选的原文校验，按行范围比较"},
 }
+_REPLACEMENTS = {
+    "type": "array", "minItems": 1,
+    "items": {
+        "type": "object",
+        "oneOf": [
+            {"properties": {"mode": {"type": "string", "enum": ["text"]}, "new": _NEW, **_TEXT_FIELDS},
+             "required": ["old", "new"], "additionalProperties": False},
+            {"properties": {"mode": {"type": "string", "enum": ["lines"]}, "new": _NEW, **_LINE_FIELDS},
+             "required": ["mode", "start_line", "end_line", "new"], "additionalProperties": False},
+        ],
+    },
+    "description": "替换列表，支持文本或行范围模式，全部基于同一原始版本",
+}
+_MAX_PATCH_FILES = 32  # 限制单次审批需要同时审阅及锁定的文件数
 
 
 class _FileWriteCore(_FileProtectionMixin, _ToolBase):
@@ -52,12 +70,12 @@ class _FileWriteCore(_FileProtectionMixin, _ToolBase):
         """当 change 有实际变更且目标位于 session 的沙箱外时请求审批"""
         return change.changed and not _in_sandbox(change.path, session, self.sandbox_root)
 
-    def _write_error(self, error: OSError | ValueError) -> dict[str, object]:
+    def _write_error(self, error: OSError | ValueError | PluginInteractionError) -> dict[str, object]:
         """将准备阶段的 error 转成模型可读的结构化错误"""
         if isinstance(error, FileEditError):
             return error.result(self.get_tool_name())
         logger.warning(f"[satrap_coding] 文件准备失败: {error}")
-        if isinstance(error, PermissionError):
+        if isinstance(error, (PermissionError, PluginInteractionError)):
             code = "permission_denied"
         else:
             code = "invalid_arguments" if isinstance(error, ValueError) else "write_failed"
@@ -85,7 +103,7 @@ class _WriteFileCore(_FileWriteCore):
     description = "新建或覆盖文件。覆盖已有文件需 read_file 完整读取；append=true 需读取已有文件最后一行"
     params_dict = {
         "path": _PATH,
-        "content": {"type": "string", "description": "要写入的内容"},
+        "content": _CONTENT,
         "append": {"type": "boolean", "default": False, "description": "为 true 时追加到末尾"},
         "read_version": _VERSION,
     }
@@ -110,17 +128,166 @@ class _SearchReplaceCore(_FileWriteCore):
     description = "在同一份 read_file 快照上批量替换。全部按原文定位，任一项失败或重叠则整批取消"
     params_dict = {
         "path": _PATH, "read_version": _VERSION,
-        "replacements": {
-            "type": "array", "minItems": 1,
+        "replacements": _REPLACEMENTS,
+    }
+
+
+class _ApplyPatchCore(_FileWriteCore):
+    """在一批内新建, 修改, 移动或删除文本文件"""
+
+    tool_name = "apply_patch"
+    description = "批量新建、修改、移动或删除 UTF-8 文本文件。除新建外，每项须提供 read_file 取得的 read_version"
+    params_dict = {
+        "files": {
+            "type": "array", "minItems": 1, "maxItems": _MAX_PATCH_FILES,
             "items": {
                 "type": "object",
                 "oneOf": [
-                    {"properties": {"mode": {"type": "string", "enum": ["text"]}, "new": _NEW, **_TEXT_FIELDS},
-                     "required": ["old", "new"], "additionalProperties": False},
-                    {"properties": {"mode": {"type": "string", "enum": ["lines"]}, "new": _NEW, **_LINE_FIELDS},
-                     "required": ["mode", "start_line", "end_line", "new"], "additionalProperties": False},
+                    {
+                        "properties": {"path": _PATH, "read_version": _VERSION, "replacements": _REPLACEMENTS},
+                        "required": ["path", "read_version", "replacements"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "properties": {"path": _PATH, "content": _CONTENT},
+                        "required": ["path", "content"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "properties": {
+                            "path": _PATH, "read_version": _VERSION,
+                            "new_path": {**_PATH, "description": "移动的新路径，目标必须不存在"},
+                        },
+                        "required": ["path", "read_version", "new_path"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "properties": {
+                            "path": _PATH, "read_version": _VERSION,
+                            "delete": {"type": "boolean", "const": True, "description": "删除当前文件时设为 true"},
+                        },
+                        "required": ["path", "read_version", "delete"],
+                        "additionalProperties": False,
+                    },
                 ],
             },
-            "description": "替换列表，支持文本或行范围模式，全部基于同一原始版本",
+            "description": "操作按数组顺序发布，每个路径只出现一次（包括移动目标），新建和移动目标必须不存在",
         },
     }
+
+    def _prepare_batch(
+        self, files: list[dict[str, object]], session: SimpleSession | AsyncSimpleSession,
+    ) -> FileEditBatch | dict[str, object]:
+        """
+        在审批前为每个文件验证路径和匹配范围, 冻结本批全部字节
+
+        参数:
+        - files: 每项的路径和对应的新建, 修改, 移动或删除参数
+        - session: 持有已读证据及权限的宿主会话
+        """
+        if not isinstance(files, list) or not 1 <= len(files) <= _MAX_PATCH_FILES:
+            return tool_error(self.tool_name, f"files 必须包含 1 至 {_MAX_PATCH_FILES} 个文件", "invalid_arguments")
+        paths: set[str] = set()
+        identities: set[tuple[int, int]] = set()
+        edits: list[BatchFileEdit] = []
+        for index, entry in enumerate(files, start=1):
+            path = entry.get("path") if isinstance(entry, dict) else None
+            target: Path | None = None
+            new_path: str | None = None
+            try:
+                if not isinstance(entry, dict) or not isinstance(path, str) or not path:
+                    raise FileEditError("invalid_arguments", "每项必须提供非空的 path")
+                target, check = self._target(path)
+                destination = None
+                if "new_path" in entry:
+                    raw = entry["new_path"]
+                    if not isinstance(raw, str) or not raw:
+                        raise FileEditError("invalid_arguments", "new_path 必须为非空文本")
+                    new_path = raw
+                    destination = self._target(raw)
+                    self._check_new_path(raw)
+                change = self._prepare_patch_entry(path, target, session, entry)
+                item = BatchFileEdit(change, check, destination)
+                keys = {path_key(member) for member in item.paths}
+                if len(keys) != len(item.paths) or keys & paths:
+                    raise FileEditError("duplicate_file", "新建、修改、移动和删除的路径不能重复")
+                try:
+                    before = change.before or b""
+                    if b"\0" in before or b"\0" in (change.after or b""):
+                        raise UnicodeError("文件包含 NUL")
+                    before.decode("utf-8")
+                except UnicodeError as error:
+                    raise FileEditError("invalid_file", "批量编辑只支持 UTF-8 文本文件") from error
+                if change.version is not None:
+                    identity = change.version.stamp[:2]
+                    if identity[1] and identity in identities:
+                        raise FileEditError("duplicate_file", "不同路径指向同一个文件")
+                    identities.add(identity)
+                paths.update(keys)
+                edits.append(item)
+            except (OSError, ValueError, PluginInteractionError) as error:
+                result = {**self._write_error(error), "file_index": index, "path": str(target) if target else path}
+                if new_path is not None:
+                    result["new_path"] = new_path
+                return result
+        for index, item in enumerate(edits, start=1):
+            try:
+                if any(path_key(parent) in paths for member in item.paths for parent in member.parents):
+                    raise FileEditError("path_conflict", "同一批次不能让文件同时作为另一目标的父目录")
+                item.check()
+                if item.destination is not None:
+                    item.destination[1]()
+            except (OSError, ValueError, PluginInteractionError) as error:
+                return {**self._write_error(error), "file_index": index, "path": str(item.change.path)}
+        return FileEditBatch(tuple(edits))
+
+    def _prepare_patch_entry(
+        self, path: str, target: Path, session: SimpleSession | AsyncSimpleSession, entry: dict[str, object],
+    ) -> FileChange:
+        """
+        按操作语义准备一个已经通过边界检查的源文件
+
+        参数:
+        - path: 用户提供的原始路径, 用于发现指向不存在目标的链接
+        - target: 解析并检查权限后的实际文件路径
+        - session: 提供当前执行者已读证据的宿主会话
+        - entry: 包含本次操作字段的原始请求
+        """
+        if set(entry) == {"path", "content"}:
+            if not isinstance(entry["content"], str):
+                raise FileEditError("invalid_arguments", "content 必须为文本")
+            self._check_new_path(path)
+            try:
+                return prepare_change(target, "write_file", session, None, {"content": entry["content"], "append": False})
+            except FileEditError as error:
+                if error.code == "read_required":
+                    raise FileEditError("file_exists", "新建目标已经存在, 请读取后使用修改操作") from error
+                raise
+        version = entry.get("read_version")
+        if not isinstance(version, str) or not version:
+            raise FileEditError("invalid_arguments", "read_version 必须为非空文本")
+        fields = set(entry)
+        if fields == {"path", "read_version", "replacements"}:
+            return prepare_change(target, "search_replace", session, version, entry)
+        if fields == {"path", "read_version", "new_path"} or (
+            fields == {"path", "read_version", "delete"} and entry["delete"] is True
+        ):
+            if (_tool_root(self) / path).is_symlink():
+                raise FileEditError("invalid_file", "移动或删除的源必须是普通文件")
+            return prepare_change(target, "file_delete", session, version, entry)
+        raise FileEditError("invalid_arguments", "每项只能指定新建、修改、移动或删除中的一种操作")
+
+    def _check_new_path(self, path: str) -> None:
+        """校验新建或移动的原始 path, 已存在但目标为空的链接也视为占用"""
+        try:
+            (_tool_root(self) / path).lstat()
+        except FileNotFoundError:
+            return
+        raise FileEditError("file_exists", "目标路径已经存在")
+
+    def _batch_requires_approval(self, batch: FileEditBatch, session: SimpleSession | AsyncSimpleSession) -> bool:
+        """当 batch 含有 session 沙箱外的实际修改时申请整批审批"""
+        return any(
+            item.change.changed and any(not _in_sandbox(path, session, self.sandbox_root) for path in item.paths)
+            for item in batch.files
+        )

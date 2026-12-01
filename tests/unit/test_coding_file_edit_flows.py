@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from codecs import BOM_UTF8
+from errno import EXDEV
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -49,6 +50,506 @@ async def _read(tools, path: Path, **pagination) -> str:
     page = await _execute(tools, "read_file", path=str(path), **pagination)
     assert "read_version=" in page, page
     return page.splitlines()[0].split("read_version=", 1)[1].removesuffix(")")
+
+
+async def _patch_entry(tools, path: Path, *replacements: dict[str, object]) -> dict[str, object]:
+    """用实际已读版本生成 path 对应的批量编辑项, replacements 保持输入顺序"""
+    return {"path": str(path), "read_version": await _read(tools, path), "replacements": list(replacements)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_preflights_files_and_requests_one_approval(tmp_path, asynchronous):
+    """真实工具入口验证整批参数, 一次审批携带所有逐文件差异"""
+    session, tools = await _session(tmp_path, asynchronous, "apply-patch", sandbox=False)
+    session.add_tool(tools["apply_patch"])
+    source, test = tmp_path / "source.py", tmp_path / "test_source.py"
+    source.write_bytes(b"old\n")
+    test.write_bytes(b"old\r\n")
+    approvals = []
+
+    def approve(request):
+        """记录整批差异, 验证审批前还未写入"""
+        assert source.read_bytes() == b"old\n" and test.read_bytes() == b"old\r\n"
+        approvals.append(request.payload()["action"])
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    async def apply(*entries):
+        """通过工具管理器提交多文件列表, 覆盖模型接收的参数 Schema"""
+        result = session.tools_manager.execute_tool("apply_patch", {"files": list(entries)})
+        return await result if inspect.isawaitable(result) else result
+
+    session.approval_provider = approve
+    try:
+        first = await _patch_entry(tools, source, {"old": "old", "new": "new"})
+        second = await _patch_entry(tools, test, {
+            "mode": "lines", "start_line": 1, "end_line": 1, "expected_old": "old", "new": "checked",
+        })
+        assert (await apply())["error_type"] == "invalid_arguments"
+        assert (await apply(first, {**second, "unknown": True}))["error_type"] == "invalid_arguments"
+        assert (await apply(first, first))["error_type"] == "duplicate_file"
+        rejected = await apply(first, {**second, "read_version": "missing"})
+        assert (rejected["error_type"], rejected["file_index"], rejected["path"]) == ("read_required", 2, str(test))
+        assert not approvals and source.read_bytes() == b"old\n"
+
+        result = await apply(first, second)
+        assert result["ok"] and result["changed"]
+        assert [file["path"] for file in result["files"]] == [str(source), str(test)]
+        assert source.read_bytes() == b"new\n" and test.read_bytes() == b"checked\r\n"
+        assert len(approvals) == 1
+        changes = approvals[0]["files"]
+        assert [file["path"] for file in changes] == [str(source), str(test)]
+        assert "-old\n+new\n" in changes[0]["diff"]
+        assert "-old\r\n+checked\r\n" in changes[1]["diff"]
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_creates_and_edits_in_one_approved_batch(tmp_path, asynchronous):
+    """新建和修改共用审批及模型参数校验, 审批前不会创建目录"""
+    session, tools = await _session(tmp_path, asynchronous, "create-and-edit", sandbox=False)
+    session.add_tool(tools["apply_patch"])
+    source, created, empty = tmp_path / "source.py", tmp_path / "pkg" / "extra.py", tmp_path / "pkg" / "__init__.py"
+    source.write_bytes(b"old\n")
+    edit = await _patch_entry(tools, source, {"old": "old", "new": "new"})
+    create = {"path": "pkg/extra.py", "content": "新增\n"}
+    approvals = []
+
+    def approve(request):
+        """批准之前只存在原始文件, 同一动作快照包含全部变更"""
+        assert source.read_bytes() == b"old\n" and not created.parent.exists()
+        approvals.append(request.payload()["action"]["files"])
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    async def apply(*entries):
+        """经过模型工具管理器, 验证新建和修改项可以混排"""
+        result = session.tools_manager.execute_tool("apply_patch", {"files": list(entries)})
+        return await result if inspect.isawaitable(result) else result
+
+    session.approval_provider = approve
+    try:
+        assert (await apply({**create, "read_version": "unknown"}))["error_type"] == "invalid_arguments"
+        existing = await apply(create, {"path": str(source), "content": "不能覆盖"})
+        assert (existing["error_type"], existing["file_index"]) == ("file_exists", 2)
+        collision = await apply(create, {"path": str(created.parent), "content": "不能兼作目录"})
+        assert collision["error_type"] == "path_conflict"
+        assert not approvals and not created.parent.exists()
+
+        result = await apply(create, edit, {"path": str(empty), "content": ""})
+        assert result["ok"] and [entry["created"] for entry in result["files"]] == [True, False, True]
+        assert created.read_bytes() == f"新增{os.linesep}".encode() and empty.read_bytes() == b""
+        assert source.read_bytes() == b"new\n"
+        assert len(approvals) == 1
+        assert [file["existed"] for file in approvals[0]] == [False, True, False]
+        assert approvals[0][0]["diff"].startswith("--- /dev/null\n") and approvals[0][2]["diff"] == ""
+        assert not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_leaves_file_created_by_another_writer_after_final_check(tmp_path, asynchronous, monkeypatch):
+    """有其他写入者在最后复核后抢先新建时保留对方, 并恢复本批已修改文件"""
+    session, tools = await _session(tmp_path, asynchronous, "patch-racing-create")
+    source, target = tmp_path / "source.py", tmp_path / "nested" / "external.py"
+    source.write_bytes(b"old")
+    edit = await _patch_entry(tools, source, {"old": "old", "new": "new"})
+    publish = "rename" if os.name == "nt" else "link"
+    original_publish = getattr(os, publish)
+
+    def create_first(staged, destination):
+        """原子新建系统调用之前由另一个写入者占用第二项目标"""
+        if destination == target:
+            assert source.read_bytes() == b"new"
+            target.write_bytes(b"external")
+        return original_publish(staged, destination)
+
+    monkeypatch.setattr(file_io.os, publish, create_first)
+    try:
+        result = await _execute(tools, "apply_patch", files=[edit, {"path": str(target), "content": "mine"}])
+        assert (result["error_type"], result["file_index"]) == ("stale_file", 2)
+        assert result["rolled_back"] == [str(source)] and not result["rollback_failed"]
+        assert source.read_bytes() == b"old" and target.read_bytes() == b"external"
+        assert not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("external_write", [False, True], ids=["remove-own", "preserve-external"])
+async def test_apply_patch_reverts_its_new_file_and_empty_parents(tmp_path, asynchronous, external_write, monkeypatch):
+    """失败时只撤回本批创建且未被修改的文件, 清理仅剩空目录"""
+    session, tools = await _session(tmp_path, asynchronous, "patch-create-rollback")
+    created = tmp_path / "pkg" / "nested" / "new.txt"
+    existing_dir = tmp_path / "keep"
+    existing_dir.mkdir()
+    other_new = existing_dir / "extra.txt"
+    failing = tmp_path / "existing.txt"
+    failing.write_bytes(b"old")
+    edit = await _patch_entry(tools, failing, {"old": "old", "new": "new"})
+    replace = os.replace
+
+    def fail_existing(staged, destination):
+        """在新建项都发布后模拟最后一项失败, 可选模拟外部接手新文件"""
+        if destination == failing:
+            assert created.read_bytes() == b"mine" and other_new.read_bytes() == b"extra"
+            if external_write:
+                created.write_bytes(b"external")
+            raise OSError("模拟替换失败")
+        return replace(staged, destination)
+
+    monkeypatch.setattr(file_io.os, "replace", fail_existing)
+    try:
+        result = await _execute(tools, "apply_patch", files=[
+            {"path": str(created), "content": "mine"}, {"path": str(other_new), "content": "extra"}, edit,
+        ])
+        assert failing.read_bytes() == b"old" and existing_dir.is_dir() and not other_new.exists()
+        if external_write:
+            assert created.read_bytes() == b"external"
+            assert result["error_type"] == "rollback_incomplete"
+            assert result["rolled_back"] == [str(other_new)]
+            assert result["rollback_failed"][0]["path"] == str(created)
+        else:
+            assert not (tmp_path / "pkg").exists()
+            assert result["error_type"] == "write_failed"
+            assert result["rolled_back"] == [str(other_new), str(created)] and not result["rollback_failed"]
+        assert not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_moves_and_deletes_in_the_same_approval(tmp_path, asynchronous):
+    """四类操作共用一次审批, 移动保留原字节且删除需要同一工作流的已读版本"""
+    session, tools = await _session(tmp_path, asynchronous, "move-delete", sandbox=False)
+    session.add_tool(tools["apply_patch"])
+    source, deleted, edited = (tmp_path / name for name in ("source.txt", "old.txt", "edit.txt"))
+    target, created = tmp_path / "pkg" / "moved.txt", tmp_path / "new.txt"
+    original = BOM_UTF8 + "中文\r\n尾行".encode("utf-8")
+    source.write_bytes(original)
+    stamp = source.stat().st_mtime_ns
+    deleted.write_bytes(b"remove\n")
+    edited.write_bytes(b"old")
+    source_version, deleted_version = await _read(tools, source), await _read(tools, deleted)
+    move = {"path": str(source), "read_version": source_version, "new_path": "pkg/moved.txt"}
+    delete = {"path": str(deleted), "read_version": deleted_version, "delete": True}
+    approvals = []
+
+    def approve(request):
+        """在原文件和目标尚未变化时保存完整审批信息"""
+        assert source.is_file() and deleted.is_file() and not target.parent.exists()
+        approvals.append(request.payload()["action"]["files"])
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    async def apply(*entries):
+        """从模型工具正常入口执行多文件操作"""
+        result = session.tools_manager.execute_tool("apply_patch", {"files": list(entries)})
+        return await result if inspect.isawaitable(result) else result
+
+    session.approval_provider = approve
+    try:
+        assert (await apply({**delete, "delete": False}))["error_type"] == "invalid_arguments"
+        assert (await apply({**delete, "read_version": "unknown"}))["error_type"] == "read_required"
+        assert (await apply({**move, "new_path": str(deleted)}))["error_type"] == "file_exists"
+        conflict = await apply(move, {"path": str(target), "content": "collision"})
+        assert conflict["error_type"] == "duplicate_file" and not approvals
+        edit = await _patch_entry(tools, edited, {"old": "old", "new": "new"})
+        result = await apply(move, delete, {"path": str(created), "content": "new"}, edit)
+        assert result["ok"] and len(approvals) == 1
+        assert [(item["operation"], item["path"]) for item in result["files"][:2]] == [
+            ("move", str(source)), ("delete", str(deleted)),
+        ]
+        assert result["files"][0]["new_path"] == str(target)
+        assert [(item["operation"], item["path"]) for item in approvals[0][:2]] == [
+            ("move", str(source)), ("delete", str(deleted)),
+        ]
+        assert approvals[0][1]["diff"].startswith(f"--- {deleted}\n+++ /dev/null\n")
+        assert not source.exists() and not deleted.exists()
+        assert target.read_bytes() == original and target.stat().st_mtime_ns == stamp
+        assert created.read_bytes() == edited.read_bytes() == b"new"
+        assert not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_restores_move_when_destination_is_claimed_during_publish(tmp_path, asynchronous, monkeypatch):
+    """目标在最后复核后被抢占时保留对方文件, 原件和此前删除项均恢复"""
+    session, tools = await _session(tmp_path, asynchronous, "move-destination-race")
+    source, deleted, target = (tmp_path / name for name in ("source.txt", "old.txt", "target.txt"))
+    source.write_bytes(b"source")
+    deleted.write_bytes(b"old")
+    move = {"path": str(source), "read_version": await _read(tools, source), "new_path": str(target)}
+    delete = {"path": str(deleted), "read_version": await _read(tools, deleted), "delete": True}
+    link = os.link
+
+    def claim_destination(staged, destination):
+        """在无覆盖发布系统调用前创建目标"""
+        if destination == target:
+            assert not source.exists() and not deleted.exists()
+            target.write_bytes(b"external")
+        return link(staged, destination)
+
+    monkeypatch.setattr(file_io.os, "link", claim_destination)
+    try:
+        result = await _execute(tools, "apply_patch", files=[delete, move])
+        assert (result["error_type"], result["file_index"], result["new_path"]) == ("stale_file", 2, str(target))
+        assert result["rolled_back"] == [str(source), str(deleted)] and not result["rollback_failed"]
+        assert target.read_bytes() == b"external" and source.read_bytes() == b"source"
+        assert deleted.read_bytes() == b"old" and not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["move", "delete"])
+async def test_apply_patch_detects_a_stale_source_before_writing_the_batch(tmp_path, operation):
+    """等待审批时源文件被改写, 输入顺序更早的文件也不会发布"""
+    session, tools = await _session(tmp_path, True, "stale-removal", sandbox=False)
+    source, edit, target = (tmp_path / name for name in ("source.txt", "edit.txt", "target.txt"))
+    source.write_bytes(b"source")
+    edit.write_bytes(b"original")
+    edit_entry = await _patch_entry(tools, edit, {"old": "original", "new": "new"})
+    removal: dict[str, object] = {"path": str(source), "read_version": await _read(tools, source)}
+    removal.update({"new_path": str(target)} if operation == "move" else {"delete": True})
+
+    def approve(request):
+        """审批结束前模拟其他执行者更新源文件"""
+        source.write_bytes(b"external")
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    session.approval_provider = approve
+    try:
+        result = await _execute(tools, "apply_patch", files=[edit_entry, removal])
+        assert (result["error_type"], result["file_index"], result["path"]) == ("stale_file", 2, str(source))
+        assert source.read_bytes() == b"external" and edit.read_bytes() == b"original"
+        assert not target.exists() and not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["none", "source", "destination"])
+async def test_apply_patch_preserves_original_backup_if_a_move_cannot_be_undone(tmp_path, conflict, monkeypatch):
+    """后续失败时反向恢复, 保留冲突文件及无法自动恢复的原件"""
+    session, tools = await _session(tmp_path, True, "move-delete-rollback")
+    source, deleted, edit = (tmp_path / name for name in ("source.txt", "old.txt", "edit.txt"))
+    target = tmp_path / "nested" / "target.txt"
+    for path in (source, deleted, edit):
+        path.write_bytes(b"original")
+    move = {"path": str(source), "read_version": await _read(tools, source), "new_path": str(target)}
+    delete = {"path": str(deleted), "read_version": await _read(tools, deleted), "delete": True}
+    edit_entry = await _patch_entry(tools, edit, {"old": "original", "new": "changed"})
+    replace = os.replace
+
+    def fail_last(staged, destination):
+        """在移动和删除发布后注入外部冲突与写入失败"""
+        if destination == edit:
+            assert target.read_bytes() == b"original" and not deleted.exists()
+            if conflict == "source":
+                source.write_bytes(b"external source")
+                deleted.write_bytes(b"external deleted")
+            if conflict == "destination":
+                target.write_bytes(b"external destination")  # 原地写入也会改变与目标共享身份的原件
+            raise OSError("模拟最后一项失败")
+        return replace(staged, destination)
+
+    monkeypatch.setattr(file_io.os, "replace", fail_last)
+    try:
+        result = await _execute(tools, "apply_patch", files=[move, delete, edit_entry])
+        assert edit.read_bytes() == b"original"
+        if conflict == "none":
+            assert result["error_type"] == "write_failed" and not result["rollback_failed"]
+            assert result["rolled_back"] == [str(deleted), str(source)]
+            assert source.read_bytes() == deleted.read_bytes() == b"original" and not target.parent.exists()
+            assert not list(tmp_path.rglob(".satrap-edit-*"))
+        else:
+            assert result["error_type"] == "rollback_incomplete" and result["cause"] == "write_failed"
+            failures = {failure["path"]: failure for failure in result["rollback_failed"]}
+            assert Path(failures[str(source)]["backup_path"]).read_bytes() == b"original"
+            if conflict == "source":
+                assert source.read_bytes() == b"external source" and target.read_bytes() == b"original"
+                assert deleted.read_bytes() == b"external deleted"
+                assert Path(failures[str(deleted)]["backup_path"]).read_bytes() == b"original"
+            else:
+                assert not source.exists() and target.read_bytes() == b"external destination"
+                assert deleted.read_bytes() == b"original" and result["rolled_back"] == [str(deleted)]
+                assert Path(failures[str(source)]["preserved_path"]).read_bytes() == b"external destination"
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_move_falls_back_to_no_clobber_copy_across_devices(tmp_path, monkeypatch):
+    """不支持跨设备硬链接时, 以具备原权限和时间的副本发布"""
+    session, tools = await _session(tmp_path, False, "move-cross-device")
+    source, target = tmp_path / "old.txt", tmp_path / "mount" / "new.txt"
+    source.write_bytes(BOM_UTF8 + b"old\r\n")
+    timestamp = source.stat().st_mtime_ns
+    move = {"path": str(source), "read_version": await _read(tools, source), "new_path": str(target)}
+    original = os.link
+    calls = 0
+
+    def across_devices(staged, destination):
+        """模拟原件与目标位于不同文件系统, 同目录暂存可正常发布"""
+        nonlocal calls
+        if destination == target:
+            calls += 1
+            if calls == 1:
+                raise OSError(EXDEV, "跨设备")
+        return original(staged, destination)
+
+    monkeypatch.setattr(file_io.os, "link", across_devices)
+    try:
+        result = await _execute(tools, "apply_patch", files=[move])
+        assert result["ok"] and calls >= 1 and not source.exists()
+        assert target.read_bytes() == BOM_UTF8 + b"old\r\n" and target.stat().st_mtime_ns == timestamp
+        assert not list(tmp_path.rglob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_rejects_stale_batch_before_first_publish(tmp_path, asynchronous):
+    """审批期间任何目标变旧, 其他文件也保持原样"""
+    session, tools = await _session(tmp_path, asynchronous, "patch-stale", sandbox=False)
+    first, second = tmp_path / "z.txt", tmp_path / "a.txt"
+    first.write_bytes(b"old")
+    second.write_bytes(b"old")
+    entries = [await _patch_entry(tools, path, {"old": "old", "new": "new"}) for path in (first, second)]
+
+    def approve(request):
+        """模拟审批期间另一个执行者只修改第二个文件"""
+        second.write_bytes(b"external")
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    session.approval_provider = approve
+    try:
+        result = await _execute(tools, "apply_patch", files=entries)
+        assert (result["error_type"], result["file_index"], result["path"]) == ("stale_file", 2, str(second))
+        assert first.read_bytes() == b"old" and second.read_bytes() == b"external"
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("external_write", [False, True], ids=["restore-own", "preserve-external"])
+async def test_apply_patch_rolls_back_only_its_own_published_files(tmp_path, asynchronous, external_write, monkeypatch):
+    """第二个文件发布失败时回滚第一项, 如发现其他写入则留下该文件并返回原因"""
+    session, tools = await _session(tmp_path, asynchronous, "patch-rollback")
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_bytes(BOM_UTF8 + b"old\r\n")
+    second.write_bytes(b"old")
+    entries = [await _patch_entry(tools, path, {"old": "old", "new": "new"}) for path in (first, second)]
+    replace = os.replace
+
+    def fail_second(source, destination):
+        """确认第一项已经发布, 模拟第二项失败或外部修改第一项"""
+        if destination == second:
+            assert first.read_bytes() == BOM_UTF8 + b"new\r\n"
+            if external_write:
+                first.write_bytes(b"external")
+            raise OSError("模拟发布失败")
+        return replace(source, destination)
+
+    monkeypatch.setattr(file_io.os, "replace", fail_second)
+    try:
+        result = await _execute(tools, "apply_patch", files=entries)
+        assert result["file_index"] == 2 and result["path"] == str(second)
+        assert second.read_bytes() == b"old"
+        if external_write:
+            assert first.read_bytes() == b"external"
+            assert result["error_type"] == "rollback_incomplete" and result["cause"] == "write_failed"
+            assert result["rollback_failed"] == [{"path": str(first), "reason": "文件已被其他操作修改, 保留当前内容"}]
+        else:
+            assert first.read_bytes() == BOM_UTF8 + b"old\r\n"
+            assert result["error_type"] == "write_failed" and result["rolled_back"] == [str(first)]
+            assert not result["rollback_failed"]
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_cancel_waits_for_partial_publish_to_roll_back(tmp_path, monkeypatch):
+    """异步取消等待已发布文件恢复, 后续文件保持原样"""
+    session, tools = await _session(tmp_path, True, "patch-cancel")
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    for path in (first, second):
+        path.write_bytes(b"old")
+    entries = [await _patch_entry(tools, path, {"old": "old", "new": "new"}) for path in (first, second)]
+    published, resume = Event(), Event()
+    replace = os.replace
+
+    def pause_after_first(source, destination):
+        """阻塞第一项发布返回, 让事件循环能在两次发布之间取消"""
+        replace(source, destination)
+        if destination == first and not published.is_set():
+            published.set()
+            assert resume.wait(timeout=5)
+
+    monkeypatch.setattr(file_io.os, "replace", pause_after_first)
+    task = asyncio.create_task(_execute(tools, "apply_patch", files=entries))
+    try:
+        assert await asyncio.to_thread(published.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert first.read_bytes() == second.read_bytes() == b"old"
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_concurrent_batches_lock_paths_in_the_same_order(tmp_path):
+    """同步和异步批次按相反顺序传入相同文件, 只有一批能以原版本完成"""
+    sync, sync_tools = await _session(tmp_path, False, "patch-sync", sandbox=False)
+    asynchronous, async_tools = await _session(tmp_path, True, "patch-async", sandbox=False)
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    for path in (first, second):
+        path.write_bytes(b"old")
+    sync_entries = [await _patch_entry(sync_tools, path, {"old": "old", "new": "sync"}) for path in (first, second)]
+    async_entries = [await _patch_entry(async_tools, path, {"old": "old", "new": "async"}) for path in (second, first)]
+    barrier = Barrier(2, timeout=5)
+
+    def approve(request):
+        """两个批次均在读取原版本后获批, 随后竞争同一组文件锁"""
+        barrier.wait()
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    async def approve_async(request):
+        """在线程中等待同步批次的审批屏障"""
+        return await asyncio.to_thread(approve, request)
+
+    sync.approval_provider = approve
+    asynchronous.approval_provider = approve_async
+    try:
+        sync_result, async_result = await asyncio.gather(
+            asyncio.to_thread(sync_tools["apply_patch"].execute, sync_entries),
+            _execute(async_tools, "apply_patch", files=async_entries),
+        )
+        assert {sync_result["ok"], async_result["ok"]} == {True, False}
+        assert (async_result if sync_result["ok"] else sync_result)["error_type"] == "stale_file"
+        assert first.read_bytes() == second.read_bytes() == (b"sync" if sync_result["ok"] else b"async")
+    finally:
+        reset_plugin_state(sync)
+        reset_plugin_state(asynchronous)
 
 
 @pytest.mark.asyncio
