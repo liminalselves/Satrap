@@ -93,7 +93,7 @@ bash/sh 非交互运行, 不读取个人登录配置或继承 `BASH_ENV`/`ENV` �
 - `edit_file` 传入 `path`、`read_version` 和 `new`。默认文本模式还需 `old`，匹配多处时可用 `replace_all: true`，并读全所有匹配行。设置 `mode: "lines"` 时传入 `start_line` 和 `end_line`，范围包含首尾两行。此模式可传 `expected_old` 核对原文，传 `new: ""` 删除整段。
 - `search_replace` 接受同一版本上的多个文本或行范围替换。工具在原文上定位所有项。任一项校验失败或范围重叠时取消整个请求，错误包含对应的替换项序号。
 - `apply_patch` 的 `files` 数组可混合新建、修改、重命名和删除，每批最多 32 项 UTF-8 文本文件操作。新建项传 `path` 和 `content`。修改项传 `path`、`read_version` 和 `replacements`，替换项格式与 `search_replace` 相同。重命名或移动传 `path`、`read_version` 和 `new_path`。删除传 `path`、`read_version` 和 `delete: true`。
-- 每个路径在一批内只能出现一次，移动目标也计入。新建和移动的目标必须不存在，缺少的父目录会一并创建。需要审批时在同一张卡片上展示全部操作。发布遇到冲突或失败时，工具按反序尝试撤回本批变更并清理本批创建的空目录。`rolled_back` 列出已恢复的路径，`rollback_failed` 列出未能恢复的操作。移动或删除无法恢复原路径时，`backup_path` 指向审批前的内容副本，`preserved_path` 指向包含外部更新的暂存原件（如有）。
+- 每个路径在一批内只能出现一次，移动目标也计入。新建和移动的目标必须不存在，缺少的父目录会一并创建。需要审批时在同一张卡片上展示全部操作。发布遇到冲突或失败时，工具按反序尝试撤回本批变更并清理本批创建的空目录。修改时会暂存原文件以保留其身份和元数据。`rolled_back` 列出已恢复的路径，`rollback_failed` 列出未能恢复的操作。移动或删除无法恢复原路径时，`backup_path` 指向审批前的内容副本，`preserved_path` 指向包含外部更新的暂存原件（如有）。若暂存文件未能清理，回执会另列 `cleanup_failed`，并保留已应用的文件变更状态。
 - `write_file` 新建文件时可省略版本。覆盖已有文件前需读全，追加需读到当前最后一行。空文件需先成功读取。
 
 ## 三档审批

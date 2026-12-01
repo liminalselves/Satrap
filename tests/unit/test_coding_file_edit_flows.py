@@ -10,8 +10,9 @@ import subprocess
 import sys
 from codecs import BOM_UTF8
 from dataclasses import replace
-from errno import EXDEV
+from errno import ENOTSUP, EXDEV
 from pathlib import Path
+import stat
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -555,12 +556,158 @@ async def test_apply_patch_rolls_back_only_its_own_published_files(tmp_path, asy
         if external_write:
             assert first.read_bytes() == b"external"
             assert result["error_type"] == "rollback_incomplete" and result["cause"] == "write_failed"
-            assert result["rollback_failed"] == [{"path": str(first), "reason": "文件已被其他操作修改, 保留当前内容"}]
+            failure, = result["rollback_failed"]
+            assert failure["path"] == str(first) and failure["reason"] == "文件已被其他操作修改, 保留当前内容"
+            backup = Path(failure["backup_path"])
+            assert backup.read_bytes() == BOM_UTF8 + b"old\r\n"
+            backup.unlink()
         else:
             assert first.read_bytes() == BOM_UTF8 + b"old\r\n"
             assert result["error_type"] == "write_failed" and result["rolled_back"] == [str(first)]
             assert not result["rollback_failed"]
         assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="需要 Windows 文件共享及 NTFS 数据流")
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_rollback_keeps_ntfs_streams_and_hardlinks(tmp_path, asynchronous):
+    """第二项被 Windows 文件句柄阻塞时, 首项恢复原文件身份和所有数据流"""
+    session, tools = await _session(tmp_path, asynchronous, "ntfs-rollback")
+    first, alias, second = (tmp_path / name for name in ("first.txt", "alias.txt", "second.txt"))
+    first.write_bytes(b"old")
+    second.write_bytes(b"old")
+    stream = Path(f"{first}:editor-note")
+    try:
+        try:
+            stream.write_bytes(b"editor state")
+            os.link(first, alias)
+        except OSError:
+            pytest.skip("当前测试盘不支持命名数据流或硬链接")
+        entries = [await _patch_entry(tools, path, {"old": "old", "new": "new"}) for path in (first, second)]
+        with second.open("rb"):
+            result = await _execute(tools, "apply_patch", files=entries)
+        assert not result["ok"] and result["file_index"] == 2, result
+        assert result["rolled_back"] == [str(first)] and result["rollback_failed"] == []
+        assert first.read_bytes() == second.read_bytes() == b"old"
+        assert stream.read_bytes() == b"editor state" and os.path.samefile(first, alias)
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="需要 Windows 的无覆盖 rename 语义")
+async def test_apply_patch_restores_original_identity_when_hardlinks_are_unavailable(tmp_path, monkeypatch):
+    """Windows 上硬链接不受支持时, 原件通过无覆盖移动恢复"""
+    session, tools = await _session(tmp_path, False, "no-hardlinks")
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    for path in (first, second):
+        path.write_bytes(b"old")
+    identities = [path.stat().st_ino for path in (first, second)]
+    entries = [await _patch_entry(tools, path, {"old": "old", "new": "new"}) for path in (first, second)]
+    rename = os.rename
+
+    def no_hardlinks(*args, **kwargs):
+        """模拟不支持硬链接的文件系统"""
+        raise OSError(ENOTSUP, "不支持硬链接")
+
+    def fail_second(source, target):
+        """阻止第二项发布新正文, 同时允许原文件移回"""
+        if target == second and Path(source).read_bytes() == b"new":
+            raise OSError("模拟发布失败")
+        rename(source, target)
+
+    monkeypatch.setattr(file_io.os, "link", no_hardlinks)
+    monkeypatch.setattr(file_io.os, "rename", fail_second)
+    try:
+        result = await _execute(tools, "apply_patch", files=entries)
+        assert result["rolled_back"] == [str(second), str(first)] and not result["rollback_failed"]
+        assert [path.stat().st_ino for path in (first, second)] == identities
+        assert first.read_bytes() == second.read_bytes() == b"old"
+        assert not list(tmp_path.glob(".satrap-edit-*"))
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="需要 Windows 只读属性")
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("move", [False, True], ids=["delete", "move"])
+async def test_apply_patch_cleans_readonly_original_without_changing_link_attributes(tmp_path, asynchronous, move):
+    """删除或移动只读文件后不留下原文暂存, 保留其他硬链接的只读属性"""
+    session, tools = await _session(tmp_path, asynchronous, "readonly-removal")
+    source, alias, target = (tmp_path / name for name in ("source.txt", "alias.txt", "target.txt"))
+    source.write_bytes(b"original")
+    try:
+        try:
+            os.link(source, alias)
+        except OSError:
+            pytest.skip("当前测试盘不支持硬链接")
+        source.chmod(stat.S_IREAD)
+        entry = {"path": str(source), "read_version": await _read(tools, source)}
+        result = await _execute(tools, "apply_patch", files=[
+            {**entry, "new_path": str(target)} if move else {**entry, "delete": True},
+        ])
+        assert result["ok"], result
+        assert not source.exists() and not list(tmp_path.glob(".satrap-edit-*"))
+        assert alias.read_bytes() == b"original"
+        assert alias.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+        if move:
+            assert os.path.samefile(target, alias)
+    finally:
+        if alias.exists():
+            alias.chmod(stat.S_IWRITE)
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_reports_failed_cleanup_after_publish(tmp_path, monkeypatch):
+    """清理被系统拒绝时回执保留已发布状态并明确列出未清理文件"""
+    session, tools = await _session(tmp_path, True, "cleanup-failure")
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"original")
+    entry = {"path": str(source), "read_version": await _read(tools, source), "delete": True}
+
+    def refuse_unlink(path, *, missing_ok=False):
+        """模拟文件系统暂时拒绝清理两个暂存路径"""
+        raise PermissionError("模拟拒绝清理")
+
+    monkeypatch.setattr(file_io, "unlink_file", refuse_unlink)
+    try:
+        result = await _execute(tools, "apply_patch", files=[entry])
+        assert not result["ok"] and result["changed"] and not source.exists()
+        assert result["error_type"] == "cleanup_failed" and result["files"][0]["operation"] == "delete"
+        assert len(result["cleanup_failed"]) == 2
+        assert all(Path(item["path"]).read_bytes() == b"original" for item in result["cleanup_failed"])
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_apply_patch_approval_diff_separates_unterminated_lines(tmp_path, asynchronous):
+    """在真实审批回调中检查末行没有换行时仍产生独立的减号和加号行"""
+    session, tools = await _session(tmp_path, asynchronous, "eof-diff", sandbox=False)
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"old")
+    entry = await _patch_entry(tools, source, {"old": "old", "new": "new"})
+    diffs = []
+
+    def approve(request):
+        """读取真正发给审批卡的统一差异"""
+        diffs.append(request.payload()["action"]["files"][0]["diff"])
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    session.approval_provider = approve
+    try:
+        result = await _execute(tools, "apply_patch", files=[entry])
+        assert result["ok"] and source.read_bytes() == b"new"
+        assert diffs[0].splitlines()[-4:] == [
+            "-old", r"\ No newline at end of file", "+new", r"\ No newline at end of file",
+        ]
     finally:
         reset_plugin_state(session)
 

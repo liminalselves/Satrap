@@ -20,13 +20,14 @@ from satrap.core.storage.file_lock import FileLock
 from satrap.core.utils.TCBuilder.utils import tool_error
 from satrap.core.utils.paths import get_db_path
 
-from .file_metadata import copy_windows_dacl
+from .file_metadata import copy_windows_dacl, unlink_file
 from .file_snapshot import FileVersion, LINE_END, ReadObservation, file_stamp, get_read_observation, path_key, unchanged_file
 
 
 _END_OF_ROW = re.compile(rb"(?:" + LINE_END.pattern + rb")\Z")
 _FILE_NEWLINE = re.compile(rb"\r\n|\r|\n")
 _MATCH_FILE_NEWLINE = rb"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+_DIFF_LINES = re.compile(r"([^\r\n]*)(\r\n|\r|\n|$)")
 
 
 class FileEditError(ValueError):
@@ -117,17 +118,20 @@ class StagedEdit:
         except FileExistsError as error:
             raise FileEditError("stale_file", "目标文件已被创建, 请重新读取", lines=(1, 200)) from error
 
-    def cleanup(self) -> None:
-        """回收仍在临时名称下的文件"""
+    def cleanup(self, errors: list[dict[str, str]] | None = None) -> None:
+        """回收未保留的暂存文件, 有 errors 时另外记录未清理的路径"""
         if not self.moved and not self.retained:
             try:
-                self.path.unlink(missing_ok=True)
+                unlink_file(self.path, missing_ok=True)
             except OSError as error:
+                if errors is not None:
+                    errors.append({"path": str(self.path), "reason": str(error)})
                 logger.warning(f"[satrap_coding] 无法清理文件修改临时文件, 路径={self.path}, 原因={error}")
 
 
 def stage_edit(
     target: Path, content: bytes, existed: bool, resources: ExitStack, *, copy_from: Path | None = None,
+    cleanup_errors: list[dict[str, str]] | None = None,
 ) -> StagedEdit:
     """
     在与目标相同的目录准备持久化字节和权限
@@ -138,10 +142,11 @@ def stage_edit(
     - existed: 是否需要继承现有目标的权限
     - resources: 发布流程持有的资源栈, 退出时清理未使用的临时文件
     - copy_from: 跨文件系统移动时提供继承权限的原始文件
+    - cleanup_errors: 本批次收集未清理暂存文件的回执列表, 单文件编辑可省略
     """
     with NamedTemporaryFile(dir=target.parent, prefix=".satrap-edit-", delete=False) as stream:
         staged = StagedEdit(Path(stream.name))
-        resources.callback(staged.cleanup)
+        resources.callback(staged.cleanup, cleanup_errors)
         metadata = target if existed else copy_from
         if metadata is not None:
             copy_windows_dacl(metadata, staged.path)
@@ -177,15 +182,19 @@ class FileChange:
         """生成对应提交字节的审批材料和完整 diff"""
         previous = (self.before or b"").decode("utf-8", errors="backslashreplace")
         updated = (self.after or b"").decode("utf-8", errors="backslashreplace")
+        lines_before = [body + ending for body, ending in _DIFF_LINES.findall(previous) if body or ending]
+        lines_after = [body + ending for body, ending in _DIFF_LINES.findall(updated) if body or ending]
+        diff = difflib.unified_diff(
+            lines_before, lines_after,
+            fromfile=str(self.path) if self.before is not None else "/dev/null",
+            tofile=str(self.path) if self.after is not None else "/dev/null",
+        )
         return {
             "path": str(self.path), "existed": self.before is not None,
             "before_sha256": self.version.digest if self.version else hashlib.sha256(b"").hexdigest(),
             "before": previous, "after": updated,
-            "diff": "".join(difflib.unified_diff(
-                previous.splitlines(True), updated.splitlines(True),
-                fromfile=str(self.path) if self.before is not None else "/dev/null",
-                tofile=str(self.path) if self.after is not None else "/dev/null",
-            )),
+            "diff": "".join(line if line.endswith(("\r", "\n")) else f"{line}\n\\ No newline at end of file\n"
+                            for line in diff),
         }
 
     def receipt(self) -> dict[str, object]:

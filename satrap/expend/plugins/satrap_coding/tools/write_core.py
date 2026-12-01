@@ -138,7 +138,8 @@ class _FileWriteCore(_FileProtectionMixin, _ToolBase):
         """
         task = current_tool_task()
         store = self._task_changes
-        if store is None or task is None or not result.get("ok") or not result.get("changed"):
+        published = result.get("ok") or result.get("error_type") == "cleanup_failed"
+        if store is None or task is None or not published or not result.get("changed"):
             return result
         task_id, delegated = task
         rows = []

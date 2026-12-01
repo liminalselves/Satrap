@@ -15,6 +15,7 @@ from satrap.core.type.plugin_interop import PluginInteractionError
 from satrap.core.utils.TCBuilder.utils import tool_error
 
 from .file_io import FileChange, FileEditError, StagedEdit, _snapshot, file_edit_lock, stage_edit
+from .file_metadata import unlink_file
 from .file_snapshot import FileVersion, file_stamp, path_key
 
 
@@ -85,9 +86,10 @@ class _StagedWrite:
     """已准备的新建或修改及其回滚记录"""
 
     item: BatchFileEdit  # 已审批的单路径操作
-    backup: StagedEdit | None  # 原文件内容副本, 新建时为空
+    backup: StagedEdit | None  # 原文件的暂存入口, 新建时为空
     updated: StagedEdit  # 待发布的最终内容
-    published: bool = False  # 文件系统已接受发布
+    published: bool = False  # 已发布新内容, 或已暂移待替换的原文件
+    detached: bool = False  # Windows 不支持硬链接时, 原文件已暂移但替换内容尚未发布
     version: FileVersion | None = None  # 发布后核验出的文件身份
 
     def publish(self, cancelled: Event | None) -> None:
@@ -96,13 +98,29 @@ class _StagedWrite:
         assert change.after is not None
         expected = file_stamp(self.updated.path.stat())[:4]
         self.item.verify(cancelled)
+        if self.backup is not None:
+            assert change.before is not None and change.version is not None
+            self.backup.path.unlink()
+            try:
+                os.link(change.path, self.backup.path)  # 保留原文件身份, 数据流以及其他硬链接
+            except OSError as error:
+                if os.name != "nt" or (error.errno != ENOTSUP and getattr(error, "winerror", None) not in (1, 50)):
+                    raise
+                self.item.verify(cancelled)
+                os.rename(change.path, self.backup.path)  # Windows 无覆盖移动保留原件
+                self.detached = self.published = True
+                _verify_published(self.backup.path, change.before, change.version.stamp[:4])
+            else:
+                original = _verify_published(self.backup.path, change.before, change.version.stamp[:4])
+                _verify_published(change.path, change.before, original.stamp)
         self.item.check()
         if cancelled is not None and cancelled.is_set():
             raise FileEditError("cancelled", "已取消文件修改")
-        if self.backup is None:
+        if self.backup is None or self.detached:
             self.updated.create(change.path)
         else:
             self.updated.replace(change.path)
+        self.detached = False
         self.published = True
         self.version = _verify_published(change.path, change.after, expected)
 
@@ -110,6 +128,12 @@ class _StagedWrite:
         """只还原仍属于本批的文件, 已被移除的新建文件无需再清理"""
         change = self.item.change
         path = change.path
+        if self.detached:
+            assert self.backup is not None
+            if path.resolve() != path:
+                raise FileEditError("stale_file", "源路径已被其他操作占用")
+            self.backup.create(path)
+            return
         if self.backup is None and path.resolve() == path and not path.exists():
             return
         if self.version is None:
@@ -117,8 +141,10 @@ class _StagedWrite:
         assert change.after is not None
         _verify_published(path, change.after, self.version.stamp)
         if self.backup is None:
-            path.unlink()
+            unlink_file(path)
         else:
+            assert change.before is not None and change.version is not None
+            _verify_published(self.backup.path, change.before, change.version.stamp[:4])
             self.backup.replace(path)
 
 
@@ -130,6 +156,7 @@ class _StagedRemoval:
     original: StagedEdit  # 原件暂存位置, 发布前由本批独占创建
     backup: StagedEdit  # 审批时的独立字节副本, 不与原件或移动目标共享文件身份
     resources: ExitStack  # 管理跨文件系统发布使用的临时文件
+    cleanup_errors: list[dict[str, str]]  # 当前批次的暂存文件清理错误
     published: bool = False  # 原件已从源路径移开
     moved: bool = False  # 移动目标已发布
     restored: bool = False  # 源路径已恢复, 无需保留额外备份
@@ -157,7 +184,8 @@ class _StagedRemoval:
         except OSError as error:
             if error.errno not in (EXDEV, ENOTSUP) and getattr(error, "winerror", None) not in (1, 17, 50):
                 raise
-            staged = stage_edit(target, change.before, False, self.resources, copy_from=self.original.path)
+            staged = stage_edit(target, change.before, False, self.resources, copy_from=self.original.path,
+                                cleanup_errors=self.cleanup_errors)
             expected = file_stamp(staged.path.stat())[:4]
             check()
             if cancelled is not None and cancelled.is_set():
@@ -190,7 +218,7 @@ class _StagedRemoval:
         self.restored = True
         if target is not None:
             _verify_published(target, change.before, stamp)
-            target.unlink()
+            unlink_file(target)
 
     def retain_backup(self) -> dict[str, str]:
         """源路径恢复失败时保留审批前副本和仍有外部更新的原件"""
@@ -226,6 +254,7 @@ class FileEditBatch:
         result: dict[str, object] | None = None
         rolled_back: list[str] = []
         rollback_failed: list[dict[str, str]] = []
+        cleanup_failed: list[dict[str, str]] = []
         index, item = indexed[0]
         try:
             targets = [(path, index, item) for index, item in indexed for path in item.paths]
@@ -241,17 +270,18 @@ class FileEditBatch:
                     assert change.before is not None
                     if item.destination is not None:
                         self._make_parents(*item.destination, directories)
-                    original = stage_edit(change.path, b"", False, resources)
-                    backup = stage_edit(change.path, change.before, True, resources)
-                    staged[index] = _StagedRemoval(item, original, backup, resources)
+                    original = stage_edit(change.path, b"", False, resources, cleanup_errors=cleanup_failed)
+                    backup = stage_edit(change.path, change.before, True, resources, cleanup_errors=cleanup_failed)
+                    staged[index] = _StagedRemoval(item, original, backup, resources, cleanup_failed)
                     continue
                 backup = None
                 if change.before is None:
                     self._make_parents(change.path, item.check, directories)
                     item.check()
                 else:
-                    backup = stage_edit(change.path, change.before, True, resources)
-                updated = stage_edit(change.path, change.after, change.before is not None, resources)
+                    backup = stage_edit(change.path, b"", False, resources, cleanup_errors=cleanup_failed)
+                updated = stage_edit(change.path, change.after, change.before is not None, resources,
+                                     cleanup_errors=cleanup_failed)
                 staged[index] = _StagedWrite(item, backup, updated)
             for index, item in indexed:
                 item.verify(cancelled)
@@ -284,11 +314,17 @@ class FileEditBatch:
             if rollback_failed:
                 result["cause"] = result["error_type"]
                 result["error_type"] = "rollback_incomplete"
+            if cleanup_failed:
+                result["cleanup_failed"] = cleanup_failed
             return result
-        return {
+        receipt: dict[str, object] = {
             "ok": True, "changed": bool(staged),
             "files": [item.receipt() for item in self.files],
         }
+        if cleanup_failed:
+            receipt.update(tool_error("apply_patch", "文件变更已发布, 部分暂存文件未能清理", "cleanup_failed"))
+            receipt["cleanup_failed"] = cleanup_failed
+        return receipt
 
     @staticmethod
     def _make_parents(path: Path, check: Callable[[], None], created: dict[Path, tuple[int, int]]) -> None:
@@ -352,6 +388,9 @@ class FileEditBatch:
                         detail["new_path"] = str(operation.item.destination[0])
                     if not operation.restored:
                         detail.update(operation.retain_backup())
+                elif operation.backup is not None:
+                    operation.backup.retained = True
+                    detail["backup_path"] = str(operation.backup.path)
                 failed.append(detail)
         return restored, failed
 

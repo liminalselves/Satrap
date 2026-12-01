@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from stat import FILE_ATTRIBUTE_READONLY
 
 
 if os.name == "nt":
@@ -32,6 +33,22 @@ if os.name == "nt":
     _DACL_SECURITY_INFORMATION = 0x00000004
     _SE_DACL_PROTECTED = 0x1000
     _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+    _kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, _pointer, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _kernel.CreateFileW.restype = wintypes.HANDLE
+    _kernel.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, _pointer, wintypes.DWORD]
+    _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel.CloseHandle.restype = wintypes.BOOL
+    _INVALID_HANDLE_VALUE = _pointer(-1).value
+    _DELETE = 0x00010000
+    _FILE_WRITE_ATTRIBUTES = 0x0100
+    _SHARE_ALL = 0x0007
+    _OPEN_EXISTING = 3
+    _OPEN_REPARSE_POINT = 0x00200000
+    _FILE_DISPOSITION_INFO_EX = 21
+    _DELETE_READ_ONLY_LINK = 0x01 | 0x02 | 0x10  # DELETE, POSIX_SEMANTICS, IGNORE_READONLY_ATTRIBUTE
 
 
 def copy_windows_dacl(source: Path, staged: Path) -> None:
@@ -61,3 +78,41 @@ def copy_windows_dacl(source: Path, staged: Path) -> None:
             raise ctypes.WinError(error)
     finally:
         _kernel.LocalFree(descriptor)
+
+
+def unlink_file(path: Path, *, missing_ok: bool = False) -> None:
+    """
+    删除指定文件名, 不修改同一文件其他硬链接的只读属性
+
+    参数:
+    - path: 已核验属于本次操作的源文件或暂存文件路径
+    - missing_ok: 路径不存在时是否视为已经完成清理
+    """
+    try:
+        path.unlink(missing_ok=missing_ok)
+        return
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        if not (info.st_file_attributes & FILE_ATTRIBUTE_READONLY):
+            raise
+    handle = _kernel.CreateFileW(
+        str(path), _DELETE | _FILE_WRITE_ATTRIBUTES, _SHARE_ALL, None, _OPEN_EXISTING, _OPEN_REPARSE_POINT, None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        error = ctypes.get_last_error()
+        if missing_ok and error in (2, 3):
+            return
+        raise ctypes.WinError(error)
+    try:
+        flags = wintypes.DWORD(_DELETE_READ_ONLY_LINK)
+        if not _kernel.SetFileInformationByHandle(handle, _FILE_DISPOSITION_INFO_EX, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _kernel.CloseHandle(handle)

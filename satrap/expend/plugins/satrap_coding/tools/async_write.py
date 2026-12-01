@@ -30,7 +30,7 @@ async def _commit_async(commit: Callable[[Event], dict[str, object]]) -> dict[st
             except asyncio.CancelledError:
                 continue
         result = task.result()
-        if (result.get("ok") and result.get("changed")) or result.get("rollback_failed"):
+        if (result.get("ok") and result.get("changed")) or result.get("rollback_failed") or result.get("cleanup_failed"):
             return result  # 返回已发生的发布或尚未恢复的文件
         raise
 
