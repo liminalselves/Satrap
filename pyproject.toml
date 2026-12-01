@@ -42,6 +42,8 @@ dependencies = [
     "packaging>=23.0",
     "tzdata>=2025.2",
     "mcp>=2.0.0,<3",
+    "jsonschema>=4.20.0",
+    "referencing>=0.28.4",
     "RestrictedPython==8.5",
 ]
 

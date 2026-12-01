@@ -2,19 +2,26 @@
 工具注册, 稳定声明与逐次执行核验
 
 声明只取决于工具和插件开关, 不随调用者权限变化;
-实际执行仍核验当前请求身份, 对话能力和管理权限
+实际执行核验当前请求的权限和可用性, 并按工具声明校验参数
 """
-from typing import Dict, Any, Callable, cast
-import inspect
-from satrap.core.log import logger
+
+from jsonschema.validators import validator_for
+from referencing import Registry
+from jsonschema import Draft202012Validator
+from typing import Dict, Any, Callable, Generic, TypeVar, cast
+import traceback, inspect
+
 from satrap.core.plugin_authorization import (bind_authorization_step,
                                               require_plugin_entry_permission, PluginPermissionDenied)
 from .utils import tool_error, _safe_json_dumps
-from typing import Generic, TypeVar
-from .tool import Tool
 from .async_tool import AsyncTool
+from .tool import Tool
+
+from satrap.core.log import logger
 
 _ToolT = TypeVar("_ToolT", Tool, AsyncTool)
+_SCHEMA_REGISTRY = Registry()
+"""解析 Schema 中的本地引用, 执行工具时不从远程获取 Schema"""
 
 
 class _ToolsRegistry(Generic[_ToolT]):
@@ -238,4 +245,40 @@ class _ToolsRegistry(Generic[_ToolT]):
                     tool_name, f"工具 {tool_name} 参数错误: {error}", "invalid_arguments"
                 )
 
+        schema_error = self._validate_argument_schema(tool, arguments)
+        if schema_error is not None:
+            return None, {}, schema_error
+
         return tool, arguments, None
+
+    @staticmethod
+    def _validate_argument_schema(tool: _ToolT, arguments: dict[str, Any]) -> dict[str, object] | None:
+        """
+        用当前工具公开的 JSON Schema 校验参数
+
+        参数:
+        - tool: 已通过权限与可用性检查的工具
+        - arguments: 已绑定到工具签名的原始参数字典
+
+        返回:
+        - 合法时为 None, 否则返回带字段路径或定义错误的工具失败结果
+        """
+        tool_name = tool.get_tool_name()
+        try:
+            schema = tool.get_tool_defined().get("function", {}).get("parameters")
+            if schema is None:
+                return None
+            validator = validator_for(schema, default=Draft202012Validator)(schema, registry=_SCHEMA_REGISTRY)
+            error = next(validator.iter_errors(arguments), None)
+        except Exception as error:
+            stack = "".join(traceback.format_tb(error.__traceback__))
+            # 验证器异常详情可能包含原始参数, 日志只保留异常类型与堆栈
+            logger.error(f"[执行工具] 工具 {tool_name} 的参数 Schema 无法校验: {type(error).__name__}\n{stack}")
+            return tool_error(tool_name, f"工具 {tool_name} 的参数 Schema 无法校验", "invalid_tool_schema")
+
+        if error is None:
+            return None
+        expected = f"应为 {error.validator_value}" if error.validator == "type" else f"不符合 {error.validator or 'Schema'} 约束"
+        reason = f"工具 {tool_name} 参数 {error.json_path} {expected}"
+        logger.warning(f"[执行工具] {reason}")
+        return tool_error(tool_name, reason, "invalid_arguments")

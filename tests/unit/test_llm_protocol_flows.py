@@ -967,6 +967,78 @@ def test_malformed_tool_arguments_return_correction_instead_of_execution() -> No
     assert "有效的 JSON 对象" in result["error"]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_tool_schema_rejects_stringified_and_invalid_nested_arguments(asynchronous: bool) -> None:
+    """同步和异步工具都按 Schema 校验数组与嵌套字段, 拒绝时不进入业务代码"""
+    schema = {"tool_calls": {"type": "array", "items": {"type": "object", "properties": {
+        "function": {"type": "object", "properties": {"arguments": {"type": "string"}}},
+    }}}}
+    executed: list[list[dict[str, Any]]] = []
+
+    class SubmitTool(_tool_calling_Tool):
+        """同步记录收到的业务调用"""
+
+        def execute(self, tool_calls: list[dict[str, Any]]) -> dict[str, bool]:
+            executed.append(tool_calls)
+            return {"ok": True}
+
+    class AsyncSubmitTool(AsyncTool):
+        """异步记录收到的业务调用"""
+
+        async def execute(self, tool_calls: list[dict[str, Any]]) -> dict[str, bool]:
+            executed.append(tool_calls)
+            return {"ok": True}
+
+    if asynchronous:
+        async_manager = AsyncToolsManager()
+        async_manager.register_tool(AsyncSubmitTool("submit_turn", "提交业务调用", schema))
+    else:
+        sync_manager = _tool_calling_ToolsManager()
+        sync_manager.register_tool(SubmitTool("submit_turn", "提交业务调用", schema))
+
+    sent = [{"function": {"arguments": '{"content":"合成内容"}'}}]
+    for value, path, expected_type in (
+        (json.dumps(sent), "$.tool_calls", "array"),
+        ([{"function": {"arguments": {"content": "不可回显的参数正文"}}}],
+         "$.tool_calls[0].function.arguments", "string"),
+        (sent, None, None),
+    ):
+        response = parse_call_response({"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": "submit", "function": {"name": "submit_turn", "arguments": json.dumps({"tool_calls": value})}}],
+        }}]})
+        assert response.tool_calls is not None
+        call = response.tool_calls[0]
+        if asynchronous:
+            _, result = await async_manager.execute_tool_call(call)
+        else:
+            _, result = sync_manager.execute_tool_call(call)
+        if path is not None:
+            assert result["ok"] is False and result["error_type"] == "invalid_arguments"
+            assert path in result["error"] and expected_type in result["error"]
+            assert "不可回显的参数正文" not in result["error"]
+            assert not executed
+        else:
+            assert result["ok"] and executed == [sent]
+
+
+def test_invalid_tool_schema_is_isolated_without_exposing_arguments(monkeypatch) -> None:
+    """工具声明损坏时返回明确失败, 诊断保留异常类型且隐藏参数值"""
+    from satrap.core.utils.TCBuilder.manager_base import logger as tool_logger
+
+    tool = CalculatorTool()
+    tool.params_dict = {"expression": ("undefined_schema_type", "无效的工具声明")}
+    manager = _tool_calling_ToolsManager()
+    manager.register_tool(tool)
+    logs: list[str] = []
+    monkeypatch.setattr(tool_logger, "error", logs.append)
+
+    result = manager.execute_tool("calculate", {"expression": "private argument"})
+
+    assert result["ok"] is False and result["error_type"] == "invalid_tool_schema"
+    assert "UnknownType" in logs[0]
+    assert "private argument" not in result["error"] + logs[0]
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("custom_prompt", [None, "保持角色"])
 def test_base_agent_prompt_is_added_only_to_request_view(enabled, custom_prompt) -> None:
