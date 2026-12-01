@@ -29,6 +29,7 @@ from satrap.expend.plugins.satrap_coding.tools.file_snapshot import read_file_pa
 from satrap.expend.plugins.satrap_coding.tools.async_read import AsyncReadFileTool
 from satrap.expend.plugins.satrap_coding.tools.sync_read import ReadFileTool
 import json
+import os
 import shutil
 import subprocess
 
@@ -833,6 +834,38 @@ async def test_grep_files_pages_visible_matches_and_honors_nested_ignores(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_grep_files_honors_git_ignorecase(tmp_path: Path, workspace: Path, asynchronous: bool) -> None:
+    """按所在 Git 工作树的设置解释大小写不同的忽略规则"""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("需要 Git")
+    subprocess.run([git, "-C", str(workspace), "init", "--quiet"], check=True)
+    (workspace / ".gitignore").write_text("CACHE/\n*.TMP\n!KEEP.tmp\n", encoding="utf-8")
+    (workspace / "cache").mkdir()
+    for name in ("cache/contents.txt", "ignored.tmp", "keep.tmp"):
+        (workspace / name).write_text(f"search-marker {name}\n", encoding="utf-8")
+    if asynchronous:
+        session = await _make_async_session(tmp_path)
+        tool = (await _async_tools(session))["grep_files"]
+    else:
+        tool = _install_tools(_make_session(tmp_path))["grep_files"]
+
+    async def grep(**kwargs: Any) -> str:
+        """通过当前同步或异步工具入口获取真实搜索结果"""
+        result = tool.execute("search-marker", **kwargs)
+        return await result if asynchronous else result
+
+    subprocess.run([git, "-C", str(workspace), "config", "core.ignorecase", "true"], check=True)
+    result = await grep()
+    assert "cache/contents.txt" not in result and "ignored.tmp" not in result and "keep.tmp" in result
+    assert "cache/contents.txt" in await grep(include_ignored=True)
+    subprocess.run([git, "-C", str(workspace), "config", "core.ignorecase", "false"], check=True)
+    result = await grep()
+    assert "cache/contents.txt" in result and "ignored.tmp" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_coding_workspace_instructions_use_original_run_snapshot(
     tmp_path: Path, workspace: Path, asynchronous: bool,
 ) -> None:
@@ -948,6 +981,11 @@ async def test_workspace_diff_reports_only_visible_paths_and_runs_no_filters(
     one = json.loads(await diff(path="[name].txt"))
     assert "-old" in one["diff"] and "+中文修改" in one["diff"] and not one["truncated"]
     assert "-old" in json.loads(await diff(path="deleted.txt"))["diff"]
+    if os.name == "nt":
+        different_case = workspace / "[NAME].TXT"
+        if different_case.exists() and different_case.samefile(literal):
+            assert json.loads(await diff(path=different_case.name)) == one
+            assert json.loads(await diff(path="DELETED.txt"))["changes"] == [{"path": "deleted.txt", "status": "D"}]
     assert not json.loads(await diff(path="new.txt"))["diff"]
     assert "受保护" in await diff(path=".env")
     assert "越出工作区" in await diff(path="../outside.txt")

@@ -16,11 +16,13 @@ import re
 import sys
 
 from pathspec import GitIgnoreSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from .approval import _parse_integer_argument
 from .file_snapshot import read_file_page
+from .git_read import git_ignores_case
 from .subagent_context import background_exploration
 from .paths import (
     _tool_root,
@@ -304,6 +306,17 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
         - full_access: 是否允许显式搜索工作区外目录
         - include_ignored: 是否跳过 .gitignore 匹配
         """
+        ignore_case = not include_ignored and git_ignores_case(root if base.is_relative_to(root) else base)
+
+        def ignore_pattern(line: str) -> GitIgnoreSpecPattern:
+            """按 Git 工作树的设置编译单条规则, 保留字符类和取反语义"""
+            pattern = GitIgnoreSpecPattern(line)
+            if ignore_case and pattern.regex is not None:
+                flags = (pattern.regex.flags & ~re.UNICODE) | re.IGNORECASE | re.ASCII
+                regex = re.compile(pattern.regex.pattern, flags)
+                return GitIgnoreSpecPattern(regex, include=pattern.include)
+            return pattern
+
         def extend_rules(directory: Path, rules: tuple[tuple[Path, GitIgnoreSpec], ...]) -> tuple[tuple[Path, GitIgnoreSpec], ...]:
             """追加本目录的忽略规则, 忽略规则文件本身不能经由链接读取"""
             source = directory / ".gitignore"
@@ -313,7 +326,7 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
                 return rules
             try:
                 with source.open(encoding="utf-8-sig", errors="surrogateescape") as stream:
-                    return (*rules, (directory, GitIgnoreSpec.from_lines(stream)))
+                    return (*rules, (directory, GitIgnoreSpec.from_lines(stream, pattern_factory=ignore_pattern)))
             except (OSError, ValueError) as e:
                 raise ValueError(f"无法读取忽略规则 {source}: {e}") from e
 

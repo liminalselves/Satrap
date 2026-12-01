@@ -82,7 +82,7 @@ bash/sh 非交互运行, 不读取个人登录配置或继承 `BASH_ENV`/`ENV` �
 
 ### 文件读取与修改
 
-`grep_files` 默认使用工作区根目录及各子目录的 `.gitignore`, 普通目录也适用。设置 `include_ignored: true` 可搜索忽略文件, 保护路径仍会跳过。结果按目录条目名称和文件内行号稳定输出。默认每页 100 条, `limit` 可设为 1 至 500, 返回的 `next_offset` 是下一页应传入的 `offset`。
+`grep_files` 默认使用工作区根目录及各子目录的 `.gitignore`, 普通目录也适用。Git 工作树设置 `core.ignorecase=true` 时, 忽略规则匹配不区分大小写。设置 `include_ignored: true` 可搜索忽略文件, 保护路径仍会跳过。结果按目录条目名称和文件内行号稳定输出。默认每页 100 条, `limit` 可设为 1 至 500, 返回的 `next_offset` 是下一页应传入的 `offset`。
 
 `workspace_diff` 查看当前 Git 工作区相对 `HEAD` 的文件状态和未跟踪文件名, 需要本机 Git 及已有的 `HEAD` 提交。摘要中 `changes` 和 `untracked` 各最多 500 条。提供 `path` 可查看单个文件的补丁, 补丁最多 32 KiB, 未跟踪文件仅返回名称。输出的 `scope: "workspace"` 表示共享工作区的变更, 可能包含其他任务或用户的改动。
 

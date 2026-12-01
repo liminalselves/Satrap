@@ -9,19 +9,18 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryFile
 
 from satrap.core.call_context import current_tool_task
 from satrap.core.file_access.reads import run_file_read_in_thread
-from satrap.core.utils.proc_env import sanitized_child_env
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.edictum import AsyncSimpleSession, SimpleSession
 from .approval import _parse_integer_argument
 from .file_snapshot import path_key
+from .git_read import git_executable, readonly_git_environment
 from .paths import _FileProtectionMixin, _resolve_path, _tool_environment, _tool_root
 from .task_changes import TaskChangeStore
 
@@ -82,6 +81,8 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
                 candidate = requested.parent.resolve() / requested.name
                 if not candidate.is_relative_to(root) or target.is_dir():
                     return "错误: path 必须指向工作区内的单个文件"
+                if candidate.exists() and not candidate.is_symlink():
+                    candidate = target  # Windows 解析已有文件时保留文件系统中的实际大小写
                 if not self._visible_path(candidate, root):
                     return "错误: 文件位于受保护路径"
                 selected = candidate.relative_to(root).as_posix()
@@ -89,13 +90,12 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
             if scope == "task":
                 return self._task_diff(root, selected, task_id, offset)
 
-            executable = self._git_executable()
+            executable = git_executable()
             if executable is None:
                 return "错误: 未找到 Git, 无法查看工作区变更"
-            env = {key: value for key, value in sanitized_child_env().items() if not key.upper().startswith("GIT_")}
-            env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+            env = readonly_git_environment()
             git = [
-                executable, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+                executable, "--no-pager", "-c", "core.fsmonitor=false",
                 "-c", "core.quotePath=false", "-C", str(root),
             ]
             repo = self._run_git(git, env, "rev-parse", "--show-toplevel", allow_failure=True)
@@ -114,18 +114,29 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
             for key in set(os.fsdecode(filters).split("\0")) - {""}:
                 git.extend(("-c", f"{key}={'false' if key.endswith('.required') else ''}"))
             diff = ("diff", *_DIFF_OPTIONS)
-            pathspec = selected or "."
+            pathspec = "." if selected is None else f":(literal{',icase' if os.name == 'nt' else ''}){selected}"
             names = self._run_git(git, env, *diff, "--name-status", "-z", base, "--", pathspec)
             untracked = self._run_git(git, env, "ls-files", "--others", "--exclude-standard", "-z", "--", pathspec)
             assert names is not None and untracked is not None
             entries = os.fsdecode(names).split("\0")[:-1]
+            untracked_names = [name for name in os.fsdecode(untracked).split("\0") if name]
+            if selected is not None:
+                matched = set(entries[1::2]) | set(untracked_names)
+                selected_key = path_key(Path(selected))
+                if any(path_key(Path(name)) != selected_key for name in matched):
+                    return "错误: path 必须指向工作区内的单个文件"
+                if selected not in matched and matched:
+                    if len(matched) != 1:
+                        return "错误: path 匹配多个大小写不同的文件, 请传入准确路径"
+                    selected = next(iter(matched))
             changes = [
                 {"path": name, "status": status}
                 for status, name in zip(entries[::2], entries[1::2])
-                if self._visible_path(root / name, root)
+                if (selected is None or name == selected) and self._visible_path(root / name, root)
             ]
             others = [
-                name for name in os.fsdecode(untracked).split("\0") if name and self._visible_path(root / name, root)
+                name for name in untracked_names
+                if (selected is None or name == selected) and self._visible_path(root / name, root)
             ]
             result: dict[str, object] = {
                 "scope": "workspace",
@@ -139,11 +150,11 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
                     truncated=len(changes) > _SUMMARY_LIMIT or len(others) > _SUMMARY_LIMIT,
                 )
             else:
-                if any(name != selected for name in (*entries[1::2], *others)):
-                    return "错误: path 必须指向工作区内的单个文件"
                 patch = b""
                 if changes:
-                    patch = self._run_git(git, env, *diff, "--patch", base, "--", selected, limit=_PATCH_LIMIT) or b""
+                    patch = self._run_git(
+                        git, env, *diff, "--patch", base, "--", f":(literal){selected}", limit=_PATCH_LIMIT,
+                    ) or b""
                 result.update(
                     path=selected, changes=changes, untracked=others,
                     diff=patch[:_PATCH_LIMIT].decode("utf-8", errors="replace"),
@@ -198,15 +209,6 @@ class _WorkspaceDiffToolCore(_FileProtectionMixin, _ToolBase):
             return path.resolve().is_relative_to(root) and self._protection_reason(path, root) is None
         except (OSError, RuntimeError):
             return False
-
-    @staticmethod
-    def _git_executable() -> str | None:
-        """在宿主 PATH 的绝对目录查找 Git, 忽略隐式当前目录和脚本"""
-        directories = [directory for directory in os.get_exec_path() if os.path.isabs(directory)]
-        if os.name == "nt":
-            return next((str(Path(directory) / "git.exe") for directory in directories
-                         if (Path(directory) / "git.exe").is_file()), None)
-        return shutil.which("git", path=os.pathsep.join(directories)) if directories else None
 
     @staticmethod
     def _run_git(
