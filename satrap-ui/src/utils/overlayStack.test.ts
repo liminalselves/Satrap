@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   hasOpenEscapeLayer,
+  isFocusInside,
   isImeComposing,
   isPasswordGateLocked,
   isTriggerClippedByScrollParent,
@@ -134,6 +135,27 @@ describe('utils/overlayStack', () => {
     expect(isImeComposing({ nativeEvent: { isComposing: true } })).toBe(true);
     expect(isImeComposing({ nativeEvent: { keyCode: 229 } })).toBe(true);
     expect(isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+
+  it('isFocusInside 仅在焦点落在面板内的子元素上时为真, 面板自身与面板外都不算', () => {
+    const input = { nodeName: 'INPUT' };
+    const outside = { nodeName: 'BUTTON' };
+    const panel = { nodeName: 'DIV', contains: (node: unknown) => node === panel || node === input };
+    const setActive = (value: unknown) => {
+      Object.defineProperty(env.fakeDoc, 'activeElement', { value, configurable: true, writable: true });
+    };
+    const asPanel = panel as unknown as HTMLElement;
+
+    setActive(input);
+    expect(isFocusInside(asPanel)).toBe(true);
+    setActive(panel);
+    expect(isFocusInside(asPanel)).toBe(false);
+    setActive(outside);
+    expect(isFocusInside(asPanel)).toBe(false);
+    setActive(null);
+    expect(isFocusInside(asPanel)).toBe(false);
+    setActive(input);
+    expect(isFocusInside(null)).toBe(false);
   });
 
   it('isTriggerClippedByScrollParent 检测滚动祖先边界裁剪与视口外场景', () => {

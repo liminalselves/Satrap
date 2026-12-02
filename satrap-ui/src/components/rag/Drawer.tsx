@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/utils/cn';
-import { registerEscapeLayer } from '@/utils/overlayStack';
+import { isFocusInside, registerEscapeLayer } from '@/utils/overlayStack';
 
 /**
  * 知识库详情抽屉。
@@ -21,7 +21,11 @@ export function Drawer({ open, onClose, label, children, width = 720, className 
   useEffect(() => {
     if (!open) return;
     restoreRef.current = document.activeElement as HTMLElement;
-    requestAnimationFrame(() => (panelRef.current?.querySelector<HTMLElement>('[data-autofocus]') ?? panelRef.current)?.focus());
+    requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (!panel || isFocusInside(panel)) return;
+      (panel.querySelector<HTMLElement>('[data-autofocus]') ?? panel).focus();
+    });
     const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
     return () => { unregisterEscape(); restoreRef.current?.focus?.(); };
   }, [open]);

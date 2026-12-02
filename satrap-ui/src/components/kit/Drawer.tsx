@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/utils/cn';
-import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
+import { getFocusableElements, isFocusInside, registerEscapeLayer } from '@/utils/overlayStack';
 
 /** 右侧检查器抽屉: 不遮挡左侧列表, Esc 关闭并归还焦点 */
 export function Drawer({ open, onClose, label, children, width = 720, className }: {
@@ -16,7 +16,10 @@ export function Drawer({ open, onClose, label, children, width = 720, className 
     if (!open) return;
     restoreRef.current = document.activeElement as HTMLElement;
     const panel = panelRef.current;
-    requestAnimationFrame(() => (panel?.querySelector<HTMLElement>('[data-autofocus]') ?? panel)?.focus());
+    requestAnimationFrame(() => {
+      if (!panel || isFocusInside(panel)) return;
+      (panel.querySelector<HTMLElement>('[data-autofocus]') ?? panel).focus();
+    });
     const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
     const onTab = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || !panel) return;

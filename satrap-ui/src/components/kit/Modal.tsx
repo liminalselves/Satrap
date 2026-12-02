@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
+import { getFocusableElements, isFocusInside, registerEscapeLayer } from '@/utils/overlayStack';
 import { IconButton } from './Button';
 
 export function Modal({ open, onClose, title, description, icon, children, footer, size = 'md', className }: {
@@ -20,8 +20,9 @@ export function Modal({ open, onClose, title, description, icon, children, foote
     restoreRef.current = document.activeElement as HTMLElement;
     const panel = panelRef.current;
     requestAnimationFrame(() => {
+      if (!panel || isFocusInside(panel)) return;
       const els = getFocusableElements(panel);
-      (panel?.querySelector<HTMLElement>('[data-autofocus]') ?? els[1] ?? els[0] ?? panel)?.focus();
+      (panel.querySelector<HTMLElement>('[data-autofocus]') ?? els[1] ?? els[0] ?? panel).focus();
     });
     const unregisterEscape = registerEscapeLayer(() => onCloseRef.current());
     const onTab = (e: KeyboardEvent) => {

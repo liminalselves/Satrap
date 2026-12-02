@@ -65,6 +65,16 @@ export function hasOpenEscapeLayer(): boolean {
   return escapeStack.length > 0;
 }
 
+/**
+ * 焦点是否已落在浮层内的某个元素上 (浮层面板自身不算)
+ *
+ * 浮层打开后延迟一帧才做初始聚焦; 这一帧里用户已经点进面板内的输入框时, 初始聚焦应让位, 不再把焦点抢走
+ */
+export function isFocusInside(panel: HTMLElement | null): boolean {
+  const active = typeof document === 'undefined' ? null : document.activeElement;
+  return Boolean(panel && active && active !== panel && panel.contains(active));
+}
+
 const FOCUSABLE_SELECTOR = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 /** 获取容器内当前可见且可聚焦的元素列表 (用于 Modal / Drawer 焦点陷阱) */
