@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import { AlertCircle, AlertTriangle, ArrowRight, CheckCircle2, CloudOff, Info, Puzzle, Route, Spline, Trash2, Wrench } from 'lucide-react';
 import type { EdictumAvailablePlugin, EdictumPluginConfigField, FlowIssue, FlowPortType } from '@/api/types';
 import { Badge, Button, Input, Tabs } from '@/components/kit';
@@ -206,21 +207,35 @@ function EdgeInspector({ edge, type, portLabel, reading, nodes, types, issues, f
   );
 }
 
-/** WF 插件多选: 存档里是每行一个插件名的字符串 */
-function WorkflowPlugins({ value, plugins, background, onChange }: {
-  value: unknown; plugins: EdictumAvailablePlugin[]; background: boolean; onChange: (value: string) => void;
+/** 内置插件随宿主发布, 不用在插件页启用 */
+const BUILTIN_PLUGINS = new Set(['flow_snapshot']);
+
+/**
+ * WF 插件多选: 存档里是每行一个插件名的字符串
+ *
+ * 只列出插件页已启用的插件和内置插件; 已勾选但未启用或未安装的插件仍列出并标注, 方便取消
+ */
+function WorkflowPlugins({ value, plugins, enabled, pluginsLink, background, onChange }: {
+  value: unknown; plugins: EdictumAvailablePlugin[]; enabled: ReadonlySet<string>; pluginsLink: string | null;
+  background: boolean; onChange: (value: string) => void;
 }) {
   const list = parsePluginList(value);
+  const usable = (name: string) => BUILTIN_PLUGINS.has(name) || enabled.has(name);
+  const shown = plugins.filter((plugin) => usable(plugin.name) || list.includes(plugin.name));
   const known = new Set(plugins.map((plugin) => plugin.name));
   const missing = list.filter((name) => !known.has(name));
+  // 有插件被隐藏, 或已选插件还没启用时, 都提示去插件页
+  const hidden = plugins.some((plugin) => !usable(plugin.name));
+  const blocked = list.some((name) => known.has(name) && !usable(name));
   const toggle = (name: string) => onChange(formatPluginList(list.includes(name) ? list.filter((item) => item !== name) : [...list, name]));
   return (
     <div className="space-y-1.5" data-field="plugins" role="group" aria-label="WF 插件">
-      {plugins.length === 0 && <p className="text-[12px] text-fg-3">没有可用插件</p>}
-      {[...plugins.map((plugin) => ({ name: plugin.name, plugin })), ...missing.map((name) => ({ name, plugin: undefined }))].map(({ name, plugin }) => {
+      {shown.length === 0 && missing.length === 0 && <p className="text-[12px] text-fg-3">没有可用插件</p>}
+      {[...shown.map((plugin) => ({ name: plugin.name, plugin })), ...missing.map((name) => ({ name, plugin: undefined }))].map(({ name, plugin }) => {
         const on = list.includes(name);
         const foreground = plugin?.flow_workflow?.foreground_only;
         const provides = plugin?.flow_workflow?.provides ?? [];
+        const problem = !plugin ? '插件未安装' : usable(name) ? '' : '未在插件页启用';
         return (
           <button key={name} type="button" role="checkbox" aria-checked={on} onClick={() => toggle(name)}
             className={cn('flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors',
@@ -228,8 +243,8 @@ function WorkflowPlugins({ value, plugins, background, onChange }: {
             <span className={cn('mt-0.5 grid h-4 w-4 flex-none place-items-center rounded border text-[10px]', on ? 'border-purple bg-[rgb(var(--rgb-purple))] text-white' : 'border-[var(--glass-border-strong)]')}>{on ? '✓' : ''}</span>
             <span className="min-w-0">
               <span className="block font-mono text-[12.5px] text-fg">{name}</span>
-              <span className={cn('block text-[11px] leading-4', plugin ? 'text-fg-3' : 'text-orange')}>
-                {plugin ? plugin.description : '插件未安装'}
+              <span className={cn('block text-[11px] leading-4', problem ? 'text-orange' : 'text-fg-3')}>
+                {problem || plugin?.description}
                 {foreground ? <span className={cn(background && on && 'text-red')}> · 仅前台</span> : ''}
                 {provides.length ? ` · 提供 ${provides.join(', ')}` : ''}
               </span>
@@ -237,6 +252,13 @@ function WorkflowPlugins({ value, plugins, background, onChange }: {
           </button>
         );
       })}
+      {(hidden || blocked) && (
+        <p className="text-[12px] text-fg-3">
+          {pluginsLink
+            ? <>插件需要先在 <Link to={pluginsLink} className="text-teal hover:underline">插件页</Link> 启用并配置参数, 才能在这里选用</>
+            : '插件需要先保存流程, 再到插件页启用后才能选用'}
+        </p>
+      )}
     </div>
   );
 }
@@ -274,8 +296,12 @@ export interface InspectorProps {
   pluginDefaults: PluginDefaults;
   /** 结构分析 */
   analysis: FlowAnalysis;
-  /** 可装在 WF 上的插件 */
+  /** 插件目录里的全部插件 */
   plugins: EdictumAvailablePlugin[];
+  /** 插件页已启用的插件名, WF 只能选用这些插件和内置插件 */
+  enabledPlugins: ReadonlySet<string>;
+  /** 打开本流程插件管理的链接; 流程尚未创建时为 null */
+  pluginsLink: string | null;
   /** 顶部选择的对话类型 */
   kinds: Array<'group' | 'private'>;
   /** 可选 LLM 配置名 */
@@ -438,9 +464,9 @@ export function Inspector(props: InspectorProps) {
 
       {isWorkflow && 'plugins' in def.schema && (
         <Section title="插件" right={<span className={cn('text-[11px]', resolved.sources.plugins === 'node' ? 'text-teal' : 'text-fg-4')}>{SOURCE_LABEL[resolved.sources.plugins ?? 'type']}</span>}>
-          <WorkflowPlugins value={resolved.values.plugins} plugins={props.plugins} background={Boolean(wf?.background)}
-            onChange={(value) => props.onConfig(node.id, 'plugins', value)} />
-          <p className="text-xs text-fg-3">插件只装在这个 WF 上, 运行时以实际授权为准。</p>
+          <WorkflowPlugins value={resolved.values.plugins} plugins={props.plugins} enabled={props.enabledPlugins} pluginsLink={props.pluginsLink}
+            background={Boolean(wf?.background)} onChange={(value) => props.onConfig(node.id, 'plugins', value)} />
+          <p className="text-xs text-fg-3">插件只装在这个 WF 上, 参数使用插件页的配置, 运行时以实际授权为准。</p>
         </Section>
       )}
 

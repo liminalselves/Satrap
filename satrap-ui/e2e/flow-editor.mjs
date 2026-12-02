@@ -112,10 +112,10 @@ async function flow_edit_roundtrip(runtime) {
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByText('流程已保存').waitFor();
   await page.waitForURL(`${origin}/agents?edictum=rp`);
-  assert.equal(await page.getByRole('dialog', { name: '管理插件' }).count(), 0, '流程配置返回时不弹出顶层插件管理');
+  assert.equal(await page.getByRole('dialog', { name: '管理插件' }).count(), 0, '流程编辑器返回时不弹出插件管理');
   const patch = requests.find((item) => item.method === 'PATCH');
   assert.equal(patch.body.expected_revision, 'rev-1');
-  assert.deepEqual(patch.body.plugins, []);
+  assert.equal('plugins' in patch.body, false, '保存流程不改写插件页的插件配置');
   assert.deepEqual(patch.body.params.flow, FLOWS.agent_rp);
 
   // 命令面板: 从其他页面直接打开流程编辑器
@@ -130,7 +130,7 @@ async function flow_edit_roundtrip(runtime) {
 }
 
 async function flow_agent_editor_entry(runtime) {
-  /** 抽屉新建 flow: 隐藏参数和插件, 下一步进入编辑器且未创建配置; 选模板后第一次保存才 create */
+  /** 抽屉新建 flow: 隐藏参数, 插件创建后才能管理, 下一步进入编辑器且未创建配置; 选模板后第一次保存才 create */
   const { page, origin, requests, errors, state } = await open(runtime);
   await page.goto(`${origin}/agents`);
   await page.getByRole('button', { name: 'Edictum 流程', exact: true }).click();
@@ -139,7 +139,8 @@ async function flow_agent_editor_entry(runtime) {
   assert.equal(await drawer.getByRole('button', { name: '打开流程编辑器' }).count(), 0, '新建时只有底部一个流程入口');
   assert.equal(await drawer.getByText('绑定 LLM').count(), 0, 'flow 不显示顶层模型');
   assert.equal(await drawer.getByLabel('其他会话参数 (JSON 对象)').count(), 0, 'flow 不显示 JSON 参数');
-  assert.equal(await drawer.getByRole('button', { name: '管理插件' }).count(), 0, 'flow 不显示顶层插件');
+  assert.equal(await drawer.getByRole('button', { name: '管理', exact: true }).isDisabled(), true, 'flow 显示插件区块, 创建后才能管理');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '如: platform-assistant');
   await drawer.getByPlaceholder('如: platform-assistant').fill('group-rp');
   await drawer.getByPlaceholder(/QQ 群客服助手/).fill('群聊 RP');
   await drawer.getByRole('button', { name: '下一步: 编辑流程' }).click();
@@ -161,7 +162,7 @@ async function flow_agent_editor_entry(runtime) {
   assert.ok(created.body.params.flow.nodes.some((node) => node.id === 'agent' && node.config.plugins === 'flow_snapshot'));
   assert.ok(state.sessions['group-rp']);
   assert.deepEqual(errors, []);
-  console.log('PASS: 抽屉新建 flow 隐藏参数与插件, 选择模板后首次保存才创建配置并返回 Agent 配置');
+  console.log('PASS: 抽屉新建 flow 隐藏参数, 插件创建后才能管理, 选择模板后首次保存才创建配置并返回 Agent 配置');
 }
 
 async function flow_drawer_edit_entry(runtime) {
@@ -188,7 +189,10 @@ async function flow_drawer_edit_entry(runtime) {
   await page.goto(`${origin}/agents`);
   await page.getByRole('button', { name: 'Edictum 流程', exact: true }).click();
   await page.getByRole('button', { name: '打开 rp 配置' }).click();
+  // 编辑时名称已定, 不自动聚焦名称框; 初始聚焦落在抽屉面板上
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'dialog');
   await drawer.getByPlaceholder(/QQ 群客服助手/).fill('群聊 RP 改');
+  assert.equal(await drawer.getByPlaceholder('如: platform-assistant').inputValue(), 'rp', '填写描述时名称框不被改动');
   await drawer.getByRole('button', { name: '保存并编辑流程' }).click();
   await page.waitForURL(`${origin}/agents/rp/flow`);
   await page.locator('[data-flow-node="agent"]').waitFor();
@@ -437,6 +441,55 @@ async function flow_plugin_defaults(runtime) {
   console.log('PASS: 插件详情显示流程节点默认, 整表保存并带 revision');
 }
 
+async function flow_session_plugins(runtime) {
+  /** WF 插件只列出插件页已启用的插件和内置插件; 已选但未启用的标注出来; 检查带上会话插件; 链接打开该流程的插件管理 */
+  const catalog = [...PLUGINS, { name: 'base_take', version: '1.0.0', author: 'satrap', description: '联网搜索与网页抓取', config_schema: {}, capabilities: {},
+    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] }, { name: 'memory', version: '1.0.0', author: 'satrap', description: '长期记忆', config_schema: {}, capabilities: {},
+    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] }];
+  const flow = structuredClone(FLOWS.agent_rp);
+  flow.nodes.find((node) => node.id === 'agent').config.plugins = 'flow_snapshot\nmemory';
+  const plugins = [{ name: 'group_chat', enabled: true, config: {}, capabilities: {} }, { name: 'base_take', enabled: false, config: {}, capabilities: {} }];
+  const notEnabled = { code: 'flow_plugin_not_enabled', level: 'warning', category: '配置', node: 'agent', field: 'plugins', message: 'Agent 使用的插件 memory 未在插件页启用' };
+  const { page, origin, requests, errors } = await open(runtime, {
+    sessions: { rp: { ...flowConfig(flow), plugins } },
+    route: ({ url, reply }) => (url.pathname === '/config/edictum/plugins' ? reply({ plugins: catalog }) : null),
+    // 问题用 warning 级别, 让后面的保存不被阻止; 只在 Agent 仍选着 memory 时报
+    validate: (body) => ({ ok: true, issues: body.flow.nodes.find((node) => node.id === 'agent').config.plugins.includes('memory') ? [notEnabled] : [] }),
+  });
+  await page.goto(`${origin}/agents/rp/flow`);
+  // 点问题定位到 Agent 的插件字段, 那里有去插件页的链接
+  await page.locator('[data-issue="flow_plugin_not_enabled"]').first().click();
+  const group = page.getByRole('group', { name: 'WF 插件' });
+  await group.getByRole('link', { name: '插件页' }).waitFor();
+  await group.waitFor();
+  const names = await group.getByRole('checkbox').evaluateAll((items) => items.map((item) => item.querySelector('.font-mono')?.textContent));
+  assert.deepEqual(names, ['flow_snapshot', 'group_chat', 'memory'], '只列出内置和已启用的插件, 已选但未启用的也保留');
+  assert.equal(await group.getByRole('checkbox', { name: /memory/ }).getAttribute('aria-checked'), 'true');
+  await group.getByRole('checkbox', { name: /memory/ }).getByText('未在插件页启用').waitFor();
+  assert.equal(await group.getByRole('checkbox', { name: /base_take/ }).count(), 0, '插件页停用的插件不可选');
+  const validate = requests.find((item) => item.path === '/config/edictum/flow/validate');
+  assert.deepEqual(validate.body.plugins, plugins, '检查请求带上会话插件');
+
+  // 勾选已启用插件写入节点; 取消未启用的插件后标注消失
+  await group.getByRole('checkbox', { name: /group_chat/ }).click();
+  await group.getByRole('checkbox', { name: /memory/ }).click();
+  assert.equal(await group.getByRole('checkbox', { name: /memory/ }).count(), 0, '取消后未启用的插件不再列出');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByText('流程已保存').waitFor();
+  const patch = requests.find((item) => item.method === 'PATCH');
+  assert.equal(patch.body.params.flow.nodes.find((node) => node.id === 'agent').config.plugins, 'flow_snapshot\ngroup_chat');
+  assert.equal('plugins' in patch.body, false);
+
+  // 插件页链接: 回到 Agent 配置并打开本流程的插件管理
+  await page.goto(`${origin}/agents/rp/flow`);
+  await page.locator('[data-flow-node="agent"]').click();
+  await page.getByRole('group', { name: 'WF 插件' }).getByRole('link', { name: '插件页' }).click();
+  await page.waitForURL(`${origin}/agents?edictum=rp&plugins=1`);
+  await page.getByRole('dialog', { name: '管理 Edictum 插件: rp' }).waitFor();
+  assert.deepEqual(errors, []);
+  console.log('PASS: WF 只能选用插件页已启用的插件, 未启用的已选插件被标注, 检查带会话插件, 保存不改插件, 链接直达插件管理');
+}
+
 async function flow_runtime_status(runtime) {
   /** 流程会话实例的运行状态: 阈值积压, 状态槽版本, 预算和事件来源; 404 显示会话未运行 */
   const status = {
@@ -483,6 +536,7 @@ export const scenarios = [
   ['flow-activation-trace', flow_activation_trace],
   ['flow-save-conflict', flow_save_conflict],
   ['flow-plugin-defaults', flow_plugin_defaults],
+  ['flow-session-plugins', flow_session_plugins],
   ['flow-runtime-status', flow_runtime_status],
 ];
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) await runSuite(scenarios);

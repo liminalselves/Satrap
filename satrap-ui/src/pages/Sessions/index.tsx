@@ -84,6 +84,7 @@ function AgentsPage() {
   useConfigWatch(['sessions', 'edictum', 'llm']);
   const [searchParams] = useSearchParams();
   const linkedName = searchParams.get('edictum');
+  const linkedPlugins = searchParams.get('plugins') === '1';
   const openedLink = useRef<string | null>(null);
 
   const {
@@ -210,10 +211,10 @@ function AgentsPage() {
     if (!linkedName || booting || openedLink.current === linkedName) return;
     if (!edictumConfigs[linkedName]) return;
     openedLink.current = linkedName;
-    // 流程配置没有顶层插件, 链接只定位到 Edictum 页签
-    if (edictumConfigs[linkedName].edictum_type === 'flow') return;
+    // 流程编辑器返回时也带这个链接, 只有显式要求 (plugins=1) 才打开流程的插件管理
+    if (edictumConfigs[linkedName].edictum_type === 'flow' && !linkedPlugins) return;
     setPluginTarget(linkedName);
-  }, [linkedName, booting, edictumConfigs]);
+  }, [linkedName, linkedPlugins, booting, edictumConfigs]);
 
   const openEdit = useCallback((agent: AgentEntry) => {
     setFullApplyLabel(null);

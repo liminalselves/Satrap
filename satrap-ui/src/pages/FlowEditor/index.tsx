@@ -171,7 +171,12 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
   dirtyRef.current = dirty;
   useDirtyGuard(() => dirtyRef.current);
 
-  const { issues, state: validateState, validateNow } = useFlowValidation(definition, { kinds: KIND_VALUES[kinds], platformId });
+  // 插件页启用的插件; 新建流程还没有命名配置, 只能用内置插件
+  const sessionPlugins = useMemo(() => loaded.config?.plugins ?? [], [loaded.config]);
+  const enabledPlugins = useMemo(() => new Set(sessionPlugins
+    .filter((item) => typeof item === 'string' || item.enabled !== false)
+    .map((item) => (typeof item === 'string' ? item : item.name))), [sessionPlugins]);
+  const { issues, state: validateState, validateNow } = useFlowValidation(definition, { kinds: KIND_VALUES[kinds], platformId, plugins: sessionPlugins });
   const analysis = useMemo(() => analyzeFlow(nodes, edges, types), [nodes, edges, types]);
   const readings = useMemo(() => new Map(edges.map((edge) => [edge.id, edgeReading(edge, nodes, edges, types, defaults, pluginDefaults, KIND_VALUES[kinds])])), [edges, nodes, types, defaults, pluginDefaults, kinds]);
   const edgeTypes = useMemo(() => new Map(edges.map((edge) => [edge.id, outputType(edge.source, edge.sourceHandle ?? '', nodes, edges, types)])), [edges, nodes, types]);
@@ -446,7 +451,8 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
         // 模型由各 WF 节点决定, 命名配置顶层不保存模型
         model_name: '',
         params: { ...(base?.params ?? {}), flow },
-        plugins: [],
+        // 插件由插件页管理, 编辑器只原样带上
+        plugins: sessionPlugins,
       };
       if (isRunning && !creating) {
         const preview = await edictumApi.previewFullRuntimeChanges(name, payload);
@@ -455,7 +461,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
       }
       const result = creating
         ? await edictumApi.create(payload)
-        : await edictumApi.update(name, { params: payload.params, plugins: [] }, overwriteRevision ?? revision);
+        : await edictumApi.update(name, { params: payload.params }, overwriteRevision ?? revision);
       const config = result.config || await edictumApi.get(name);
       acceptEdictumConfig(name, config);
       setRevision(result.revision ?? config.revision);
@@ -486,7 +492,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
     } finally {
       setSaving(false);
     }
-  }, [acceptEdictumConfig, application, askConfirm, creating, isRunning, loaded.config, name, navigate, onCreated, revision, saving, search, types, validateNow]);
+  }, [acceptEdictumConfig, application, askConfirm, creating, isRunning, loaded.config, name, navigate, onCreated, revision, saving, search, sessionPlugins, types, validateNow]);
 
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -638,7 +644,8 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
               node={selectedNode} focusField={focusField} nodes={nodes} edges={edges} types={types} portLabel={portLabel}
               traceFocus={traceTarget ? traceFocus : null} onTrace={startTrace}
               issues={issues} validateState={validateState} defaults={defaults} pluginDefaults={pluginDefaults} analysis={analysis}
-              plugins={plugins} models={meta.models} kinds={KIND_VALUES[kinds]}
+              plugins={plugins} enabledPlugins={enabledPlugins} models={meta.models} kinds={KIND_VALUES[kinds]}
+              pluginsLink={loaded.config ? `/agents?edictum=${encodeURIComponent(name)}&plugins=1` : null}
               onEdgeLabel={setEdgeLabel} onEdgeDelete={deleteEdge} onPatch={patchNode} onConfig={setConfig} onReset={resetConfig}
               onDelete={deleteNode} onSelect={(id) => focusNode(id)} onFocusIssue={focusIssue} onPromote={promote}
             />

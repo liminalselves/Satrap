@@ -315,7 +315,8 @@ export function AgentEditor({
         <Section icon={<Info className="h-3.5 w-3.5" />} title="基本" description="名称、类型与平台会话所需的标识">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="配置名称" required hint={isEdictum ? '用于平台绑定与运行时创建' : '保存后作为会话类名称'}>
-              <Input value={draft.name} onChange={(event) => set('name', event.target.value)} placeholder={isEdictum ? '如: platform-assistant' : '如: qq-group-agent'} data-autofocus />
+              <Input value={draft.name} onChange={(event) => set('name', event.target.value)} placeholder={isEdictum ? '如: platform-assistant' : '如: qq-group-agent'}
+                data-autofocus={mode === 'create' || undefined} />
             </Field>
             {isEdictum ? (
               <Field label="Edictum 类型" required hint={typeDef?.description || '类型由后端注册表提供'}>
@@ -448,17 +449,19 @@ export function AgentEditor({
         )}
 
         {flow && (
-          <Section icon={<Workflow className="h-3.5 w-3.5" />} title="流程" description="节点、连线、WF 插件和预算在流程编辑器里配置">
+          <Section icon={<Workflow className="h-3.5 w-3.5" />} title="流程" description="节点、连线、WF 模型和预算在流程编辑器里配置">
             <p className="rounded-xl border border-line bg-glass px-3.5 py-3 text-[12.5px] text-fg-3">
               {mode === 'create'
-                ? '填好名称后点下方"下一步: 编辑流程", 选择模板或空白画布; 第一次保存流程时创建配置. 模型和插件在各个 WF 节点上选择'
-                : '流程的模型和插件都在各个 WF 节点上配置, 没有顶层模型和插件; 点下方"编辑流程"打开编辑器, 抽屉里未保存的修改会先保存'}
+                ? '填好名称后点下方"下一步: 编辑流程", 选择模板或空白画布; 第一次保存流程时创建配置. 模型在各个 WF 节点上选择, 插件在创建后从下方启用'
+                : '模型在各个 WF 节点上选择; 插件先在下方启用并配置参数, 再到流程编辑器里给 WF 勾选. 点下方"编辑流程"打开编辑器, 抽屉里未保存的修改会先保存'}
             </p>
           </Section>
         )}
 
-        {isEdictum && !flow && (
-          <Section icon={<Puzzle className="h-3.5 w-3.5" />} title="插件" description="插件配置属于当前命名会话, 保存后由运行时同步到活跃会话" inactive={mode === 'create'}>
+        {isEdictum && (
+          <Section icon={<Puzzle className="h-3.5 w-3.5" />} title="插件"
+            description={flow ? '在这里启用插件并配置参数, 流程里的 WF 只能选用已启用的插件' : '插件配置属于当前命名会话, 保存后由运行时同步到活跃会话'}
+            inactive={mode === 'create'}>
             {plugins.length === 0 ? (
               <div className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-[var(--glass-border-strong)] px-3.5 py-3">
                 <p className="text-[12.5px] text-fg-3">尚未配置插件. 可添加记忆、联网检索、MCP 桥接等能力.</p>

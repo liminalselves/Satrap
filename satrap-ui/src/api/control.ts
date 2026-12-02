@@ -657,6 +657,8 @@ export const controlApi = {
     flow: FlowDefinitionJSON;
     conversation_kinds?: Array<'group' | 'private'>;
     platform_id?: string;
+    /** 会话级插件配置; 提供时检查 WF 只用了已启用的插件, 省略则跳过这项检查 */
+    plugins?: EdictumSessionConfig['plugins'];
   }, signal?: AbortSignal): Promise<FlowValidateResult> => {
     const response = await controlClient.post<FlowValidateResult>('/config/edictum/flow/validate', data, { signal });
     return response.data;

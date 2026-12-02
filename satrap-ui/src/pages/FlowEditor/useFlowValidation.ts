@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { edictumApi } from '@/api/edictum';
-import type { FlowDefinitionJSON, FlowIssue, FlowValidateResult } from '@/api/types';
+import type { EdictumSessionConfig, FlowDefinitionJSON, FlowIssue, FlowValidateResult } from '@/api/types';
 import type { ValidateState } from './Inspector';
 import { createValidationScheduler, type ValidationScheduler } from './validationScheduler';
 
@@ -10,6 +10,8 @@ export interface ValidateOptions {
   kinds: Array<'group' | 'private'>;
   /** 可选的目标平台, 用于检查后台发送能力 */
   platformId: string;
+  /** 流程在插件页启用的插件, 用于检查 WF 只选用已启用的插件 */
+  plugins: EdictumSessionConfig['plugins'];
 }
 
 /**
@@ -23,7 +25,7 @@ export function useFlowValidation(definition: FlowDefinitionJSON | null, options
   const latest = useRef({ definition, options });
   latest.current = { definition, options };
   // 画布位置不影响检查结果, 拖动节点不触发请求
-  const key = definition ? JSON.stringify([{ ...definition, layout: undefined }, options.kinds, options.platformId]) : '';
+  const key = definition ? JSON.stringify([{ ...definition, layout: undefined }, options.kinds, options.platformId, options.plugins]) : '';
 
   const scheduler = useRef<ValidationScheduler<FlowValidateResult> | null>(null);
   if (scheduler.current === null) {
@@ -36,6 +38,7 @@ export function useFlowValidation(definition: FlowDefinitionJSON | null, options
           flow: flow ?? { nodes: [] },
           conversation_kinds: current.kinds,
           ...(current.platformId ? { platform_id: current.platformId } : {}),
+          plugins: current.plugins,
         }, signal);
       },
       onResult: (result) => { setIssues(result.issues); setState('ready'); },
