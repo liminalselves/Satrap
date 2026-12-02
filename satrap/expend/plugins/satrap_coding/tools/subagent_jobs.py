@@ -182,6 +182,16 @@ class SubagentJobs:
         self._closed = False
         self._store = store
 
+    def reserve_slot(self) -> None:
+        """为新批次腾出容量, 只回收已经结束的批次"""
+        if self._closed:
+            raise ValueError("会话的后台探索已关闭")
+        while len(self._jobs) >= _JOB_LIMIT:
+            expired = next((job for job in self._jobs.values() if self._finished(job)), None)
+            if expired is None:
+                raise ValueError("后台任务已达到会话上限, 请等待已有任务结束")
+            del self._jobs[expired.id]
+
     def start(
         self, tasks: list[str], agents: list[_AsyncCodingSubAgent], max_turns: int, timeout_seconds: int,
     ) -> dict[str, object]:
@@ -196,11 +206,6 @@ class SubagentJobs:
         """
         if self._closed:
             raise ValueError("会话的后台探索已关闭")
-        if len(self._jobs) >= _JOB_LIMIT:
-            expired = next((job for job in self._jobs.values() if self._finished(job)), None)
-            if expired is None:
-                raise ValueError("后台任务已达到会话上限, 请等待已有任务结束")
-            del self._jobs[expired.id]
         persistence = agents[0].persistence
         job_id = persistence[1]["dispatch"] if persistence is not None else uuid4().hex
         if job_id in self._jobs:
@@ -210,6 +215,7 @@ class SubagentJobs:
             saved = self._store.get("subagent", owner, job_id)
             if saved is not None:
                 return saved
+        self.reserve_slot()
         items = [_JobItem(index, task, agent) for index, (task, agent) in enumerate(zip(tasks, agents, strict=True), 1)]
         for item in items:
             if item.agent.persistence is not None:

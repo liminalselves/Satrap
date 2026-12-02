@@ -59,6 +59,7 @@ class DurableSubagents:
 
     def register(
         self, request: _SubagentRequest, agents: list[_Agent], system_prompt: str, *, background: bool = False,
+        before_create: Callable[[], None] | None = None,
     ) -> None:
         """
         固定每个子代理的持久身份和原始权限范围
@@ -68,12 +69,14 @@ class DurableSubagents:
         - agents: 按输入顺序创建的子代理
         - system_prompt: 用户传入的可选补充角色指令
         - background: 是否使用异步后台只读边界
+        - before_create: 新委派登记前的调度容量检查
         """
         options = {"role": request.role, "tools": sorted(agents[0].tools_manager.tools),
                    "system_prompt": system_prompt, "max_turns": request.max_turns,
                    "timeout_seconds": request.timeout_seconds, "background": background,
                    "model": getattr(self.session.llm, "model", None)}
-        _, rows = self.store.register(request.tasks, options, self._workspace(), current_worktree_id())
+        _, rows = self.store.register(request.tasks, options, self._workspace(), current_worktree_id(),
+                                      before_create=before_create)
         for agent, row in zip(agents, rows, strict=True):
             agent.bind_persistence(self.store, {**row, "run_id": row["initial_run_id"]})
 

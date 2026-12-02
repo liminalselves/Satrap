@@ -88,16 +88,28 @@ class BackgroundJobStore:
                 durable = row["kind"] == "subagent" and any(
                     "agent_id" in result for result in snapshot.get("results", []))
                 for result in snapshot.get("results", []):
-                    if result["status"] in _ACTIVE:
-                        run = db.execute("""SELECT status,result FROM agent_runs
-                            WHERE id=? AND scope=?""",
-                            (result.get("run_id"), f"{self._subagent_scope}_coding_sub_{result.get('agent_id')}")).fetchone() if durable else None
-                        if run is not None and run["status"] == "completed":
-                            result.update(status="completed", summary=run["result"] or "")
-                        elif run is not None and run["status"] in {"failed", "needs_attention", "cancelled"}:
-                            result.update(status=run["status"], error=message)
-                        else:
-                            result.update(status="interrupted", error=message)
+                    run = None
+                    if durable and "agent_id" in result:
+                        run = db.execute("""
+                            SELECT a.run_id, a.state, r.status, r.result FROM coding_subagents a
+                            LEFT JOIN agent_runs r ON r.id=a.run_id AND r.scope=?
+                            WHERE a.scope=? AND a.dispatch=? AND a.id=?""",
+                            (f"{self._subagent_scope}_coding_sub_{result['agent_id']}", self._subagent_scope,
+                             row["id"], result["agent_id"])).fetchone()
+                    if result["status"] not in _ACTIVE and (run is None or run["run_id"] == result.get("run_id")):
+                        continue
+                    if run is not None:
+                        result["run_id"] = run["run_id"]
+                    result.pop("summary", None)
+                    result.pop("error", None)
+                    if run is not None and run["status"] == "completed":
+                        result.update(status="completed", summary=run["result"] or "")
+                    elif run is not None and run["state"] in {"timed_out", "cancelled"}:
+                        result.update(status=run["state"], error=message)
+                    elif run is not None and run["status"] in {"failed", "needs_attention", "cancelled"}:
+                        result.update(status=run["status"], error=message)
+                    else:
+                        result.update(status="interrupted", error=message)
                 if durable:
                     states = {result["status"] for result in snapshot["results"]}
                     status = next(iter(states)) if len(states) == 1 else "partial"

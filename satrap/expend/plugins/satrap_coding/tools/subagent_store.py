@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from sqlite3 import Connection
 from time import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 import asyncio
 import json, re, weakref
@@ -96,6 +96,7 @@ class SubagentStore:
 
     def register(
         self, tasks: list[str], options: dict[str, Any], workspace: Path, worktree_id: str | None,
+        *, before_create: Callable[[], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """
         一次事务登记整批子会话, 父工具步骤重放时返回原标识
@@ -105,6 +106,7 @@ class SubagentStore:
         - options: 冻结的角色, 提示, 工具和执行选项
         - workspace: 委派使用的规范工作区
         - worktree_id: 宿主当前绑定的工作树标识
+        - before_create: 仅新委派在写入前检查调度容量
 
         返回:
         - 委派标识及各项初始执行记录
@@ -122,6 +124,8 @@ class SubagentStore:
             ]:
                 raise SubagentControlError("configuration_changed", "原委派的参数或工作区已改变")
             if not rows:
+                if before_create is not None:
+                    before_create()
                 for position, task in enumerate(tasks, 1):
                     run_id = uuid4().hex
                     db.execute("""INSERT INTO coding_subagents VALUES

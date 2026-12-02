@@ -289,6 +289,8 @@ def execute(
                     return run["result"] or ""
                 if run["status"] == "cancelled":
                     raise RunConflictError("已取消任务不能恢复")
+                if reserved_run_id is not None and run["status"] == "running":
+                    store.update(run_id, status="interrupted")   # 已取得独占执行权, 先结算旧执行者留下的运行状态
                 if run["context_fingerprint"] != store.history_signature():
                     raise RunConflictError("会话历史已修改, 请创建新任务或分支")
                 if run["config_fingerprint"] != config:

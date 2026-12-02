@@ -13,6 +13,7 @@ import sys
 import pytest
 
 from satrap.core.APICall.LLMCall import AsyncLLM
+from satrap.core.framework.Base.execution.inbox import TurnInputStore
 from satrap.core.framework.Base.execution.store import RunStore
 from satrap.core.storage.database import delete_session_domain_rows, restore_session_domain, snapshot_session_domain
 from satrap.core.type.plugin.compatibility import PluginEnvironment
@@ -125,7 +126,7 @@ class _ProbeModel(AsyncLLM):
 
 async def _worker(root: Path, scenario: str, phase: str) -> None:
     """在单独进程内执行一次提交、重启查询或接续"""
-    hold = asyncio.Event() if scenario == "queued-message" and phase == "first" else None
+    hold = asyncio.Event() if scenario in {"queued-message", "successor"} and phase == "first" else None
     model = _ProbeModel(crash_after_tool=scenario == "checkpoint" and phase == "first", hold_message=hold)
     session = AsyncSimpleSession(_SESSION, model, db_path=str(root / "session.db"), recoverable=True,
                                  plugin_environment=PluginEnvironment(session_type="chat"))
@@ -157,12 +158,28 @@ async def _worker(root: Path, scenario: str, phase: str) -> None:
         await session.run("父轮委派测试")
         raise AssertionError("父工具检查点未触发进程退出")
     if hold is not None:
-        started = await manager.execute_tool("subagent", {"task": "检查补充消息", "background": True})
+        release = asyncio.Event()
+        if scenario == "successor":
+            async def answer(messages, **options):
+                if any("只有一份的补充消息" in str(msg.get("content")) for msg in messages):
+                    os._exit(79)   # 已开始处理后继轮次, 尚未提交回答
+                if any(msg["role"] == "tool" for msg in messages):
+                    hold.set()
+                    await release.wait()
+                    return LLMCallResponse(type="answer", content="第一轮已完成")
+                return LLMCallResponse(type="tools_call", content="", tool_calls=[
+                    {"name": "list_dir", "id": "list", "arguments": {}}])
+            model.call = answer
+        started = await manager.execute_tool("subagent", {"task": "检查补充消息", "background": True, "max_turns": 1})
         await asyncio.wait_for(hold.wait(), 5)
         message = await manager.execute_tool("subagent_control", {"operation": "message", "job_id": started["job_id"],
                                                                   "instructions": "只有一份的补充消息"})
         assert message["message"]["status"] == "queued", message
         receipt.write_text(json.dumps({"job_id": started["job_id"], **message["message"]}), encoding="utf-8")
+        if scenario == "successor":
+            release.set()
+            await manager.execute_tool("subagent_control", {"operation": "wait", "job_id": started["job_id"]})
+            raise AssertionError("后继轮次未触发进程退出")
         os._exit(79)
     if phase == "first":
         original = RunStore.commit_messages
@@ -201,6 +218,12 @@ async def _worker(root: Path, scenario: str, phase: str) -> None:
         assert (root / "effects.txt").read_text(encoding="utf-8").count("effect") == 2
     elif scenario == "checkpoint":
         assert agent["status"] == "interrupted", agent
+        model.model = "changed-model"
+        conflict = await manager.execute_tool("subagent_control", {"operation": "resume", **identity})
+        assert conflict["error_type"] == "configuration_changed", conflict
+        model.model = _ProbeModel.model
+        status = await manager.execute_tool("subagent_control", {"operation": "status", **identity})
+        assert status["status"] == "interrupted", status
         requests = [{"operation": "resume", **identity}] * 2
         completed = await asyncio.gather(*(manager.execute_tool("subagent_control", request) for request in requests))
         assert any(result["status"] == "completed" and result["run_id"] == identity["run_id"] for result in completed)
@@ -212,9 +235,15 @@ async def _worker(root: Path, scenario: str, phase: str) -> None:
         assert (root / "effects.txt").read_text(encoding="utf-8").count("effect") == 1
         current = await manager.execute_tool("subagent_control", {"operation": "list", "scope": "agents"})
         assert [item["agent_id"] for item in current["agents"]] == [agent["agent_id"]]
-    elif scenario == "queued-message":
+    elif scenario in {"queued-message", "successor"}:
         old = json.loads(receipt.read_text(encoding="utf-8"))
         assert agent["status"] == "interrupted", agent
+        if scenario == "successor":
+            job = await manager.execute_tool("subagent_control", {"operation": "status", "job_id": old["job_id"]})
+            assert job["status"] == "interrupted" and job["results"][0]["run_id"] == agent["run_id"], job
+            notice = TurnInputStore(store_for_session(session)).next_background()
+            assert notice is not None and json.loads(notice.text)["status"] == "interrupted"
+            assert "第一轮已完成" not in notice.text
         resumed = await manager.execute_tool("subagent_control", {"operation": "resume", **identity})
         assert resumed["job_id"] == old["job_id"], resumed
         done = await manager.execute_tool("subagent_control", {"operation": "wait", "job_id": old["job_id"]})
@@ -236,7 +265,7 @@ async def _worker(root: Path, scenario: str, phase: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scenario", ["followup", "manual", "checkpoint", "background", "queued-message", "parent-replay"])
+@pytest.mark.parametrize("scenario", ["followup", "manual", "checkpoint", "background", "queued-message", "successor", "parent-replay"])
 def test_subagent_recovery_across_processes(tmp_path: Path, scenario: str):
     """从全新进程接续子会话并验证副作用边界与会话归档"""
     script = "import asyncio,runpy,sys; from pathlib import Path; worker=runpy.run_path(sys.argv[1])['_worker']; asyncio.run(worker(Path(sys.argv[2]),sys.argv[3],sys.argv[4]))"

@@ -786,6 +786,65 @@ async def _async_tools(session: AsyncSimpleSession) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_subagent_model_timeout_persists(tmp_path, monkeypatch, asynchronous):
+    """模型连接超时在工具返回值和持久状态中保持一致"""
+    from satrap.core.type.model import LLMErrorInfo
+
+    timeout = LLMCallResponse(type="error", content="", error_info=LLMErrorInfo("network_timeout", "模型连接超时"))
+    if asynchronous:
+        session = await _make_async_session(tmp_path)
+        monkeypatch.setattr(session.llm, "call", AsyncMock(return_value=timeout))
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        monkeypatch.setattr(session.llm, "call", Mock(return_value=timeout))
+    execute = session.tools_manager.execute_tool
+    result = execute("subagent", {"task": "检查模型超时", "role": "explore"})
+    result = await result if asynchronous else result
+    assert result["status"] == "timed_out" and result["error"] == "子任务执行超时"
+    status = execute("subagent_control", {"operation": "status", "agent_id": result["agent_id"]})
+    status = await status if asynchronous else status
+    assert status["run_id"] == result["run_id"] and status["status"] == "timed_out"
+
+
+@pytest.mark.asyncio
+async def test_background_capacity_rejection_keeps_agent_directory_consistent(tmp_path, monkeypatch):
+    """批次占满时允许重放已有委派, 拒绝的新委派不留下排队记录"""
+    import asyncio
+
+    from satrap.core.call_context import bind_tool_workflow
+    from satrap.expend.plugins.satrap_coding.tools import subagent_jobs
+
+    monkeypatch.setattr(subagent_jobs, "_JOB_LIMIT", 1)
+    session = await _make_async_session(tmp_path)
+    release = asyncio.Event()
+
+    async def answer(*args, **kwargs):
+        await release.wait()
+        return LLMCallResponse(type="answer", content="完成")
+
+    monkeypatch.setattr(session.llm, "call", answer)
+    execute = session.tools_manager.execute_tool
+    request = {"task": "已有批次", "background": True}
+    with bind_tool_workflow(session, task_id="parent", step_key="tool:0:0"):
+        first = await execute("subagent", request)
+        replay = await execute("subagent", request)
+        assert replay["job_id"] == first["job_id"]
+    try:
+        rejected = await execute("subagent", {"task": "新批次", "background": True})
+        assert not rejected["ok"] and "会话上限" in rejected["error"]
+        listed = await execute("subagent_control", {"operation": "list", "scope": "agents"})
+        assert [agent["agent_id"] for agent in listed["agents"]] == [first["results"][0]["agent_id"]]
+    finally:
+        release.set()
+        await execute("subagent_control", {"operation": "wait", "job_id": first["job_id"]})
+    admitted = await execute("subagent", {"task": "新批次", "background": True})
+    done = await execute("subagent_control", {"operation": "wait", "job_id": admitted["job_id"]})
+    assert done["status"] == "completed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_grep_files_pages_visible_matches_and_honors_nested_ignores(
     tmp_path: Path, workspace: Path, asynchronous: bool,

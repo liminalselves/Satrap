@@ -289,7 +289,8 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
                       for _ in request.tasks]
             if self._durable is not None:
                 async with self._durable.store.async_lock:
-                    self._durable.register(request, list(agents), system_prompt, background=background)
+                    self._durable.register(request, list(agents), system_prompt, background=background,
+                                           before_create=self._jobs.reserve_slot if background else None)
                     if background and request.timeout_seconds is not None:
                         return self._jobs.start(request.tasks, agents, request.max_turns, request.timeout_seconds)
             if background and request.timeout_seconds is not None:

@@ -165,6 +165,11 @@ class _SubAgentToolCore(_ToolBase):
         return tool_error(self.get_tool_name(), str(error), "invalid_arguments")
 
 
+def _is_timeout(error: Exception) -> bool:
+    """统一识别执行时限和模型请求超时"""
+    return isinstance(error, TimeoutError) or isinstance(error, ModelCallError) and error.info.code == "network_timeout"
+
+
 def _explore_error(index: int, task: str, context_id: str, error: Exception) -> _ExploreResult:
     """
     将单项探索失败转换为可汇总结果
@@ -178,7 +183,7 @@ def _explore_error(index: int, task: str, context_id: str, error: Exception) -> 
     返回:
     - 带任务序号和安全错误说明的失败结果
     """
-    if isinstance(error, TimeoutError) or (isinstance(error, ModelCallError) and error.info.code == "network_timeout"):
+    if _is_timeout(error):
         logger.warning(f"[编程子代理] 探索任务超时, context_id={context_id}, index={index}")
         return {"index": index, "task": task, "status": "timed_out", "error": "子任务执行超时"}
     stack = "".join(traceback.format_tb(error.__traceback__))
@@ -301,7 +306,7 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         _, row = self.persistence
         return fingerprint([row["options"], row["workspace"], row["worktree_id"]])
 
-    def record_failure(self, error: Exception, *, expired: bool = False) -> None:
+    def record_failure(self, error: Exception) -> None:
         """记录时限等引擎外状态, 执行冲突交由控制入口读取活动状态"""
         assert self.persistence is not None
         store, row = self.persistence
@@ -311,7 +316,7 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
                 raise SubagentControlError("configuration_changed", message) from error
             if "正在执行" in message or "其他进程" in message:
                 return
-        if expired:
+        if _is_timeout(error):
             store.finish(row, "timed_out")
         elif not isinstance(error, SubagentControlError):
             store.finish(row, "failed")
@@ -378,7 +383,7 @@ class _CodingSubAgent(_SubAgentCore[LLM, ToolsManager]):
         except SubagentControlError:
             raise
         except Exception as error:
-            self.record_failure(error, expired=isinstance(error, TimeoutError))
+            self.record_failure(error)
             return self.persistent_result(index, task, error)
         next_run = store.continue_pending(row)
         if next_run is not None:
@@ -456,7 +461,7 @@ class _AsyncCodingSubAgent(_SubAgentCore[AsyncLLM, AsyncToolsManager]):
             raise
         except Exception as error:
             async with store.async_lock:
-                self.record_failure(error, expired=isinstance(error, TimeoutError))
+                self.record_failure(error)
                 return self.persistent_result(index, task, error)
         async with store.async_lock:
             next_run = store.continue_pending(row)
