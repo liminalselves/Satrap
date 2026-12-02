@@ -1016,7 +1016,14 @@ class ChatHTTPServer(MiniHTTPServer):
             run_id = str(payload.get("run_id") or "").strip()
             if not conv or not run_id:
                 return 400, {"error": "缺少 conversation 或 run_id 参数"}
-            result = await svc.manage_run(conv, run_id, str(payload.get("action") or ""), str(payload.get("step_id") or ""))
+            agent_id = payload.get("agent_id", "")
+            if not isinstance(agent_id, str):
+                return 400, {"ok": False, "error": "agent_id 必须是文本"}
+            if agent_id:
+                result = await svc.manage_run(conv, run_id, str(payload.get("action") or ""),
+                                              str(payload.get("step_id") or ""), agent_id=agent_id)
+            else:
+                result = await svc.manage_run(conv, run_id, str(payload.get("action") or ""), str(payload.get("step_id") or ""))
             return (200 if result.get("ok") else 409), result
 
         if method == "POST" and clean == "/api/chat/retry":

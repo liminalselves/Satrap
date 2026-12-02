@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 BACKGROUND_RESULT_PREFIX = "[后台任务结果 · 仅供参考]\n"
 BACKGROUND_TURN_PROMPT = BACKGROUND_RESULT_PREFIX + "处理本轮收到的后台任务结果。"
 
-_Kind = Literal["user_steer", "subagent_result", "shell_result"]
+_Kind = Literal["user_steer", "subagent_steer", "subagent_result", "shell_result"]
 
 INBOX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_turn_inputs (
@@ -64,7 +64,11 @@ class TurnInput:
 
     def model_message(self) -> dict[str, str]:
         """按模型消息格式渲染, 后台结果使用可审计的固定前缀"""
-        text = self.text if self.kind == "user_steer" else BACKGROUND_RESULT_PREFIX + self.text
+        text = self.text
+        if self.kind == "subagent_steer":
+            text = "[父代理补充指令]\n" + text
+        elif self.kind != "user_steer":
+            text = BACKGROUND_RESULT_PREFIX + text
         return {"role": "user", "content": text}
 
     def public(self) -> dict[str, object]:

@@ -40,6 +40,8 @@ class ExecutionOptions(TypedDict, total=False):
 
     user_input: str | None
     run_id: str | None
+    reserved_run_id: str | None
+    """宿主预留标识, 已存在时按同一任务恢复"""
     stream: bool
     callback: bool
     thinking: str
@@ -93,6 +95,8 @@ class InvokeTool:
     messages: list[dict[str, Any]]
     task_id: str
     """本轮工具归属的执行 ID, 可恢复执行沿用持久化任务 ID"""
+    step_key: str | None
+    """可恢复执行的步骤键, 供有持久化幂等入口的工具使用"""
     collected_results: list[str] = field(default_factory=list[str])
     """工具显式等待并返回的后台结果通知, 与步骤结果同时保存"""
 
@@ -189,6 +193,7 @@ def restore_prepared(metadata: dict[str, Any]) -> PreparedModelContext:
 
 def execute(
     wf: Workflow, *, user_input: str | None = "", run_id: str | None = None,
+    reserved_run_id: str | None = None,
     stream: bool = False, callback: bool = True, thinking: str = "default",
     img_urls: list[str] | None = None, max_iterations: int = 10,
     video_urls: list[str] | None = None,
@@ -204,6 +209,7 @@ def execute(
     - wf: 提供模型, 上下文和工具的工作流
     - user_input: 本轮用户输入, 默认空字符串; None 用于已有用户消息的兼容调用
     - run_id: 待恢复任务 ID, 默认 None 表示新任务
+    - reserved_run_id: 宿主预留的新任务或恢复标识, 不与 run_id 同时使用
     - stream: 是否使用流式模型调用, 默认 False
     - callback: 是否回传模型内容, 默认 True
     - thinking: 模型思考强度, 默认 default 不发送思考参数
@@ -221,6 +227,8 @@ def execute(
     """
     if run_id is not None and not recoverable:
         raise ValueError("普通执行不能恢复任务")
+    if reserved_run_id is not None and (not recoverable or run_id is not None):
+        raise ValueError("预留任务标识只用于可恢复执行, 不可同时指定恢复标识")
     if initial_response is not None and recoverable:
         raise ValueError("已有模型响应不能作为可恢复任务的起点")
     if take_followups is not None and recoverable:
@@ -229,6 +237,11 @@ def execute(
     store = RunStore(wf.ctx.db_path, wf.ctx.conversation_id) if recoverable else None
     # Step.1 获取执行权并准备新任务或恢复输入
     with store.claim() if store is not None else nullcontext():
+        if store is not None and reserved_run_id is not None:
+            with store.connect() as db:
+                if db.execute("SELECT 1 FROM agent_runs WHERE scope=? AND id=?",
+                              (store.scope, reserved_run_id)).fetchone():
+                    run_id, resuming = reserved_run_id, True
         payload: dict[str, Any] = {
             "user_input": user_input, "stream": stream, "thinking": thinking,
             "img_urls": img_urls, "max_iterations": max_iterations,
@@ -258,7 +271,7 @@ def execute(
             config = configuration(wf)
             payload["context_start"] = len(wf.ctx.get_context())
             if run_id is None:
-                run_id = store.create(payload, store.history_signature(), config)
+                run_id = store.create(payload, store.history_signature(), config, run_id=reserved_run_id)
             else:
                 run = store.get(run_id)
                 if run["status"] == "completed":
@@ -366,9 +379,11 @@ def execute(
                             tool = wf.tools_manager.tools.get(step.call.get("name", ""))
                             policy = getattr(tool, "recovery_policy", "manual")
                             store.start_step(run_id, step.key, "tool", step.call, policy)
+                        elif saved["recovery_policy"] == "approved_retry":
+                            store.consume_retry(run_id, step.key)
                         elif saved["recovery_policy"] != "retry":
                             raise RunNeedsAttention(f"工具步骤 {step.key} 的执行结果未知, 请确认是否重试")
-                    action = InvokeTool(step.call, step.messages, task_id)
+                    action = InvokeTool(step.call, step.messages, task_id, step.key if store is not None else None)
                     value = yield action
                     if store is not None and run_id is not None:
                         store.finish_step(run_id, step.key, value, collected=action.collected_results)
@@ -410,31 +425,38 @@ def _request_kwargs(request: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in request.items() if key not in {"messages", "_prepared"} and (key != "thinking" or value != "default")}
 
 
-async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[ExecutionOptions]) -> str:
+async def _run_async_scoped(
+    wf: AsyncModelWorkflowFramework, *, storage_lock: asyncio.Lock | None = None,
+    **kwargs: Unpack[ExecutionOptions],
+) -> str:
     """
     原生异步执行共用 Agent 指令
 
     参数:
     - wf: 已完成初始化的异步工作流
+    - storage_lock: 并发子工作流共用的存储边界, 模型及工具调用期间不持有
     - kwargs: execute 的可选参数, recoverable 默认 True, 普通入口须显式传入 False
 
     返回:
     - 最终模型回答, 执行失败或取消时抛出异常
     """
     driver = execute(wf, **kwargs)
+    storage = storage_lock if storage_lock is not None else nullcontext()
     try:
-        action = next(driver)
+        async with storage:
+            action = next(driver)
         while True:
             if isinstance(action, FreezeInput):
                 value = await asyncio.to_thread(user_media_content, action.text, action.images, action.videos, wf.llm)
             elif isinstance(action, Prepare):
-                value = await wf.ctx.prepare_model_context(llm=wf.llm, pending_messages=action.step.messages,
-                                                           tools=action.tools, img_urls=action.images, request_blocks=action.request_blocks, system_suffix=action.system_suffix)
+                async with storage:
+                    value = await wf.ctx.prepare_model_context(llm=wf.llm, pending_messages=action.step.messages,
+                                                               tools=action.tools, img_urls=action.images, request_blocks=action.request_blocks, system_suffix=action.system_suffix)
                 from satrap.core.log.debug.hooks import record_debug
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
             elif isinstance(action, InvokeTool):
-                with bind_tool_workflow(wf, action.messages, task_id=action.task_id), capture_job_result_collection(action.collected_results):
+                with bind_tool_workflow(wf, action.messages, task_id=action.task_id, step_key=action.step_key), capture_job_result_collection(action.collected_results):
                     tool_message, tool_result = await wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, await asyncio.to_thread(freeze_tool_result, tool_result, wf.llm))
             elif isinstance(action, Commit):
@@ -442,12 +464,14 @@ async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[Ex
             elif isinstance(action, ReplaceHistory):
                 value = await wf.ctx.replace_messages(action.messages)
             elif isinstance(action, Reload):
-                value = await wf.ctx.load_context()
-                if action.checkpoint:
-                    await wf.ctx._maybe_auto_checkpoint()
+                async with storage:
+                    value = await wf.ctx.load_context()
+                    if action.checkpoint:
+                        await wf.ctx._maybe_auto_checkpoint()
             elif isinstance(action, RecordUsage):
                 wf._record_context_request(action.prepared, action.usage)
-                value = await wf.ctx.record_model_usage(action.prepared, action.usage)
+                async with storage:
+                    value = await wf.ctx.record_model_usage(action.prepared, action.usage)
             elif isinstance(action, InvokeModel):
                 value = None
                 request = {**action.request, "messages": await asyncio.to_thread(project_messages, action.request.get("messages", []), True, wf.llm)}
@@ -477,14 +501,16 @@ async def _run_async_scoped(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[Ex
                         await wf._content_callback(value.content)
             else:
                 raise RuntimeError("未知执行指令")
-            action = driver.send(value)
+            async with storage:
+                action = driver.send(value)
     except StopIteration as ended:
         return ended.value
     except BaseException as exc:
-        try:
-            driver.throw(exc)
-        finally:
-            driver.close()
+        async with storage:
+            try:
+                driver.throw(exc)
+            finally:
+                driver.close()
         raise
 
 
@@ -517,7 +543,7 @@ def _run_sync_scoped(
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
             elif isinstance(action, InvokeTool):
-                with bind_tool_workflow(wf, action.messages, task_id=action.task_id):
+                with bind_tool_workflow(wf, action.messages, task_id=action.task_id, step_key=action.step_key):
                     tool_message, tool_result = wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, freeze_tool_result(tool_result, wf.llm))
             elif isinstance(action, Commit):
@@ -571,12 +597,14 @@ def _run_sync_scoped(
         raise
 
 
-async def run_async(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[ExecutionOptions]) -> str:
+async def run_async(wf: AsyncModelWorkflowFramework, *, storage_lock: asyncio.Lock | None = None,
+                    **kwargs: Unpack[ExecutionOptions]) -> str:
     """
     在工作流媒体与取消作用域中执行异步任务
 
     参数:
     - wf: 实际异步工作流
+    - storage_lock: 共享数据库的子工作流用于协调异步上下文读写, 默认沿用普通入口
     - kwargs: 执行参数
 
     返回:
@@ -585,7 +613,7 @@ async def run_async(wf: AsyncModelWorkflowFramework, **kwargs: Unpack[ExecutionO
     from satrap.core.utils.media_store import media_scope
     from satrap.core.utils.media_frames import cancellable_media
     with media_scope(wf.ctx.db_path, wf.ctx.conversation_id), cancellable_media():
-        return await _run_async_scoped(wf, **kwargs)
+        return await _run_async_scoped(wf, storage_lock=storage_lock, **kwargs)
 
 
 def run_sync(wf: ModelWorkflowFramework, *, deadline: float | None = None, **kwargs: Unpack[ExecutionOptions]) -> str:

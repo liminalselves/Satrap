@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import threading
 import hashlib
 from pathlib import Path
@@ -67,19 +67,22 @@ def fingerprint(value: Any) -> str:
 class RunStore:
     """与会话使用同一 SQLite 文件, 每个实例绑定单一工作流作用域"""
 
-    def __init__(self, database: str | Path, scope: str):
+    def __init__(self, database: str | Path, scope: str, *, initialized: bool = False):
         """
         初始化指定会话的执行记录存储
 
         参数:
         - database: SQLite 文件路径, 不允许使用内存数据库
         - scope: 会话标识, 用于隔离执行记录和获取执行锁
+        - initialized: 调用方已确认同一数据库的执行表存在时跳过重复建表
         """
         if str(database) == ":memory:":
             raise ValueError("可恢复任务必须使用文件数据库")
         self.database = Path(database).resolve()
         self.scope = scope
         self._connection: sqlite3.Connection | None = None
+        if initialized:
+            return
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript("""
@@ -134,7 +137,11 @@ class RunStore:
         if not local.acquire(blocking=False):
             raise RunConflictError("此会话已有任务正在执行")
         try:
-            with FileLock(self.database.parent / "locks" / f"run-{key}.lock", timeout=0):
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(FileLock(self.database.parent / "locks" / f"run-{key}.lock", timeout=0))
+                except TimeoutError as exc:
+                    raise RunConflictError("此会话由其他进程执行中") from exc
                 self._connection = sqlite3.connect(self.database, timeout=10)
                 self._connection.row_factory = sqlite3.Row
                 try:
@@ -142,12 +149,10 @@ class RunStore:
                 finally:
                     self._connection.close()
                     self._connection = None
-        except TimeoutError as exc:
-            raise RunConflictError("此会话由其他进程执行中") from exc
         finally:
             local.release()
 
-    def create(self, payload: dict[str, Any], context: str, config: str) -> str:
+    def create(self, payload: dict[str, Any], context: str, config: str, *, run_id: str | None = None) -> str:
         """
         保存任务输入和执行参数, 调用方须持有作用域执行权
 
@@ -155,11 +160,12 @@ class RunStore:
         - payload: 用户输入及本轮执行参数
         - context: 开始执行时的持久化历史指纹
         - config: 模型和工具配置指纹
+        - run_id: 调度器已持久化预留的任务 ID, 省略时生成新 ID
 
         返回:
         - 新任务 ID
         """
-        run_id = uuid4().hex
+        run_id = run_id or uuid4().hex
         now = time.time()
         with self.connect() as db:
             db.execute(
@@ -435,25 +441,37 @@ class RunStore:
                     AND step_key IS NULL AND kind IN ('subagent_result', 'shell_result')
                 """, [(self.scope, input_id) for input_id in collected])
 
-    def authorize_retry(self, run_id: str, key: str) -> None:
+    def authorize_retry(self, run_id: str, key: str, *, interrupted: bool = False) -> None:
         """
         显式授权未知结果步骤的重试, 不清除执行记录
 
         参数:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
+        - interrupted: 宿主已确认执行者退出时, 允许批准进程中断留下的未知步骤
         """
         with self.claim():
             run = self.get(run_id)
-            if run["status"] != "needs_attention":
+            if run["status"] != "needs_attention" and not (interrupted and run["status"] in {"running", "interrupted", "failed"}):
                 raise RunConflictError("仅等待人工处理的任务允许授权重试")
             with self.connect() as db:
                 cursor = db.execute(
-                    "UPDATE agent_steps SET recovery_policy='retry' WHERE run_id=? AND step_key=? AND status='running' AND kind='tool'",
+                    """UPDATE agent_steps SET recovery_policy='approved_retry' WHERE run_id=? AND step_key=?
+                    AND status='running' AND kind='tool' AND recovery_policy='manual'""",
                     (run_id, key),
                 )
                 if cursor.rowcount != 1:
                     raise RunConflictError("没有等待确认的工具步骤")
+                db.execute("UPDATE agent_runs SET status='interrupted' WHERE id=? AND scope=?", (run_id, self.scope))
+
+    def consume_retry(self, run_id: str, key: str) -> None:
+        """工具执行前消耗一次人工重试确认, 下一次失联需重新确认"""
+        with self.connect() as db:
+            cursor = db.execute("""UPDATE agent_steps SET recovery_policy='manual' WHERE run_id=? AND step_key=?
+                AND status='running' AND recovery_policy='approved_retry'
+                AND run_id IN (SELECT id FROM agent_runs WHERE scope=?)""", (run_id, key, self.scope))
+            if cursor.rowcount != 1:
+                raise RunConflictError("工具步骤没有可用的重试确认")
 
     def abort(self, run_id: str) -> None:
         """

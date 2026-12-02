@@ -2807,8 +2807,21 @@ class ChatService:
         return {"ok": True, **store_for_session(conv.session).summaries(limit, cursor, unfinished)}
 
     @_exclusive_conversation_operation
-    async def manage_run(self, conversation_id: str, run_id: str, action: str, step_id: str = "") -> dict[str, Any]:
-        """恢复和取消均复用现有会话占用及插件互斥"""
+    async def manage_run(self, conversation_id: str, run_id: str, action: str, step_id: str = "",
+                         agent_id: str = "") -> dict[str, Any]:
+        """
+        使用宿主会话和插件互斥执行任务管理
+
+        参数:
+        - conversation_id: 当前 Chat 会话标识
+        - run_id: 要操作的执行轮次
+        - action: 恢复、取消或确认未知步骤重试
+        - step_id: 人工确认针对的稳定步骤键, 其他操作省略
+        - agent_id: 指定所属子会话, 空字符串操作主会话执行
+
+        返回:
+        - 任务操作结果或可展示的错误
+        """
 
         conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
         if conv is None:
@@ -2818,6 +2831,8 @@ class ChatService:
         async with conv.plugin_lock:
             try:
                 await conv.session.initialize()
+                if agent_id:
+                    return await self._manage_subagent_run(conv, agent_id, run_id, action, step_id)
                 inbox = self._turn_input_store(conversation_id)
                 store = inbox.store
                 conv.wake_pending = inbox.has_background()   # 重启后从持久队列恢复待投递状态
@@ -2873,6 +2888,43 @@ class ChatService:
                 return {"ok": True, **turn}
             except (ValueError, RuntimeError, KeyError) as exc:
                 return {"ok": False, "error": str(exc)}
+
+    async def _manage_subagent_run(
+        self, conv: _Conversation, agent_id: str, run_id: str, action: str, step_id: str,
+    ) -> dict[str, Any]:
+        """在原工作树中授权或恢复用户指定的子代理执行"""
+        from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import AsyncSubagentControlTool
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        await self._refresh_session_plugins(conv)
+        manager = conv.session.tools_manager
+        tool = manager.tools.get("subagent_control")
+        guard = manager.effectiveness_guard
+        if (not isinstance(tool, AsyncSubagentControlTool) or not tool.is_enabled()
+                or guard is not None and not guard("subagent_control")):
+            return {"ok": False, "code": "context_unavailable", "error": "子代理控制工具当前未启用"}
+        try:
+            row, _ = tool.host_target(agent_id, run_id)
+            with ExitStack() as stack:
+                if row["worktree_id"] is not None:
+                    try:
+                        worktrees, source = self._worktree_store(conv)
+                        _, workspace = await asyncio.to_thread(worktrees.load, row["worktree_id"], source)
+                        stack.enter_context(bind_task_worktree(conv.session, source, workspace, row["worktree_id"]))
+                        lease = acquire_worktree_lease()
+                        if lease is not None:
+                            stack.enter_context(lease)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        logger.warning(f"[聊天] 子代理 {agent_id} 的工作区不可用: {error}")
+                        return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
+                if action == "authorize_retry":
+                    await asyncio.to_thread(tool.authorize_uncertain_step, agent_id, run_id, step_id)
+                    return {"ok": True, "agent_id": agent_id, "run_id": run_id}
+                if action == "resume":
+                    return await tool.execute("resume", agent_id=agent_id, run_id=run_id)
+                return {"ok": False, "error": "未知子代理任务操作"}
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
 
     @_exclusive_conversation_operation
     async def retry(self, conversation_id: str, think: str | None = None, *, expected_model: str | None = None) -> dict[str, Any]:

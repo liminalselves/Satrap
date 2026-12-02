@@ -15,6 +15,8 @@ from satrap.core.utils.TCBuilder import Tool, ToolsManager
 from satrap.edictum import SimpleSession
 from .validation import require_bound_session
 from .subagent import _CodingSubAgent, _ExploreResult, _SubAgentToolCore, _explore_error, _explore_output
+from .subagent_control import DurableSubagents, control_error
+from .subagent_store import SubagentControlError
 from .approval import _parse_integer_argument, _ask_user_sync, _approve_sync
 from .paths import _tool_root, _resolve_path, _execution_guard, _full_access
 from .shell import _prepare_shell
@@ -203,17 +205,22 @@ class ShellTool(Tool):
 class SubAgentTool(_SubAgentToolCore, Tool):
     """同步委派单项任务或按顺序完成一批只读探索"""
 
-    def __init__(self, llm: LLM, tools_manager: ToolsManager) -> None:
+    def __init__(self, llm: LLM, tools_manager: ToolsManager, *, durable: DurableSubagents | None = None) -> None:
         """
         初始化 SubAgentTool
 
         参数:
         - llm: 模型实例
         - tools_manager: 工具管理器实例
+        - durable: 宿主共享的子会话目录, 独立内存实例省略
         """
         super().__init__()
         self.llm = llm
         self.tools_manager = tools_manager
+        self._durable = durable
+        """当前父会话的子代理持久化入口"""
+        self.recovery_policy = "retry" if durable is not None else "manual"
+        """只有具备持久化委派去重的工具允许恢复父步骤"""
 
     def execute(
         self,
@@ -237,7 +244,7 @@ class SubAgentTool(_SubAgentToolCore, Tool):
         - timeout_seconds: 可选探索时限秒数, 默认 120, 在同步执行步骤边界检查
 
         返回:
-        - 单项任务文本或含逐项状态的批量结果, 无效委派返回明确错误
+        - 持久子会话执行结果或批量结果, 独立内存实例保留文本返回
         """
         try:
             request = self._prepare_request(task, role, max_turns, timeout_seconds)
@@ -245,6 +252,14 @@ class SubAgentTool(_SubAgentToolCore, Tool):
                 return request
             agents = [_CodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
                       for _ in request.tasks]
+            if self._durable is not None:
+                self._durable.register(request, list(agents), system_prompt)
+                return _explore_output(request, [
+                    agent.run_persistent(index, task_text, request.max_turns, request.timeout_seconds)
+                    for index, (agent, task_text) in enumerate(zip(agents, request.tasks, strict=True), 1)
+                ])
+        except SubagentControlError as error:
+            return control_error(self.tool_name, error)
         except ValueError as error:
             return self._input_error(error)
 

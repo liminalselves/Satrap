@@ -463,8 +463,9 @@ async def test_factory_tool_set(tmp_path: Any, asynchronous: bool):
         "edit_file", "search_replace", "todo_write", "list_dir", "glob_files", "grep_files",
         "workspace_diff", "workspace_undo", "code_nav", "apply_patch",
     }
+    expected.add("subagent_control")
     if asynchronous:
-        expected.update({"subagent_control", "shell_control"})
+        expected.add("shell_control")
         session = AsyncSimpleSession(
             "conv-a", _FakeAsyncLLM(), db_path=str(tmp_path / "chat.db"), enable_checkpoint=True,
         )
@@ -1868,10 +1869,12 @@ async def test_async_subagent_batches_share_slots_and_preserve_order(
     assert "第六项" in entered and "第七项" not in entered
     for batch, tasks in ((first, ["第一项", "第二项", "第三项"]), (second, ["第四项", "第五项"])):
         assert batch["ok"] is True and batch["role"] == "explore"
-        assert batch["results"] == [
-            {"index": index, "task": task, "status": "completed", "summary": f"完成{task}"}
+        assert [(item["index"], item["task"], item["status"], item["summary"]) for item in batch["results"]] == [
+            (index, task, "completed", f"完成{task}")
             for index, task in enumerate(tasks, 1)
         ]
+        assert len({item["agent_id"] for item in batch["results"]}) == len(tasks)
+        assert len({item["run_id"] for item in batch["results"]}) == len(tasks)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

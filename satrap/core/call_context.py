@@ -51,6 +51,8 @@ class _ToolScope:
     """最外层工具工作流的任务 ID, 供嵌套子代理归属文件变更"""
     delegated: bool
     """当前工作流是否在另一个工作流的工具调用内运行"""
+    step_key: str | None
+    """可恢复执行分配的稳定工具步骤键"""
     active: bool = True
 
 
@@ -81,6 +83,14 @@ def current_tool_task() -> tuple[str, bool] | None:
     return scope.task_id, scope.delegated
 
 
+def current_tool_step() -> tuple[str, str] | None:
+    """取得主工作流的持久化任务及工具步骤标识"""
+    scope = _TOOL_WORKFLOW.get()
+    if scope is None or not scope.active or scope.delegated or scope.task_id is None or scope.step_key is None:
+        return None
+    return scope.task_id, scope.step_key
+
+
 def current_tool_messages(workflow: object) -> list[dict[str, object]]:
     """
     读取主代理或嵌套子代理当前尚未提交的可见消息
@@ -102,6 +112,7 @@ def current_tool_messages(workflow: object) -> list[dict[str, object]]:
 @contextmanager
 def bind_tool_workflow(
     workflow: object, messages: Sequence[Mapping[str, object]] = (), *, task_id: str | None = None,
+    step_key: str | None = None,
 ) -> Iterator[None]:
     """
     在工具调用边界绑定执行者, 嵌套子 Agent 结束后恢复主工作流
@@ -110,6 +121,7 @@ def bind_tool_workflow(
     - workflow: 实际调用工具的工作流
     - messages: 本轮待提交消息, 默认空序列; 仅冻结可见角色, 正文和工具证据
     - task_id: 执行引擎提供的本轮 ID, 嵌套调用继承仍有效的主任务 ID
+    - step_key: 可恢复工具的稳定步骤标识, 普通执行为 None
 
     返回:
     - 工具执行上下文
@@ -121,7 +133,7 @@ def bind_tool_workflow(
     if parent is not None and parent.active and parent.task_id is not None:
         task_id = parent.task_id
         delegated = parent.delegated or parent.workflow is not workflow
-    scope = _ToolScope(workflow, visible, parent, task_id, delegated)
+    scope = _ToolScope(workflow, visible, parent, task_id, delegated, step_key)
     token = _TOOL_WORKFLOW.set(scope)
     try:
         yield

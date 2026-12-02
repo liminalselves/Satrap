@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 from typing import Any, Callable, Generic, Literal, NotRequired, TypedDict, TypeVar, cast
-import traceback, uuid
+import asyncio, traceback, uuid
 
 from satrap.core.framework.Base.execution.errors import ModelCallError
 from satrap.core.framework.Base.execution.engine import run_async, run_sync
+from satrap.core.framework.Base.execution.inbox import TurnInputLease, bind_turn_inputs
+from satrap.core.framework.Base.execution.store import RunConflictError, fingerprint
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from satrap.core.utils.TCBuilder import AsyncToolsManager, ToolsManager, tool_error
 from satrap.core.APICall.LLMCall import AsyncLLM, LLM
@@ -25,6 +27,7 @@ from .sync_read import GlobFilesTool, GrepFilesTool, ListDirTool, ReadFileTool
 from .code_nav import AsyncCodeNavTool, CodeNavTool
 from .approval import _parse_integer_argument
 from .constants import _SUBAGENT_PROMPT
+from .subagent_store import SubagentControlError, SubagentStore
 
 from satrap.core.log import logger
 
@@ -70,12 +73,16 @@ class _ExploreResult(TypedDict):
     """任务在输入数组中的序号, 从 1 开始"""
     task: str
     """原始任务正文, 用于关联结果"""
-    status: Literal["completed", "failed", "timed_out"]
+    status: Literal["completed", "failed", "timed_out", "queued", "running", "interrupted", "needs_attention", "cancelled"]
     """任务正常结束, 执行失败或超过时限"""
     summary: NotRequired[str]
     """正常结束时的子代理最终回答"""
     error: NotRequired[str]
     """失败时供父代理使用的错误说明"""
+    agent_id: NotRequired[str]
+    """持久化子会话的标识"""
+    run_id: NotRequired[str]
+    """负责生成本项结果的执行轮次"""
 
 
 class _SubAgentToolCore(_ToolBase):
@@ -192,7 +199,10 @@ def _explore_output(request: _SubagentRequest, results: list[_ExploreResult]) ->
     - 单项调用返回文本, 批量返回带总状态的逐项结果
     """
     if not request.batch:
-        return results[0].get("summary", results[0].get("error", ""))
+        result = results[0]
+        if "agent_id" in result:
+            return {**result, "ok": result["status"] == "completed", "role": request.role}
+        return result.get("summary", result.get("error", ""))
     return {"ok": all(result["status"] == "completed" for result in results), "role": "explore", "results": results}
 
 
@@ -207,6 +217,7 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         tools: list[str] | None = None,
         *,
         role: _SubagentRole = "worker",
+        restrict_current: bool = False,
     ):
         """
         初始化 _CodingSubAgent
@@ -217,6 +228,7 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         - system_prompt: 可选角色指令, 空字符串使用角色默认提示
         - tools: 可选工具白名单, None 表示继承角色和父会话共同允许的工具
         - role: 决定子代理的工具范围, 默认 worker
+        - restrict_current: 接续时取原白名单和当前授权的交集, 新委派仍拒绝无效名称
         """
         parent_tools = dict(tools_manager.tools)
         parent_guard = tools_manager.effectiveness_guard
@@ -232,9 +244,9 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
             if not isinstance(tools, list) or any(not isinstance(name, str) for name in tools):
                 raise ValueError("tools 必须是工具名称数组")
             unavailable = [name for name in tools if name not in allowed]
-            if unavailable:
+            if unavailable and not restrict_current:
                 raise ValueError(f"子代理工具不可用: {', '.join(unavailable)}")
-            allowed = {name: allowed[name] for name in tools}
+            allowed = {name: allowed[name] for name in tools if name in allowed}
 
         sub_manager = type(tools_manager)()
         sub_manager.tools.update(cast(Any, allowed))
@@ -266,6 +278,53 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         else:
             self.system_prompt = system_prompt or _SUBAGENT_PROMPT
         self.context_id = f"coding_sub_{uuid.uuid4().hex[:8]}"
+        self.persistence: tuple[SubagentStore, dict[str, Any]] | None = None
+        """持久化子会话及其当前预留执行, 独立内存实例为空"""
+
+    def bind_persistence(self, store: SubagentStore, anchor: dict[str, Any]) -> None:
+        """绑定子会话目录中已校验的执行记录"""
+        self.context_id = store.runs_scope(anchor["id"])
+        self.persistence = store, anchor
+
+    def persistent_options(self) -> tuple[dict[str, Any], TurnInputLease]:
+        """构造可恢复执行所需的数据库、输入租约以及作用域"""
+        assert self.persistence is not None
+        store, row = self.persistence
+        return (
+            {"context_id": self.context_id, "db_path": str(store.parent.database), "recoverable": True},
+            TurnInputLease(self.context_id, store.turn_id(row["run_id"]), 0, lambda _: None),
+        )
+
+    def recovery_fingerprint(self) -> str:
+        """绑定持久请求的角色提示、目录和后台权限模式"""
+        assert self.persistence is not None
+        _, row = self.persistence
+        return fingerprint([row["options"], row["workspace"], row["worktree_id"]])
+
+    def record_failure(self, error: Exception, *, expired: bool = False) -> None:
+        """记录时限等引擎外状态, 执行冲突交由控制入口读取活动状态"""
+        assert self.persistence is not None
+        store, row = self.persistence
+        if isinstance(error, RunConflictError):
+            message = str(error)
+            if "配置" in message or "历史" in message:
+                raise SubagentControlError("configuration_changed", message) from error
+            if "正在执行" in message or "其他进程" in message:
+                return
+        if expired:
+            store.finish(row, "timed_out")
+        elif not isinstance(error, SubagentControlError):
+            store.finish(row, "failed")
+
+    def persistent_result(self, index: int, task: str, error: Exception | None = None) -> _ExploreResult:
+        """返回稳定标识和本轮状态, 运行异常按现有探索工具约定记录"""
+        assert self.persistence is not None
+        store, anchor = self.persistence
+        row = store.get_by_id(anchor["id"])
+        result = store.describe(row, anchor["run_id"])
+        if error is not None and result["status"] in {"failed", "timed_out"}:
+            result["error"] = _explore_error(index, task, self.context_id, error).get("error")
+        return cast(_ExploreResult, {**result, "index": index, "task": task})
 
 
 class _CodingSubAgent(_SubAgentCore[LLM, ToolsManager]):
@@ -296,6 +355,36 @@ class _CodingSubAgent(_SubAgentCore[LLM, ToolsManager]):
                 raise TimeoutError("探索任务已到达执行时限")
             return result
         return sub.tools_agent(task, max_iterations=max_turns)
+
+    def run_persistent(self, index: int, task: str, max_turns: int, timeout: int | None) -> _ExploreResult:
+        """在原子会话内同步执行或恢复已预留的轮次"""
+        assert self.persistence is not None
+        store, row = self.persistence
+        existing = self.persistent_result(index, task)
+        if existing["status"] in {"completed", "cancelled", "timed_out", "needs_attention"}:
+            return existing
+        options, lease = self.persistent_options()
+        try:
+            deadline = store.start(row, timeout, self.system_prompt)
+            if deadline is not None and deadline <= time():
+                raise TimeoutError("探索任务已到达执行时限")
+            sub = ModelWorkflowFramework(self.llm, tools_manager=self.tools_manager, **options)
+            sub.recovery_origin = {"turn_id": lease.turn_id, "variant_index": 0}
+            sub.recovery_plugin_fingerprint = self.recovery_fingerprint()
+            with bind_turn_inputs(lease):
+                run_sync(sub, user_input=row["input"] or None, max_iterations=max_turns, callback=False,
+                         reserved_run_id=row["run_id"],
+                         deadline=None if deadline is None else monotonic() + max(0, deadline - time()))
+        except SubagentControlError:
+            raise
+        except Exception as error:
+            self.record_failure(error, expired=isinstance(error, TimeoutError))
+            return self.persistent_result(index, task, error)
+        next_run = store.continue_pending(row)
+        if next_run is not None:
+            self.bind_persistence(store, next_run)
+            return self.run_persistent(index, task, max_turns, timeout)
+        return self.persistent_result(index, task)
 
 
 class _AsyncCodingSubAgent(_SubAgentCore[AsyncLLM, AsyncToolsManager]):
@@ -337,3 +426,41 @@ class _AsyncCodingSubAgent(_SubAgentCore[AsyncLLM, AsyncToolsManager]):
                                        recoverable=False, take_followups=take_followups, on_model_request=on_model_request)
             return await sub.full_agent(task, callback=False, max_iterations=max_turns)
         return await sub.tools_agent(task, max_iterations=max_turns)
+
+    async def run_persistent(self, index: int, task: str, max_turns: int, timeout: int | None) -> _ExploreResult:
+        """在原子会话内异步执行或恢复已预留的轮次"""
+        assert self.persistence is not None
+        store, row = self.persistence
+        options, lease = self.persistent_options()
+        try:
+            async with store.async_lock:
+                existing = self.persistent_result(index, task)
+                if existing["status"] in {"completed", "cancelled", "timed_out", "needs_attention"}:
+                    return existing
+                deadline = store.start(row, timeout, self.system_prompt)
+                if deadline is not None and deadline <= time():
+                    raise TimeoutError("探索任务已到达执行时限")
+                sub = AsyncModelWorkflowFramework(self.llm, tools_manager=self.tools_manager, **options)
+                await sub.initialize()
+            sub.recovery_origin = {"turn_id": lease.turn_id, "variant_index": 0}
+            sub.recovery_plugin_fingerprint = self.recovery_fingerprint()
+            async with asyncio.timeout(None if deadline is None else max(0, deadline - time())):
+                with bind_turn_inputs(lease):
+                    await run_async(sub, user_input=row["input"] or None, max_iterations=max_turns, callback=False,
+                                    reserved_run_id=row["run_id"], storage_lock=store.async_lock)
+        except SubagentControlError:
+            raise
+        except asyncio.CancelledError:
+            async with store.async_lock:
+                store.finish(row, "cancelled")
+            raise
+        except Exception as error:
+            async with store.async_lock:
+                self.record_failure(error, expired=isinstance(error, TimeoutError))
+                return self.persistent_result(index, task, error)
+        async with store.async_lock:
+            next_run = store.continue_pending(row)
+            if next_run is None:
+                return self.persistent_result(index, task)
+        self.bind_persistence(store, next_run)
+        return await self.run_persistent(index, task, max_turns, timeout)

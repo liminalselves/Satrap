@@ -355,9 +355,9 @@ class _AsyncStorage(_ContextCore):
         if not self.persistent:
             self._runtime_state_dirty = False
             return
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with aiosqlite.connect(self.db_path, isolation_level=None) as conn:
             await self._write_runtime_state(conn)
-            await conn.commit()
+            # 单条 UPSERT 在 SQLite 线程内直接提交, 避免检查点同步写入等候事件循环提交
         self._runtime_state_dirty = False
 
     async def _invalidate_summary(self, persist: bool = False) -> None:

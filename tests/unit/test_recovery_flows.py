@@ -478,7 +478,9 @@ def test_explicit_retry_only_for_uncertain_tool(tmp_path):
         store.authorize_retry(run, "tool:0:0")
     store.update(run, status="needs_attention")
     store.authorize_retry(run, "tool:0:0")
-    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "retry"
+    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "approved_retry"
+    store.consume_retry(run, "tool:0:0")
+    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "manual"
     store.abort(run)
     assert store.get(run)["status"] == "cancelled"
 

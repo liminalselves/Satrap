@@ -78,7 +78,7 @@ Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `
 
 ### 子代理
 
-`subagent` 传入单条 `task` 时默认使用 `worker` 并返回文本。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files` 和已配置语言服务器的 `code_nav`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
+`subagent` 传入单条 `task` 时默认使用 `worker`。持久会话中的单项结果包含 `agent_id`、`run_id`、`status` 和 `summary` 或错误说明。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files` 和已配置语言服务器的 `code_nav`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
 
 ```json
 {"task": ["梳理插件注册入口", "找出覆盖该入口的测试"], "role": "explore"}
@@ -92,7 +92,11 @@ Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `
 
 调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
 
-`message` 使用 `instructions` 向子任务补充指令, 批量任务须指定 `index`。返回的 `message_id` 可在子任务的 `messages` 中查询 `queued`、`applied` 或 `discarded`。运行中在下一次模型请求前处理补充指令, 已完成的子代理沿用自己的上下文继续执行。任务和上下文保存在当前会话内存中, 卸载插件会取消未结束的探索。
+`list` 默认列出后台作业, 设置 `scope: "agents"` 分页列出当前调用者的子会话, 使用返回的 `next_cursor` 继续查询。`status` 可按 `agent_id` 查询最近一轮, 或加 `run_id` 查询某一轮。异步后台仍可用 `job_id` 和 `index` 寻址。子会话与历史随父会话保留, 后台作业记录的七天清理后仍可按 `agent_id` 查询。
+
+`message` 使用 `instructions` 向子任务补充指令, 可通过 `agent_id` 或后台作业的 `job_id` 与 `index` 寻址。返回的 `message_id` 可在子任务的 `messages` 中查询 `queued`、`applied` 或 `discarded`。运行中在下一次尚未冻结的模型请求前处理补充指令。已完成的子代理在原会话上开启新 `run_id`。同步和前台异步的接续等待本轮结束, 异步后台接续立即返回状态。
+
+服务重启后, 原执行标为 `interrupted` 时可用 `resume` 加 `agent_id` 与原 `run_id` 继续。已确认完成的步骤直接使用原结果。工具步骤的结果未知时显示 `needs_attention` 和 `step_id`, 用户可通过 `POST /api/chat/runs/action` 提交 `conversation`、`agent_id`、`run_id`、`step_id` 与 `action: "authorize_retry"` 确认一次重试, 随后用 `resume` 恢复。模型、工具配置或工作树发生变化时返回相应错误。卸载插件会取消未结束的后台探索。只有作业摘要的旧记录仍可查询。
 
 ### Shell 平台选择与生命周期
 

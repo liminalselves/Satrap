@@ -20,6 +20,8 @@ from .subagent import (
     _AsyncCodingSubAgent, _ExploreResult, _SubAgentToolCore, _explore_error, _explore_output,
 )
 from .subagent_jobs import SubagentJobs
+from .subagent_control import DurableSubagents, control_error
+from .subagent_store import SubagentControlError
 from .shell_jobs import ShellJobs
 from .approval import _parse_integer_argument, _ask_user_async, _approve_async
 from .paths import _tool_root, _resolve_path, _execution_guard, _full_access
@@ -225,7 +227,8 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
                        "description": "后台执行只读探索并立即返回 job_id, 仅支持 explore"},
     }
 
-    def __init__(self, llm: AsyncLLM, tools_manager: AsyncToolsManager, *, jobs: SubagentJobs | None = None) -> None:
+    def __init__(self, llm: AsyncLLM, tools_manager: AsyncToolsManager, *, jobs: SubagentJobs | None = None,
+                 durable: DurableSubagents | None = None) -> None:
         """
         初始化 AsyncSubAgentTool
 
@@ -233,6 +236,7 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
         - llm: 模型实例
         - tools_manager: 工具管理器实例
         - jobs: 与控制工具共享的会话任务表, 独立构造时创建自己的任务表
+        - durable: 宿主共享的子会话目录, 独立内存实例省略
         """
         super().__init__()
         self.llm = llm
@@ -240,6 +244,10 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
         self._jobs = jobs if jobs is not None else SubagentJobs()
         self._slots = self._jobs.slots
         """同一会话工具实例的共享并发名额, 多批任务共同使用"""
+        self._durable = durable
+        """当前父会话的子代理持久化入口"""
+        self.recovery_policy = "retry" if durable is not None else "manual"
+        """只有具备持久化委派去重的工具允许恢复父步骤"""
 
     async def execute(
         self,
@@ -265,7 +273,7 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
         - background: 是否脱离父轮次执行只读探索, 启用时默认选择 explore
 
         返回:
-        - 单项任务文本或含逐项状态的批量结果, 无效委派返回明确错误
+        - 持久子会话执行结果或批量结果, 独立内存实例保留文本返回
         """
         try:
             if type(background) is not bool:
@@ -279,8 +287,26 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
                 return request
             agents = [_AsyncCodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
                       for _ in request.tasks]
+            if self._durable is not None:
+                async with self._durable.store.async_lock:
+                    self._durable.register(request, list(agents), system_prompt, background=background)
+                    if background and request.timeout_seconds is not None:
+                        return self._jobs.start(request.tasks, agents, request.max_turns, request.timeout_seconds)
             if background and request.timeout_seconds is not None:
                 return self._jobs.start(request.tasks, agents, request.max_turns, request.timeout_seconds)
+            if self._durable is not None:
+                async def run(index: int, text: str, agent: _AsyncCodingSubAgent) -> _ExploreResult:
+                    """为持久化前台任务获取会话共享名额"""
+                    async with self._slots:
+                        return await agent.run_persistent(index, text, request.max_turns, request.timeout_seconds)
+
+                results = await asyncio.gather(*(
+                    run(index, text, agent)
+                    for index, (text, agent) in enumerate(zip(request.tasks, agents, strict=True), 1)
+                ))
+                return _explore_output(request, results)
+        except SubagentControlError as error:
+            return control_error(self.tool_name, error)
         except ValueError as error:
             return self._input_error(error)
 

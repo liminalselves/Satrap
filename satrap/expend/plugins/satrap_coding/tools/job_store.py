@@ -22,20 +22,35 @@ _KEEP_SECONDS = 7 * 24 * 60 * 60
 _ACTIVE = {"starting", "running", "queued", "cancelling"}
 
 
+def subagent_summary(results: list[dict[str, object]]) -> str:
+    """按原序汇总整批子代理结果, 每项保留相同的输出预算"""
+    marker = "… [单项摘要已截断, 可用 subagent_control 查询]"
+    lines = []
+    for result in results:
+        text = str(result.get("summary") or result.get("error") or "")
+        if len(text) > 480:
+            text = text[:480 - len(marker)] + marker
+        lines.append(f"{result['index']}. [{result['status']}] {text}")
+    return "\n".join(lines)
+
+
 class BackgroundJobStore:
     """使用会话执行库隔离作业状态, 以作业 ID 和执行序号去重"""
 
-    def __init__(self, store: RunStore, *, wake_chat: bool) -> None:
+    def __init__(self, store: RunStore, *, wake_chat: bool, subagent_scope: str | None = None) -> None:
         """
         绑定持久化后台作业与主轮次输入存储
 
         参数:
         - store: 当前主工作流的执行存储, scope 作为隔离键
         - wake_chat: Chat 作业终态同时写入主轮次持久输入队列
+        - subagent_scope: 子会话目录归属的父会话, 省略时等于工作流作用域
         """
         self.store = store
         self.inbox = TurnInputStore(store)
         self.wake_chat = wake_chat
+        self._subagent_scope = subagent_scope or store.scope
+        """用于重启结算时定位子工作流执行记录"""
         self._boot = _BOOT
         self._lock_root = store.database.parent / "locks" / "coding-jobs" / sha256(
             f"{store.database}\0{store.scope}".encode("utf-8"),
@@ -70,16 +85,33 @@ class BackgroundJobStore:
                     continue
                 snapshot = json.loads(row["snapshot"])
                 message = "宿主重启后无法确认原作业是否退出或已产生副作用"
-                snapshot.update(status="interrupted", error=message)
+                durable = row["kind"] == "subagent" and any(
+                    "agent_id" in result for result in snapshot.get("results", []))
                 for result in snapshot.get("results", []):
                     if result["status"] in _ACTIVE:
-                        result.update(status="interrupted", error=message)
+                        run = db.execute("""SELECT status,result FROM agent_runs
+                            WHERE id=? AND scope=?""",
+                            (result.get("run_id"), f"{self._subagent_scope}_coding_sub_{result.get('agent_id')}")).fetchone() if durable else None
+                        if run is not None and run["status"] == "completed":
+                            result.update(status="completed", summary=run["result"] or "")
+                        elif run is not None and run["status"] in {"failed", "needs_attention", "cancelled"}:
+                            result.update(status=run["status"], error=message)
+                        else:
+                            result.update(status="interrupted", error=message)
+                if durable:
+                    states = {result["status"] for result in snapshot["results"]}
+                    status = next(iter(states)) if len(states) == 1 else "partial"
+                    summary = subagent_summary(snapshot["results"])
+                    snapshot.update(status=status)
+                else:
+                    status, summary = "interrupted", message
+                    snapshot.update(status=status, error=summary)
                 db.execute("""
-                    UPDATE coding_background_jobs SET status='interrupted', snapshot=?, updated_at=?
+                    UPDATE coding_background_jobs SET status=?, snapshot=?, updated_at=?
                     WHERE scope=? AND kind=? AND id=?
-                """, (json.dumps(snapshot, ensure_ascii=False), time(), self.store.scope, row["kind"], row["id"]))
-                notice = BackgroundJobNotice(row["id"], row["execution"], row["kind"], "interrupted", message,
-                                             worktree_id=row["worktree_id"])
+                """, (status, json.dumps(snapshot, ensure_ascii=False), time(), self.store.scope, row["kind"], row["id"]))
+                notice = BackgroundJobNotice(row["id"], row["execution"], row["kind"], status, summary,
+                                             worktree_id=row["worktree_id"], wake=status != "cancelled")
                 self._enqueue(db, notice)
             db.execute("""
                 DELETE FROM coding_background_jobs WHERE scope=? AND updated_at<?
@@ -99,6 +131,22 @@ class BackgroundJobStore:
     def close(self) -> None:
         """只在调用方已经完成后台工作时主动释放进程租约"""
         self._lease()
+
+    def adopt_subagent(self, owner: BackgroundOwner, job_id: str) -> int:
+        """接手已结束或已失去执行者的子代理批次, 分配下一次通知序号"""
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT boot,execution,status FROM coding_background_jobs
+                WHERE scope=? AND kind='subagent' AND id=? AND owner=?""",
+                (self.store.scope, job_id, json.dumps(owner))).fetchone()
+            if row is None:
+                return 1
+            if row["status"] in _ACTIVE and (row["boot"] == self._boot or self._alive(row["boot"])):
+                raise ValueError("后台批次仍由活动执行者持有")
+            execution = row["execution"] + 1
+            db.execute("""UPDATE coding_background_jobs SET boot=?,execution=? WHERE scope=? AND kind='subagent' AND id=?""",
+                       (self._boot, execution, self.store.scope, job_id))
+            return execution
 
     def _enqueue(self, db: Connection, notice: BackgroundJobNotice) -> None:
         """将 notice 在调用方事务 db 中登记为稳定 ID 的主 Agent 输入"""

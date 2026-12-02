@@ -77,6 +77,8 @@ from .approval import (
 )
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
+from .subagent_control import DurableSubagents, SubagentControlTool
+from .subagent_store import SubagentStore
 from .shell_jobs import AsyncShellControlTool, ShellJobs
 from .job_store import BackgroundJobStore
 from .task_changes import TaskChangeStore
@@ -166,12 +168,20 @@ def get_tools(
         task_changes = TaskChangeStore(Path(data_root) / "task-changes", f"{database_path}\0{session.session_id}")
     todos = cast(dict[str, Any], state["todos"])
     todos_path = cast("Path | None", state.get("todos_path"))
+    durable = None
+    if str(session.ctx.db_path) != ":memory:":
+        subagent_store = state.get("subagent_store")
+        if not isinstance(subagent_store, SubagentStore):
+            subagent_store = SubagentStore(session.ctx.db_path, session.session_id)
+            state["subagent_store"] = subagent_store
+        durable = DurableSubagents(session, workspace_root, subagent_store)
 
     if isinstance(session, AsyncSimpleSession):
         job_store = state.get("job_store")
         if not isinstance(job_store, BackgroundJobStore) and str(session.ctx.db_path) != ":memory:":
             job_store = BackgroundJobStore(
                 store_for_session(session), wake_chat=session.plugin_environment.session_type == "chat",
+                subagent_scope=session.session_id,
             )
             state["job_store"] = job_store
         if not isinstance(job_store, BackgroundJobStore):
@@ -212,8 +222,8 @@ def get_tools(
             AsyncAskUserTool(),
             AsyncShellTool(engine, allowed_env, shell_timeout, jobs=shell_jobs),
             AsyncShellControlTool(shell_jobs),
-            AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs),
-            AsyncSubagentControlTool(jobs),
+            AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs, durable=durable),
+            AsyncSubagentControlTool(jobs, durable=durable),
             AsyncReadFileTool(),
             AsyncWriteFileTool(engine, task_changes=task_changes),
             AsyncEditFileTool(engine, task_changes=task_changes),
@@ -231,7 +241,7 @@ def get_tools(
         tools = [
             AskUserTool(),
             ShellTool(engine, allowed_env, shell_timeout),
-            SubAgentTool(session.llm, session.tools_manager),
+            SubAgentTool(session.llm, session.tools_manager, durable=durable),
             ReadFileTool(),
             WriteFileTool(engine, task_changes=task_changes),
             EditFileTool(engine, task_changes=task_changes),
@@ -245,6 +255,8 @@ def get_tools(
             WorkspaceUndoTool(engine, task_changes=task_changes),
             CodeNavTool(lsp_servers, lsp_commands),
         ]
+        if durable is not None:
+            tools.append(SubagentControlTool(durable))
     for tool in tools:
         tool._plugin_host = plugin_host
         tool.engine = engine
