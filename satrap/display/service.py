@@ -13,7 +13,7 @@
 - DisplayRecorder 内部 RLock + 独立连接, 多会话并发安全
 """
 from __future__ import annotations
-from satrap.core.plugin_interop.environment import EnvironmentSnapshot, bind_environment
+from satrap.core.plugin_interop.environment import EnvironmentSnapshot, bind_environment, environment_snapshot
 from satrap.core.file_access.artifacts import FileArtifact, artifact_lease, artifact_from_metadata, bind_file_receiver, copy_artifact
 from satrap.core.storage.file_lock import FileLease
 from typing import BinaryIO
@@ -101,6 +101,7 @@ MSG_TOOL_START = "tool_start"
 MSG_TOOL_END = "tool_end"
 MSG_ASK_USER = "ask_user"
 MSG_ASK_USER_END = "ask_user_end"
+MSG_PLUGIN_FRONTEND_UPDATE = "plugin_frontend_update"
 MSG_SUBAGENT_JOB_UPDATE = "subagent_job_update"
 MSG_TURN_DONE = "turn_done"
 MSG_ERROR = "error"
@@ -201,6 +202,12 @@ class _Conversation:
         default_factory=lambda: dict[str, _PendingUserInput]()
     )
     """等待前端回答的 ask_user 请求"""
+    pending_frontend_slots: dict[str, set[str]] = field(
+        default_factory=lambda: dict[str, set[str]]()
+    )
+    """待合并防抖推送的插件名称到挂载点集合映射"""
+    frontend_push_task: asyncio.Task[None] | None = None
+    """当前插件前端状态防抖推送后台任务"""
 
 
 @dataclass(frozen=True)
@@ -1765,6 +1772,8 @@ class ChatService:
             conv.preload_expiry_task.cancel()
         if conv.task is not None and not conv.task.done() and conv.task is not current_task:
             conv.task.cancel()
+        if conv.frontend_push_task is not None and not conv.frontend_push_task.done() and conv.frontend_push_task is not current_task:
+            conv.frontend_push_task.cancel()
         for pending in list(conv.pending_user_inputs.values()):
             if not pending.future.done():
                 pending.future.cancel()
@@ -3960,8 +3969,103 @@ class ChatService:
             return {"ok": False, "error": str(e)}
         return self._plugin_update_result(await self._reconcile_chat_plugins())
 
+    def _frontend_environment(self, conversation_id: str) -> EnvironmentSnapshot | None:
+        """为前端只读与动作调用解析对应对话的工作区与会话根目录快照"""
+        cid = conversation_id.strip()
+        if not cid:
+            return None
+        conv = self._conversations.get(cid)
+        if conv is not None:
+            env = environment_snapshot(conv.session)
+            if env.session_root is not None:
+                return env
+        meta = get_conversation_meta(cid, db_path=self._display_db_path)
+        session_root = self._storage.session_root(self._platform_id, cid)
+        if meta is None and not session_root.exists():
+            return None
+        project_id = str(meta.get("project_id") or "") if meta else ""
+        return EnvironmentSnapshot(
+            session_root=session_root,
+            sandbox_root=session_root / "sandbox",
+            upload_root=session_root / "uploads",
+            artifacts_root=session_root / "artifacts",
+            scope=f"{self._platform_id}:{cid}",
+            project=project_id,
+        )
+
+    def _resolve_plugin_notify_slots(self, plugin_name: str, slots: tuple[str, ...]) -> tuple[str, ...]:
+        """将插件通知的挂载点集合过滤为该插件实际已声明的会话插槽"""
+        entry = self._plugins.catalog.get(plugin_name)
+        if entry is None or entry.frontend is None:
+            return ()
+        candidates = slots or ("chat-sidebar", "chat-dock", "chat-bar")
+        return tuple(slot for slot in candidates if slot in entry.frontend.slots)
+
+    def _schedule_plugin_frontend_push(
+        self,
+        conv: _Conversation,
+        plugin_name: str,
+        slots: tuple[str, ...] = (),
+    ) -> None:
+        """合并短时间内的插件前端刷新通知并调度防抖 WS 广播"""
+        target_slots = self._resolve_plugin_notify_slots(plugin_name, slots)
+        if not target_slots:
+            return
+        conv.pending_frontend_slots.setdefault(plugin_name, set()).update(target_slots)
+        if conv.frontend_push_task is not None and not conv.frontend_push_task.done():
+            return
+        conv.frontend_push_task = asyncio.create_task(self._flush_plugin_frontend_push(conv))
+
+    async def _flush_plugin_frontend_push(self, conv: _Conversation) -> None:
+        """防抖后拉取待刷新插件挂载点最新视图并向对话订阅者广播"""
+        try:
+            await asyncio.sleep(0.05)
+            while conv.pending_frontend_slots:
+                batch = {
+                    name: tuple(sorted(slot_set))
+                    for name, slot_set in conv.pending_frontend_slots.items()
+                    if slot_set
+                }
+                conv.pending_frontend_slots.clear()
+                for plugin_name, slot_list in batch.items():
+                    for slot in slot_list:
+                        payload = await self.get_plugin_frontend_slot(
+                            slot,
+                            conversation_id=conv.conversation_id,
+                            plugin_name=plugin_name,
+                        )
+                        items = payload.get("items") or []
+                        self._broadcast(conv, {
+                            "type": MSG_PLUGIN_FRONTEND_UPDATE,
+                            "plugin": plugin_name,
+                            "slot": slot,
+                            "item": items[0] if items else None,
+                        })
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(f"[聊天] 推送会话 {conv.conversation_id} 插件前端状态失败: {error}")
+        finally:
+            if conv.frontend_push_task is asyncio.current_task():
+                conv.frontend_push_task = None
+
     def _bind_plugin_frontend_notifier(self, conv: _Conversation) -> None:
-        """将后台插件任务的结束通知绑定到当前会话实例"""
+        """将插件状态变更和后台探索结束通知绑定到当前会话实例"""
+        loop = asyncio.get_running_loop()
+
+        def plugin_frontend_notifier(plugin_name: str, slots: tuple[str, ...]) -> None:
+            """跨同步工具线程安全触发防抖前端广播"""
+            try:
+                if asyncio.get_running_loop() is loop:
+                    self._schedule_plugin_frontend_push(conv, plugin_name, slots)
+                    return
+            except RuntimeError:
+                pass
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self._schedule_plugin_frontend_push, conv, plugin_name, slots)
+
+        setattr(conv.session, "plugin_frontend_notifier", plugin_frontend_notifier)
+
         def subagent_job_notifier(job_id: str, status: str) -> None:
             """
             在宿主循环广播当前会话的后台探索终态, 任务正文仍通过控制工具读取
@@ -3982,6 +4086,7 @@ class ChatService:
         *,
         catalog: PluginCatalog | None = None,
         config_manager: PluginConfigManager | None = None,
+        conversation_id: str = "",
     ) -> StandalonePluginHost:
         """
         构造供插件前端只读与动作调用使用的独立宿主容器
@@ -3990,16 +4095,21 @@ class ChatService:
         - name: 目标插件名称
         - catalog: 可选插件目录实例
         - config_manager: 可选配置管理器
+        - conversation_id: 可选当前对话 ID
 
         返回:
-        - 绑定当前 Chat 存储与模型配置的独立宿主对象
+        - 绑定当前 Chat 存储, 模型配置与环境快照的独立宿主对象
         """
+        conv = self._conversations.get(conversation_id) if conversation_id else None
+        notifier = cast("Callable[[str, tuple[str, ...]], None] | None", getattr(conv.session, "plugin_frontend_notifier", None)) if conv is not None else None
         return StandalonePluginHost(
             name,
             _storage_layout=self._storage,
             _model_reader=self._model_cfg,
             _config_manager=config_manager or PluginConfigManager(),
             _catalog=catalog or self._plugins.catalog,
+            _environment=self._frontend_environment(conversation_id),
+            _ui_notifier=notifier,
         )
 
     def _resolve_frontend_model(self, model_config: str, conversation_id: str) -> str:
@@ -4044,16 +4154,19 @@ class ChatService:
             session_type="chat",
         )
         items: list[dict[str, Any]] = []
-        for entry in self._plugins.catalog.scan():
-            if plugin_name and entry.name != plugin_name:
-                continue
+        if plugin_name:
+            target = self._plugins.catalog.get(plugin_name)
+            entries = [target] if target is not None else []
+        else:
+            entries = self._plugins.catalog.scan()
+        for entry in entries:
             if entry.frontend is None or slot not in entry.frontend.slots:
                 continue
             spec = specs.get(entry.name)
             if spec is None or not spec.enabled:
                 continue
             config = mgr.load_global(entry.name, entry.config_schema)
-            host = self._plugin_frontend_host(entry.name, config_manager=mgr)
+            host = self._plugin_frontend_host(entry.name, config_manager=mgr, conversation_id=conversation_id)
             state_result = await asyncio.to_thread(
                 PluginFrontendRuntime.read_slot_state,
                 entry,
@@ -4065,6 +4178,7 @@ class ChatService:
                 "plugin": entry.name,
                 "version": entry.version,
                 "description": entry.description,
+                **({"sidebar": entry.frontend.sidebar.to_payload()} if entry.frontend.sidebar is not None else {}),
                 "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
                 "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
                 "data": state_result.get("data", {}),
@@ -4119,7 +4233,7 @@ class ChatService:
             session_type="chat",
         )
         config = mgr.load_global(name, entry.config_schema)
-        host = self._plugin_frontend_host(name, config_manager=mgr)
+        host = self._plugin_frontend_host(name, config_manager=mgr, conversation_id=conversation_id)
         result = await asyncio.to_thread(
             PluginFrontendRuntime.invoke_action,
             entry,
@@ -4133,6 +4247,13 @@ class ChatService:
         if result.get("config_updated"):
             runtime = await self._reconcile_chat_plugins(plugin_name=name)
             runtime_payload = self._plugin_update_result(runtime)
+        if conversation_id and conversation_id in self._conversations and entry.frontend is not None:
+            sibling_slots = tuple(
+                candidate for candidate in ("chat-sidebar", "chat-dock", "chat-bar")
+                if candidate != slot and candidate in entry.frontend.slots
+            )
+            if sibling_slots:
+                self._schedule_plugin_frontend_push(self._conversations[conversation_id], name, sibling_slots)
         return {
             "ok": bool(result.get("ok", True)),
             "plugin": name,

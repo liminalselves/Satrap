@@ -6,6 +6,8 @@ import {
   planActionTrigger,
   resolvePayload,
 } from './PluginFrontendSlot';
+import { ChatDock } from '@/pages/Chat/ChatDock';
+import { ChatRightSidebar } from '@/pages/Chat/ChatRightSidebar';
 import type { PluginFrontendPluginItem } from '@/api/types';
 
 function makeItem(overrides: Partial<PluginFrontendPluginItem> = {}): PluginFrontendPluginItem {
@@ -187,5 +189,233 @@ describe('PluginFrontendSlot', () => {
     );
     expect(resetPlan.missingKeys).toEqual([]);
     expect(resetPlan.confirmText).toBe('确认归零当前窗口额度?');
+  });
+
+  it('renders checklist and section components with elapsed indicator and truncation', () => {
+    const todoItem: PluginFrontendPluginItem = {
+      plugin: 'satrap_coding',
+      version: '1.0.0',
+      description: '编程与任务进度',
+      actions: {
+        toggle_todo: {
+          name: 'toggle_todo',
+          label: '切换完成',
+          params: { index: { type: 'number', integer: true, minimum: 1, label: '序号', default: 1, description: '', required: true } },
+        },
+      },
+      components: [
+        {
+          type: 'section',
+          title: '阶段目标',
+          children: [
+            { type: 'line-item', label: '{goal_text}', value: '{goal_status_label}', tone: 'accent' },
+          ],
+        },
+        {
+          type: 'checklist',
+          from: 'todos',
+          title: '{dock_title}',
+          collapsible: true,
+          show_elapsed: true,
+          max_visible: 2,
+          toggle_action: 'toggle_todo',
+        },
+      ],
+      data: {
+        goal_text: '完成侧栏重构',
+        goal_status_label: '进行中',
+        dock_title: '1/3 steps',
+        todos: [
+          { id: 't1', index: 1, title: '设计方案', status: 'done', done: true },
+          { id: 't2', index: 2, title: '编写后端代码', status: 'in_progress', done: false },
+          { id: 't3', index: 3, title: '补充单元测试', status: 'pending', done: false },
+        ],
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <PluginFrontendSlot
+        items={[todoItem]}
+        compact
+        elapsedLabel="2分钟"
+        onOpenSidebar={vi.fn()}
+        onInvokeAction={vi.fn()}
+      />,
+    );
+    expect(html).toContain('阶段目标');
+    expect(html).toContain('完成侧栏重构');
+    expect(html).toContain('运行了 2分钟');
+    expect(html).toContain('1/3 steps');
+    expect(html).toContain('编写后端代码');
+    expect(html).not.toContain('补充单元测试');
+    expect(html).toContain('在侧栏查看 (3)');
+  });
+
+  it('enforces ChatDock Tier 0 > Tier 1 > Tier 2 precedence and sidebar auto-hide', () => {
+    const dockItem: PluginFrontendPluginItem = {
+      plugin: 'satrap_coding',
+      version: '1.0.0',
+      description: '编程插件',
+      sidebar: { title: '任务清单', icon: 'list-todo', badge: '{badge_text}' },
+      actions: {},
+      components: [
+        {
+          type: 'checklist',
+          display: 'active',
+          from: 'todos',
+          title: '0/1 steps',
+          visible_when: { has_todos: true },
+        },
+      ],
+      data: {
+        has_todos: true,
+        badge_text: '0/1',
+        todos: [{ id: 't1', index: 1, title: '执行构建检查', status: 'in_progress' }],
+      },
+    };
+
+    // Tier 0 审批优先级高于 Tier 2
+    const tier0Html = renderToStaticMarkup(
+      <ChatDock
+        pendingUserInput={{
+          requestId: 'r1',
+          question: '批准?',
+          options: [],
+          approval: { tool: 'shell', operation: 'run', description: 'Run', action: { command: 'pytest' } },
+        }}
+        pendingAnswer=""
+        pendingQueueLength={1}
+        submittingAnswer={false}
+        onAnswerChange={vi.fn()}
+        onSubmitAnswer={vi.fn()}
+        dockItems={[dockItem]}
+        sidebarItems={[dockItem]}
+        rightSidebarOpen={false}
+        onOpenSidebar={vi.fn()}
+        onInvokePluginAction={vi.fn()}
+      />,
+    );
+    expect(tier0Html).toContain('data-approval');
+    expect(tier0Html).not.toContain('执行构建检查');
+
+    // Tier 1 普通提问隐藏 Tier 2
+    const tier1Html = renderToStaticMarkup(
+      <ChatDock
+        pendingUserInput={{ requestId: 'r2', question: '选择分支?', options: ['main', 'dev'] }}
+        pendingAnswer=""
+        pendingQueueLength={1}
+        submittingAnswer={false}
+        onAnswerChange={vi.fn()}
+        onSubmitAnswer={vi.fn()}
+        dockItems={[dockItem]}
+        sidebarItems={[dockItem]}
+        rightSidebarOpen={false}
+        onOpenSidebar={vi.fn()}
+        onInvokePluginAction={vi.fn()}
+      />,
+    );
+    expect(tier1Html).toContain('选择分支?');
+    expect(tier1Html).not.toContain('执行构建检查');
+
+    // 无 Tier 0/1 且侧栏关闭时渲染 Tier 2; 侧栏打开时自动收敛同插件 active dock
+    const tier2OpenHtml = renderToStaticMarkup(
+      <ChatDock
+        pendingUserInput={null}
+        pendingAnswer=""
+        pendingQueueLength={0}
+        submittingAnswer={false}
+        onAnswerChange={vi.fn()}
+        onSubmitAnswer={vi.fn()}
+        dockItems={[dockItem]}
+        sidebarItems={[dockItem]}
+        rightSidebarOpen={false}
+        onOpenSidebar={vi.fn()}
+        onInvokePluginAction={vi.fn()}
+      />,
+    );
+    expect(tier2OpenHtml).toContain('执行构建检查');
+
+    const collapsedBySidebar = renderToStaticMarkup(
+      <ChatDock
+        pendingUserInput={null}
+        pendingAnswer=""
+        pendingQueueLength={0}
+        submittingAnswer={false}
+        onAnswerChange={vi.fn()}
+        onSubmitAnswer={vi.fn()}
+        dockItems={[dockItem]}
+        sidebarItems={[dockItem]}
+        rightSidebarOpen
+        onOpenSidebar={vi.fn()}
+        onInvokePluginAction={vi.fn()}
+      />,
+    );
+    expect(collapsedBySidebar).toBe('');
+  });
+
+  it('renders workspace directory at top level and drills into plugin detail in ChatRightSidebar', () => {
+    const pluginA: PluginFrontendPluginItem = {
+      plugin: 'satrap_coding',
+      version: '1.0.0',
+      description: '编程助手',
+      sidebar: { title: '任务清单', description: '任务与目标', icon: 'list-todo', badge: '{badge_text}' },
+      actions: {},
+      components: [{ type: 'checklist', from: 'todos' }],
+      data: { badge_text: '1/2', todos: [{ id: '1', title: '任务 A', status: 'done' }] },
+    };
+    const pluginB: PluginFrontendPluginItem = {
+      plugin: 'chat_quota',
+      version: '1.0.0',
+      description: '额度管理',
+      sidebar: { title: '额度监控', description: '消耗明细', icon: 'activity', badge: '$2.00' },
+      actions: {},
+      components: [{ type: 'line-item', label: '总额', value: '$2.00' }],
+      data: {},
+    };
+
+    // 单插件时顶栏仍固定为工作区总览目录
+    const singleOverviewHtml = renderToStaticMarkup(
+      <ChatRightSidebar
+        open
+        items={[pluginA]}
+        activePlugin={null}
+        onSelectPlugin={vi.fn()}
+        onClose={vi.fn()}
+        onInvokeAction={vi.fn()}
+      />,
+    );
+    expect(singleOverviewHtml).toContain('工作区');
+    expect(singleOverviewHtml).toContain('任务清单');
+    expect(singleOverviewHtml).not.toContain('任务 A');
+
+    // 点击进入插件详情后显示插件标题、返回按钮与具体内容
+    const detailHtml = renderToStaticMarkup(
+      <ChatRightSidebar
+        open
+        items={[pluginA]}
+        activePlugin="satrap_coding"
+        onSelectPlugin={vi.fn()}
+        onClose={vi.fn()}
+        onInvokeAction={vi.fn()}
+      />,
+    );
+    expect(detailHtml).toContain('返回侧栏目录');
+    expect(detailHtml).toContain('任务清单');
+    expect(detailHtml).toContain('任务 A');
+
+    // 多插件总览目录
+    const multiOverview = renderToStaticMarkup(
+      <ChatRightSidebar
+        open
+        items={[pluginA, pluginB]}
+        activePlugin={null}
+        onSelectPlugin={vi.fn()}
+        onClose={vi.fn()}
+        onInvokeAction={vi.fn()}
+      />,
+    );
+    expect(multiOverview).toContain('工作区');
+    expect(multiOverview).toContain('任务清单');
+    expect(multiOverview).toContain('额度监控');
   });
 });

@@ -311,6 +311,7 @@ export type ChatEvent = (
   | { type: 'tool_end'; name: string; call_id: string; success: boolean }
   | { type: 'ask_user'; conversation_id: string; request_id: string; question: string; options?: string[]; approval?: ApprovalPresentation | null }
   | { type: 'ask_user_end'; conversation_id: string; request_id: string; status: 'answered' | 'timeout' | 'cancelled' }
+  | { type: 'plugin_frontend_update'; conversation_id?: string; plugin: string; slot: import('./types').PluginFrontendSlotName; item: import('./types').PluginFrontendPluginItem | null }
   | { type: 'turn_done'; response_metadata?: ResponseMetadata | null; answer: string; turn_id: number; turn_index: number; variant_index: number; variant_count: number; context_stats?: ContextTurnStats | null; output_files?: OutputFile[] }
   | { type: 'variant_selected'; turn_index: number; variant_index: number }
   | { type: 'error'; response_metadata?: ResponseMetadata | null; error?: string; message?: string; turn_id?: number; turn_index?: number; variant_index?: number; variant_count?: number; context_stats?: ContextTurnStats | null; output_files?: OutputFile[] }

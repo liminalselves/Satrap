@@ -12,26 +12,40 @@ from typing import Any
 
 from satrap.core.type.plugin.config import ConfigField, schema_to_payload
 
-FRONTEND_SLOTS = ("chat-bar", "chat-setting", "plugin-detail")
+FRONTEND_SLOTS = ("chat-bar", "chat-setting", "plugin-detail", "chat-dock", "chat-sidebar")
 """允许插件声明的前端宿主挂载点"""
 
 CHAT_BAR_DISPLAYS = ("inline", "collapsed")
 """chat-bar 挂载点支持的展示位置: 栏内常显或右侧面板收起"""
 
+CHAT_DOCK_DISPLAYS = ("always", "active", "auto")
+"""chat-dock 挂载点支持的显示策略: 常驻, 仅存在活动内容, 或由侧栏开关自动收敛"""
+
 INLINE_ALLOWED_TYPES = frozenset({"ring", "badge", "toggle", "button"})
 """chat-bar inline 位置允许的紧凑组件白名单"""
 
-ALL_COMPONENT_TYPES = frozenset({"ring", "badge", "line-item", "progress", "table", "button", "toggle", "select"})
+CHAT_DOCK_DISALLOWED_TYPES = frozenset({"table", "section"})
+"""chat-dock 挂载点禁止直接声明的重型组件类型"""
+
+ALL_COMPONENT_TYPES = frozenset(
+    {"ring", "badge", "line-item", "progress", "table", "button", "toggle", "select", "checklist", "section"}
+)
 """全部受控前端组件类型"""
 
 POPOVER_ALLOWED_PARENTS = frozenset({"ring", "badge"})
 """允许挂载点击浮层 popover 的父组件类型"""
 
-POPOVER_DISALLOWED_CHILDREN = frozenset({"table"})
+POPOVER_DISALLOWED_CHILDREN = frozenset({"table", "section"})
 """popover 浮层内部不允许嵌套的组件类型"""
 
 TABLE_COLUMN_KINDS = frozenset({"text", "number", "progress", "badge"})
 """表格列支持的渲染类型"""
+
+CHECKLIST_STATUSES = frozenset({"pending", "in_progress", "done", "failed", "skipped"})
+"""checklist 组件支持的步骤状态集合"""
+
+SIDEBAR_ICONS = frozenset({"list-todo", "activity", "cpu", "folder", "terminal", "puzzle", "sparkles", "layers"})
+"""chat-sidebar 插件目录项允许使用的安全图标白名单"""
 
 VALID_TONES = frozenset({"", "neutral", "teal", "green", "orange", "red", "accent"})
 """受控语义色调白名单"""
@@ -45,14 +59,42 @@ CHAT_BAR_COLLAPSED_MAX = 6
 SLOT_MAX_ITEMS: dict[str, int] = {
     "chat-setting": 8,
     "plugin-detail": 12,
+    "chat-dock": 3,
+    "chat-sidebar": 16,
 }
 """非 chat-bar 挂载点的单插件最大组件数"""
 
 POPOVER_MAX_ITEMS = 6
 """单个 popover 浮层内最多声明的组件数"""
 
-MAX_FRONTEND_DATA_BYTES = 32768
-"""单次 get_frontend_data 返回 JSON 的最大 UTF-8 字节数 (32 KiB)"""
+SECTION_MAX_CHILDREN = 10
+"""单个 section 容器内最多声明的子组件数"""
+
+MAX_FRONTEND_DATA_BYTES = 65536
+"""单次 get_frontend_data 返回 JSON 的最大 UTF-8 字节数 (64 KiB)"""
+
+
+@dataclass(frozen=True)
+class FrontendSidebarMeta:
+    """插件声明挂载到聊天右侧边栏时的目录与徽标元信息"""
+
+    title: str
+    """侧栏卡片与总览目录显示的标题"""
+    description: str = ""
+    """侧栏总览目录中的简短说明文案"""
+    icon: str = "puzzle"
+    """侧栏入口图标名, 必须属于 SIDEBAR_ICONS"""
+    badge: str = ""
+    """绑定到侧栏 get_frontend_data 返回结果的徽标模板"""
+
+    def to_payload(self) -> dict[str, Any]:
+        """转换为前端可读的侧栏元信息字典"""
+        return {
+            "title": self.title,
+            **({"description": self.description} if self.description else {}),
+            "icon": self.icon,
+            **({"badge": self.badge} if self.badge else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -106,7 +148,7 @@ class FrontendComponentDecl:
     id: str = ""
     """可选组件稳定标识"""
     display: str = ""
-    """chat-bar 下的展示形态: inline 或 collapsed, 其他插槽为空串"""
+    """chat-bar 下的 inline/collapsed, 或 chat-dock 下的 always/active/auto, 其他插槽为空串"""
     label: str = ""
     """组件主标题或文本模板"""
     value: str = ""
@@ -149,14 +191,27 @@ class FrontendComponentDecl:
     """组件级二次确认文案, 优先于动作默认 confirm"""
     visible_when: dict[str, Any] = field(default_factory=dict)
     """根据数据字段控制组件显隐的条件映射"""
+    collapsible: bool = False
+    """checklist / section 是否允许折叠"""
+    default_collapsed: bool = False
+    """checklist / section 初始渲染是否默认折叠"""
+    show_elapsed: bool = False
+    """checklist 在生成过程中是否显示已耗时指示"""
+    max_visible: int = 0
+    """checklist 默认展示的最大条目数, 0 表示完整展示"""
+    toggle_action: str = ""
+    """checklist 点击单条勾选状态时触发的白名单动作名"""
     popover: tuple[FrontendComponentDecl, ...] = ()
     """ring / badge 点击展开的浮层子组件列表"""
+    children: tuple[FrontendComponentDecl, ...] = ()
+    """section 分区容器内部包含的子组件列表"""
 
     def to_payload(self) -> dict[str, Any]:
         """转换为前端可渲染的纯 JSON 描述"""
         out: dict[str, Any] = {"type": self.type}
         for attr in ("id", "display", "label", "value", "sublabel", "now", "full", "unit",
-                     "detail", "tone", "empty_text", "title", "options_from", "action", "confirm"):
+                     "detail", "tone", "empty_text", "title", "options_from", "action", "confirm",
+                     "toggle_action"):
             val = getattr(self, attr)
             if val:
                 out[attr] = val
@@ -165,6 +220,14 @@ class FrontendComponentDecl:
         if self.type in {"ring", "progress"}:
             out["warn_at"] = self.warn_at
             out["danger_at"] = self.danger_at
+        if self.collapsible:
+            out["collapsible"] = True
+        if self.default_collapsed:
+            out["default_collapsed"] = True
+        if self.show_elapsed:
+            out["show_elapsed"] = True
+        if self.max_visible > 0:
+            out["max_visible"] = self.max_visible
         if self.columns:
             out["columns"] = [col.to_payload() for col in self.columns]
         if self.options:
@@ -177,6 +240,8 @@ class FrontendComponentDecl:
             out["visible_when"] = deepcopy(self.visible_when)
         if self.popover:
             out["popover"] = [item.to_payload() for item in self.popover]
+        if self.children:
+            out["children"] = [item.to_payload() for item in self.children]
         return out
 
 
@@ -188,13 +253,18 @@ class FrontendSpec:
     """按挂载点索引的受控组件声明"""
     actions: dict[str, FrontendActionDecl] = field(default_factory=lambda: dict[str, FrontendActionDecl]())
     """插件白名单声明的前端触发动作"""
+    sidebar: FrontendSidebarMeta | None = None
+    """插件挂载到 chat-sidebar 时的侧栏元信息"""
 
     def to_payload(self) -> dict[str, Any]:
         """转换为纯 JSON 可序列化的前端规格"""
-        return {
+        out: dict[str, Any] = {
             "slots": {slot: [item.to_payload() for item in items] for slot, items in self.slots.items()},
             "actions": {name: act.to_payload() for name, act in self.actions.items()},
         }
+        if self.sidebar is not None:
+            out["sidebar"] = self.sidebar.to_payload()
+        return out
 
 
 @dataclass(frozen=True)

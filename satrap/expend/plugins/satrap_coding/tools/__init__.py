@@ -154,6 +154,7 @@ def get_tools(
         database_path = Path(database).resolve() if isinstance(database, (str, Path)) and database else ""
         task_changes = TaskChangeStore(Path(data_root) / "task-changes", f"{database_path}\0{session.session_id}")
     todos = cast(dict[str, Any], state["todos"])
+    todos_path = cast("Path | None", state.get("todos_path"))
 
     if isinstance(session, AsyncSimpleSession):
         def notify_subagent(job_id: str, status: str) -> None:
@@ -199,7 +200,7 @@ def get_tools(
             AsyncEditFileTool(engine, task_changes=task_changes),
             AsyncSearchReplaceTool(engine, task_changes=task_changes),
             AsyncApplyPatchTool(engine, task_changes=task_changes),
-            AsyncTodoWriteTool(todos),
+            AsyncTodoWriteTool(todos, todos_path=todos_path),
             AsyncListDirTool(),
             AsyncGlobFilesTool(),
             AsyncGrepFilesTool(),
@@ -215,7 +216,7 @@ def get_tools(
             EditFileTool(engine, task_changes=task_changes),
             SearchReplaceTool(engine, task_changes=task_changes),
             ApplyPatchTool(engine, task_changes=task_changes),
-            TodoWriteTool(todos),
+            TodoWriteTool(todos, todos_path=todos_path),
             ListDirTool(),
             GlobFilesTool(),
             GrepFilesTool(),

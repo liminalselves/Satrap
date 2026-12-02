@@ -18,6 +18,7 @@ import sys
 from pathspec import GitIgnoreSpec
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
+from satrap.expend.plugins.satrap_coding.state import load_todos, normalize_todo_item, save_todos
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from .approval import _parse_integer_argument
@@ -379,54 +380,97 @@ class _TodoWriteToolCore(_ToolBase):
     """任务清单: 多步任务跟踪 (会话级状态)"""
 
     tool_name = "todo_write"
-    description = "管理多步任务清单：add 添加，done 完成，list 查看，clear 清空"
+    description = "管理多步任务清单：add 添加，start 开始，done 完成，fail 标记失败，skip 跳过，list 查看，clear 清空"
     params_dict = {
-        "operation": {"type": "string", "enum": ["add", "done", "list", "clear"], "description": "要执行的操作"},
+        "operation": {
+            "type": "string",
+            "enum": ["add", "start", "done", "fail", "skip", "list", "clear"],
+            "description": "要执行的操作",
+        },
         "item": {
             "anyOf": [{"type": "string"}, {"type": "array", "minItems": 1, "items": {"type": "string"}}],
             "description": "operation=add 时填写单条非空任务文本, 或按添加顺序填写非空任务文本数组",
         },
-        "index": {"type": "integer", "minimum": 1, "description": "任务序号，从 1 开始；operation=done 时填写"},
+        "index": {"type": "integer", "minimum": 1, "description": "任务序号，从 1 开始；operation=start|done|fail|skip 时填写"},
     }
 
-    def __init__(self, todos: dict[str, Any]) -> None:
+    _STATUS_LABELS = {
+        "start": ("in_progress", "已开始"),
+        "done": ("done", "已完成"),
+        "fail": ("failed", "已标记失败"),
+        "skip": ("skipped", "已跳过"),
+    }
+    _LIST_GLYPHS = {
+        "pending": " ",
+        "in_progress": "~",
+        "done": "x",
+        "failed": "!",
+        "skipped": "-",
+    }
+
+    def __init__(self, todos: dict[str, Any], todos_path: Path | None = None) -> None:
         """
         初始化 TodoWriteTool
 
         参数:
         - todos: 当前会话的清单状态, items 保存有序任务条目
+        - todos_path: 可选的持久化文件路径 (todos.json)
         """
         super().__init__()
         self.todos = todos
+        self._todos_path = todos_path
         self._lock = Lock()
         """串行化同一工具的清单操作, 使批量追加和返回序号始终一致"""
+
+    def _sync_from_disk(self) -> list[dict[str, Any]]:
+        """同步前端点击或同会话其他工具写入的持久化任务状态"""
+        items: list[dict[str, Any]] = self.todos["items"]
+        if self._todos_path is not None and self._todos_path.exists():
+            items[:] = load_todos(self._todos_path)
+        return items
+
+    def _persist_and_notify(self, items: list[dict[str, Any]]) -> None:
+        """将任务变更原子写入磁盘并通知宿主刷新前端挂载点"""
+        save_todos(self._todos_path, items)
+        host = getattr(self, "_plugin_host", None)
+        ui = getattr(host, "ui", None) if host is not None else None
+        if ui is not None:
+            ui.notify("chat-sidebar", "chat-dock")
 
     def _execute(self, operation: str, item: str | list[str] = "", index: int = 0) -> str:
         """
         执行会话内任务清单操作
 
         参数:
-        - operation: 清单操作, 支持 add, done, list, clear
+        - operation: 清单操作, 支持 add, start, done, fail, skip, list, clear
         - item: add 使用的单条文本或非空文本数组, 按输入顺序追加, 默认空字符串
-        - index: done 使用的任务序号, 从 1 开始, 默认 0 表示未提供
+        - index: start/done/fail/skip 使用的任务序号, 从 1 开始, 默认 0 表示未提供
 
         返回:
         - 操作结果或参数错误说明, 批量添加成功时逐行返回任务序号和内容
         """
         op = (operation or "").strip().lower()
         with self._lock:
-            items = self.todos["items"]
+            items = self._sync_from_disk()
             if op == "add":
                 entries = [item] if isinstance(item, str) else item
                 if not isinstance(entries, list) or not entries or any(
                     not isinstance(text, str) or not text.strip() for text in entries
                 ):
                     return "用法: todo_write operation=add item=<非空任务文本或非空任务文本数组>"
-                added = [{"text": text.strip(), "done": False} for text in entries]
+                added: list[dict[str, Any]] = []
+                for offset, text in enumerate(entries, len(items) + 1):
+                    normalized = normalize_todo_item(
+                        {"text": text.strip(), "done": False, "status": "pending"},
+                        fallback_id=f"todo-{offset}",
+                    )
+                    if normalized is not None:
+                        added.append(normalized)
                 first = len(items) + 1
                 items.extend(added)
+                self._persist_and_notify(items)
                 return "\n".join(f"任务已添加 ({number}): {entry['text']}" for number, entry in enumerate(added, first))
-            if op == "done":
+            if op in self._STATUS_LABELS:
                 parsed_index, error = _parse_integer_argument(
                     index,
                     "index",
@@ -435,17 +479,24 @@ class _TodoWriteToolCore(_ToolBase):
                 )
                 if error is not None or parsed_index is None or parsed_index > len(items):
                     return f"任务序号无效: {index} (共 {len(items)} 项)"
-                items[parsed_index - 1]["done"] = True
-                return f"任务 {parsed_index} 已完成: {items[parsed_index - 1]['text']}"
+                next_status, verb = self._STATUS_LABELS[op]
+                entry = items[parsed_index - 1]
+                entry["status"] = next_status
+                entry["done"] = next_status == "done"
+                self._persist_and_notify(items)
+                return f"任务 {parsed_index} {verb}: {entry['text']}"
             if op == "list":
                 if not items:
                     return "任务清单为空"
-                return "\n".join(
-                    f"{i}. [{'x' if t['done'] else ' '}] {t['text']}"
-                    for i, t in enumerate(items, 1)
-                )
+                lines: list[str] = []
+                for idx, entry in enumerate(items, 1):
+                    status = str(entry.get("status") or ("done" if entry.get("done") else "pending"))
+                    glyph = self._LIST_GLYPHS.get(status, "x" if entry.get("done") else " ")
+                    lines.append(f"{idx}. [{glyph}] {entry['text']}")
+                return "\n".join(lines)
             if op == "clear":
                 count = len(items)
                 items.clear()
+                self._persist_and_notify(items)
                 return f"任务清单已清空 ({count} 项)"
-        return "用法: todo_write operation=add|done|list|clear (add 需 item, done 需 index)"
+        return "用法: todo_write operation=add|start|done|fail|skip|list|clear"

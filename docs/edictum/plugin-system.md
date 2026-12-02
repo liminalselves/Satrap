@@ -246,6 +246,8 @@ schema 默认 < 全局插件配置 (.satrap/config/plugins/<name>.json) < Edictu
 - `plugin_host.telemetry`: 只读查询宿主使用量遥测 (`usage_enabled()`, `query_llm_usage(start=..., end=..., service=..., model_configs=...)`), 自动合并预聚合桶、边缘明细与内存待写队列 (含 `uncached_input_tokens` 与 `cache_write_tokens`).
 - `plugin_host.storage`: 读写当前插件专属的隔离存储目录 `.satrap/data/plugin_data/<plugin_name>/` (`read_json`, `write_json_atomic`), 自动防目录穿越并用 `FileLock` 加锁.
 - `plugin_host.config`: 读取与原子局部修补全局插件配置 (`get()`, `patch(updates)`), 走 strict schema 校验与共享配置锁.
+- `plugin_host.ui`: 在工具、命令或前端动作修改持久化状态后调用 `notify(*slots)` 提示宿主防抖推送最新挂载点视图 (`plugin_frontend_update`).
+- `plugin_host.interaction`: 通过 `available`、`ask_sync(question, options)`、`ask_async(question, options)` 复用宿主注入的 `user_input_provider` 提问通道, 与普通 `ask_user` 共享统一的 `ChatDock` 交互停靠栏.
 
 ### 2. 结构化 config_schema 与 reload_mode
 
@@ -256,9 +258,9 @@ schema 默认 < 全局插件配置 (.satrap/config/plugins/<name>.json) < Edictu
 
 插件可在 `meta.yaml` 的 `frontend` 节声明严格白名单约束的 UI 组件与动作 (不允许注入脚本或任意 HTML):
 
-- **允许挂载点 (`slots`)**: `chat-bar` (`display: inline | collapsed`; `inline` 最多 2 项且仅限 `ring` / `badge`, `collapsed` 最多 6 项)、`chat-setting` (最多 8 项)、`plugin-detail` (最多 12 项).
-- **8 类固定组件**: `ring`, `badge`, `line-item`, `progress`, `table`, `button`, `toggle`, `select`, 其中 `ring` 与 `badge` 可携带最多 6 项子组件的 `popover`. 文本插值仅支持纯数据路径 `{key}`.
-- **配套 `frontend.py`**: 提供同步函数 `get_frontend_data(context, config, *, plugin_host)` 返回不超 32 KiB 的纯 JSON 数据, 以及 `invoke_frontend_action(action, params, context, config, *, plugin_host)` 处理白名单动作 (`FrontendActionResult`). Chat 与 Control 服务分别经 `/api/chat/plugins/frontend`、`/config/plugins/{name}/frontend` 及对应 `/frontend/action` 接口调度.
+- **允许挂载点 (`slots`)**: `chat-bar` (`display: inline | collapsed`; `inline` 最多 2 项且仅限 `ring` / `badge` / `toggle` / `button`, `collapsed` 最多 6 项)、`chat-dock` (输入区上方停靠栏, `display: always | active | auto`, 最多 3 项且禁用 `table` 与 `section`)、`chat-sidebar` (右侧可伸缩插件工作区侧栏, 最多 16 项, 配合 `frontend.sidebar` 声明 `title` / `description` / `icon` / `badge`)、`chat-setting` (最多 8 项)、`plugin-detail` (最多 12 项).
+- **10 类固定组件**: `ring`, `badge`, `line-item`, `progress`, `table`, `button`, `toggle`, `select`, `checklist`, `section`, 其中 `ring` 与 `badge` 可携带最多 6 项子组件的 `popover`, `section` 可携带最多 10 项子组件 (不可嵌套 `section` 或 `popover`). 文本插值仅支持纯数据路径 `{key}`.
+- **配套 `frontend.py`**: 提供同步函数 `get_frontend_data(context, config, *, plugin_host)` 返回不超 64 KiB 的纯 JSON 数据, 以及 `invoke_frontend_action(action, params, context, config, *, plugin_host)` 处理白名单动作 (`FrontendActionResult`). Chat 与 Control 服务分别经 `/api/chat/plugins/frontend`、`/config/plugins/{name}/frontend` 及对应 `/frontend/action` 接口调度, 活跃 Chat 会话还可通过 WebSocket `plugin_frontend_update` 事件实时接收更新.
 
 ## 错误处理
 

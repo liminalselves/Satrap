@@ -76,6 +76,73 @@ commands:
   plan: "切换计划模式: /plan on 只读分析和规划, 禁止修改文件和运行本机命令; /plan off 恢复"
 mcp: {}
 
+frontend:
+  sidebar:
+    title: "任务清单"
+    description: "多步任务与阶段目标"
+    icon: "list-todo"
+    badge: "{badge_text}"
+  actions:
+    toggle_todo:
+      label: "切换任务完成状态"
+      description: "在前端勾选或取消完成指定序号的任务条目"
+      params:
+        index:
+          type: number
+          integer: true
+          minimum: 1
+          label: "任务序号"
+          required: true
+    clear_todos:
+      label: "清空清单"
+      description: "清空当前对话的所有待办任务条目"
+      confirm: "确认清空当前对话的所有待办任务吗？"
+  slots:
+    chat-sidebar:
+      - type: section
+        title: "阶段目标"
+        collapsible: true
+        visible_when:
+          has_goal: true
+        children:
+          - type: line-item
+            label: "{goal_text}"
+            value: "{goal_status_label}"
+            sublabel: "{goal_summary}"
+            tone: "accent"
+          - type: progress
+            label: "子任务进度"
+            now: "goal_done"
+            full: "goal_total"
+            detail: "{goal_done} / {goal_total} 已完成"
+            visible_when:
+              has_goal_subtasks: true
+      - type: section
+        title: "任务进度"
+        collapsible: true
+        children:
+          - type: checklist
+            from: "todos"
+            empty_text: "当前暂无多步任务，智能体规划任务后将自动同步到这里。"
+            toggle_action: "toggle_todo"
+          - type: button
+            label: "清空清单"
+            action: "clear_todos"
+            tone: "neutral"
+            visible_when:
+              has_todos: true
+    chat-dock:
+      - type: checklist
+        display: "active"
+        from: "todos"
+        title: "{dock_title}"
+        collapsible: true
+        show_elapsed: true
+        max_visible: 5
+        toggle_action: "toggle_todo"
+        visible_when:
+          has_todos: true
+
 compatibility:
   satrap: ">=0.2,<0.3"
 

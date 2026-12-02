@@ -434,7 +434,47 @@ export interface EdictumAvailablePlugin {
   frontend?: PluginFrontendSpec | null;
 }
 
-export type PluginFrontendSlotName = 'chat-bar' | 'chat-setting' | 'plugin-detail';
+export type PluginFrontendSlotName =
+  | 'chat-bar'
+  | 'chat-setting'
+  | 'plugin-detail'
+  | 'chat-dock'
+  | 'chat-sidebar';
+
+export type PluginFrontendSidebarIcon =
+  | 'list-todo'
+  | 'activity'
+  | 'cpu'
+  | 'folder'
+  | 'terminal'
+  | 'puzzle'
+  | 'sparkles'
+  | 'layers';
+
+export interface PluginFrontendSidebarMeta {
+  title: string;
+  description?: string;
+  icon: PluginFrontendSidebarIcon | string;
+  badge?: string;
+}
+
+export type PluginFrontendChecklistStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'done'
+  | 'failed'
+  | 'skipped';
+
+export interface PluginFrontendChecklistItem {
+  id?: string;
+  index?: number;
+  title?: string;
+  text?: string;
+  status?: PluginFrontendChecklistStatus | string;
+  done?: boolean;
+  start?: string;
+  detail?: string;
+}
 
 export interface PluginFrontendColumn {
   key: string;
@@ -458,12 +498,14 @@ export type PluginFrontendComponentType =
   | 'table'
   | 'button'
   | 'toggle'
-  | 'select';
+  | 'select'
+  | 'checklist'
+  | 'section';
 
 export interface PluginFrontendComponentDecl {
   type: PluginFrontendComponentType;
   id?: string;
-  display?: 'inline' | 'collapsed';
+  display?: 'inline' | 'collapsed' | 'always' | 'active' | 'auto';
   label?: string;
   value?: string;
   sublabel?: string;
@@ -485,18 +527,26 @@ export interface PluginFrontendComponentDecl {
   payload?: Record<string, unknown>;
   confirm?: string;
   visible_when?: Record<string, unknown>;
+  collapsible?: boolean;
+  default_collapsed?: boolean;
+  show_elapsed?: boolean;
+  max_visible?: number;
+  toggle_action?: string;
   popover?: PluginFrontendComponentDecl[];
+  children?: PluginFrontendComponentDecl[];
 }
 
 export interface PluginFrontendSpec {
   slots: Partial<Record<PluginFrontendSlotName, PluginFrontendComponentDecl[]>>;
   actions: Record<string, PluginFrontendActionDecl>;
+  sidebar?: PluginFrontendSidebarMeta;
 }
 
 export interface PluginFrontendPluginItem {
   plugin: string;
   version: string;
   description: string;
+  sidebar?: PluginFrontendSidebarMeta;
   components: PluginFrontendComponentDecl[];
   actions: Record<string, PluginFrontendActionDecl>;
   data: Record<string, unknown>;

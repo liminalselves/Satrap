@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from satrap.core.plugin_interop.telemetry import TelemetryAccess
     from satrap.core.plugin_interop.storage import PluginStorageAccess
     from satrap.core.plugin_interop.config_access import PluginConfigAccess
+    from satrap.core.plugin_interop.interaction import PluginInteractionAccess
+    from satrap.core.plugin_interop.ui import PluginUiAccess
     from satrap.core.type.plugin.background import BackgroundJobNotice
 
     SessionType = SimpleSession | AsyncSimpleSession
@@ -488,6 +490,33 @@ class PluginHost:
         reader = cast("ModelConfigReader | None", getattr(session, "plugin_model_manager", None))
         return PluginConfigAccess(self._owner, _models=reader)
 
+    @property
+    def ui(self) -> PluginUiAccess:
+        """
+        取得受控前端挂载点刷新通知接口
+
+        返回:
+        - 绑定当前插件名称和会话刷新回调的 UI 接口
+        """
+        from satrap.core.plugin_interop.ui import PluginUiAccess
+
+        session = self._runtime().session()
+        notifier = cast("Callable[[str, tuple[str, ...]], None] | None", getattr(session, "plugin_frontend_notifier", None))
+        return PluginUiAccess(self._owner, _notifier=notifier)
+
+    @property
+    def interaction(self) -> PluginInteractionAccess:
+        """
+        取得受控用户交互问答接口
+
+        返回:
+        - 绑定当前会话用户输入通道的交互入口
+        """
+        from satrap.core.plugin_interop.interaction import PluginInteractionAccess
+
+        session = self._runtime().session()
+        return PluginInteractionAccess(_session=session)
+
 
 @dataclass(frozen=True)
 class StandalonePluginHost:
@@ -503,6 +532,10 @@ class StandalonePluginHost:
     """宿主插件全局配置管理器"""
     _catalog: PluginCatalog | None = None
     """宿主插件目录"""
+    _environment: EnvironmentSnapshot | None = None
+    """可选的当前对话工作区环境快照"""
+    _ui_notifier: Callable[[str, tuple[str, ...]], None] | None = None
+    """可选的宿主前端刷新通知回调"""
 
     @property
     def models(self) -> ModelCatalogAccess:
@@ -537,9 +570,23 @@ class StandalonePluginHost:
             _models=self._model_reader,
         )
 
+    @property
+    def ui(self) -> PluginUiAccess:
+        """返回受控前端挂载点刷新通知接口"""
+        from satrap.core.plugin_interop.ui import PluginUiAccess
+
+        return PluginUiAccess(self._owner, _notifier=self._ui_notifier)
+
+    @property
+    def interaction(self) -> PluginInteractionAccess:
+        """无活跃会话时返回不可用但安全的用户交互接口"""
+        from satrap.core.plugin_interop.interaction import PluginInteractionAccess
+
+        return PluginInteractionAccess(_session=None)
+
     def environment_snapshot(self) -> EnvironmentSnapshot:
-        """无活跃会话时返回空环境快照"""
-        return EnvironmentSnapshot()
+        """返回注入的环境快照, 未绑定对话工作区时返回空快照"""
+        return self._environment if self._environment is not None else EnvironmentSnapshot()
 
     @property
     def plugins(self) -> PluginAccess:

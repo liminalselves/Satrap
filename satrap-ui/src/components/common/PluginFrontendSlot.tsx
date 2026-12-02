@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Circle, Pause, SkipForward, XCircle } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { Badge, Button, Card, Modal, Switch, type Tone } from '@/components/kit';
 import { Select as KitSelect, type SelectOption } from '@/components/kit/Select';
@@ -7,6 +7,7 @@ import { PluginConfigFields } from './PluginConfigFields';
 import type {
   EdictumPluginConfigField,
   PluginFrontendActionDecl,
+  PluginFrontendChecklistItem,
   PluginFrontendColumn,
   PluginFrontendComponentDecl,
   PluginFrontendPluginItem,
@@ -18,6 +19,8 @@ export interface PluginFrontendSlotProps {
   compact?: boolean;
   emptyText?: string;
   className?: string;
+  elapsedLabel?: string;
+  onOpenSidebar?: (pluginName: string) => void;
   onInvokeAction: (
     pluginName: string,
     action: string,
@@ -139,7 +142,7 @@ export function planActionTrigger(
   return { resolved, missingKeys, confirmText };
 }
 
-function componentVisible(comp: PluginFrontendComponentDecl, data: Record<string, unknown>): boolean {
+export function componentVisible(comp: PluginFrontendComponentDecl, data: Record<string, unknown>): boolean {
   const conditions = comp.visible_when;
   if (!conditions) return true;
   return Object.entries(conditions).every(([key, expected]) => {
@@ -366,6 +369,219 @@ function RingTrigger({
   );
 }
 
+function ChecklistStatusIcon({ status }: { status: string }) {
+  if (status === 'in_progress') {
+    return <Pause className="h-3.5 w-3.5 shrink-0 text-accent" aria-label="进行中" />;
+  }
+  if (status === 'done') {
+    return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-green" aria-label="已完成" />;
+  }
+  if (status === 'failed') {
+    return <XCircle className="h-3.5 w-3.5 shrink-0 text-red" aria-label="失败" />;
+  }
+  if (status === 'skipped') {
+    return <SkipForward className="h-3.5 w-3.5 shrink-0 text-fg-3" aria-label="已跳过" />;
+  }
+  return <Circle className="h-3.5 w-3.5 shrink-0 text-fg-3" aria-label="待办" />;
+}
+
+interface NormalizedChecklistEntry {
+  id: string;
+  index: number;
+  title: string;
+  status: string;
+  detail: string;
+}
+
+function normalizeChecklistItems(rawList: unknown): NormalizedChecklistEntry[] {
+  if (!Array.isArray(rawList)) return [];
+  const entries: NormalizedChecklistEntry[] = [];
+  rawList.forEach((raw, idx) => {
+    if (typeof raw === 'string') {
+      const title = raw.trim();
+      if (title) entries.push({ id: `item-${idx + 1}`, index: idx + 1, title, status: 'pending', detail: '' });
+      return;
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as PluginFrontendChecklistItem;
+      const title = String(obj.title ?? obj.text ?? '').trim();
+      if (!title) return;
+      const status = String(obj.status || (obj.done ? 'done' : 'pending')).toLowerCase();
+      const index = typeof obj.index === 'number' && Number.isFinite(obj.index) ? obj.index : idx + 1;
+      entries.push({
+        id: String(obj.id || `item-${index}`),
+        index,
+        title,
+        status,
+        detail: String(obj.detail ?? ''),
+      });
+    }
+  });
+  return entries;
+}
+
+function ChecklistView({
+  pluginName,
+  comp,
+  data,
+  compact,
+  busyAction,
+  elapsedLabel,
+  onOpenSidebar,
+  onTrigger,
+}: {
+  pluginName: string;
+  comp: PluginFrontendComponentDecl;
+  data: Record<string, unknown>;
+  compact?: boolean;
+  busyAction: string | null;
+  elapsedLabel?: string;
+  onOpenSidebar?: (pluginName: string) => void;
+  onTrigger: (
+    pluginName: string,
+    comp: PluginFrontendComponentDecl,
+    scopeData: Record<string, unknown>,
+    extra?: Record<string, unknown>,
+  ) => void;
+}) {
+  const [collapsed, setCollapsed] = useState(Boolean(comp.default_collapsed));
+  const [showAll, setShowAll] = useState(false);
+
+  const items = normalizeChecklistItems(lookupPath(data, comp.from || ''));
+  if (items.length === 0) {
+    return comp.empty_text ? <p className="text-xs text-fg-3">{interpolateTemplate(comp.empty_text, data)}</p> : null;
+  }
+
+  const doneCount = items.filter((entry) => entry.status === 'done').length;
+  const resolvedTitle = interpolateTemplate(comp.title, data) || `${doneCount}/${items.length} steps`;
+  const hasElapsed = Boolean(comp.show_elapsed && elapsedLabel);
+  const toggleAction = comp.toggle_action || '';
+  const isToggleBusy = Boolean(toggleAction && busyAction === `${pluginName}:${toggleAction}`);
+  const limit = !showAll && comp.max_visible && comp.max_visible > 0 && items.length > comp.max_visible
+    ? comp.max_visible
+    : items.length;
+  const visibleItems = items.slice(0, limit);
+  const hiddenCount = items.length - visibleItems.length;
+
+  const headerContent = (
+    <div className="flex min-w-0 items-center gap-2 text-xs text-fg-2">
+      {hasElapsed && (
+        <>
+          <span className="truncate font-medium text-fg-2">运行了 {elapsedLabel}</span>
+          <span className="text-fg-4">&gt;</span>
+        </>
+      )}
+      <span className="inline-flex items-center gap-1.5 font-medium text-fg-2">
+        <span className="inline-block h-3 w-3 rounded-full border-2 border-fg-3" />
+        <span className="num">{resolvedTitle}</span>
+      </span>
+    </div>
+  );
+
+  return (
+    <div className="space-y-1.5">
+      {(comp.collapsible || comp.title || hasElapsed) && (
+        comp.collapsible ? (
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setCollapsed((prev) => !prev)}
+              aria-expanded={!collapsed}
+              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-glass"
+            >
+              {headerContent}
+              {collapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+              )}
+            </button>
+            {onOpenSidebar && (
+              <button
+                type="button"
+                onClick={() => onOpenSidebar(pluginName)}
+                className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
+              >
+                侧栏
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 px-1">
+            {headerContent}
+            {onOpenSidebar && (
+              <button
+                type="button"
+                onClick={() => onOpenSidebar(pluginName)}
+                className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
+              >
+                侧栏
+              </button>
+            )}
+          </div>
+        )
+      )}
+
+      {!collapsed && (
+        <div className={cn('rounded-xl border border-line/70 bg-glass/60', compact ? 'px-2.5 py-1.5' : 'px-3 py-2')}>
+          <ul className="space-y-1.5">
+            {visibleItems.map((entry) => {
+              const isDone = entry.status === 'done';
+              const isSkipped = entry.status === 'skipped';
+              const isFailed = entry.status === 'failed';
+              const toggleComp: PluginFrontendComponentDecl | null = toggleAction
+                ? { ...comp, action: toggleAction, payload: { ...(comp.payload || {}), index: entry.index } }
+                : null;
+              return (
+                <li key={entry.id} className="flex items-start gap-2 text-xs leading-5">
+                  {toggleComp ? (
+                    <button
+                      type="button"
+                      disabled={isToggleBusy}
+                      aria-label={`切换任务 ${entry.title}`}
+                      onClick={() => onTrigger(pluginName, toggleComp, { ...data, index: entry.index, id: entry.id })}
+                      className="mt-0.5 inline-flex shrink-0 cursor-pointer items-center justify-center rounded transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <ChecklistStatusIcon status={entry.status} />
+                    </button>
+                  ) : (
+                    <span className="mt-0.5 inline-flex shrink-0 items-center justify-center">
+                      <ChecklistStatusIcon status={entry.status} />
+                    </span>
+                  )}
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 break-words',
+                      isDone && 'text-fg-3 line-through',
+                      isSkipped && 'text-fg-4 line-through',
+                      isFailed && 'text-red',
+                      !isDone && !isSkipped && !isFailed && 'text-fg-2',
+                    )}
+                  >
+                    {entry.title}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          {hiddenCount > 0 && (
+            <div className="mt-2 flex items-center justify-between border-t border-line/50 pt-1.5 text-[11px] text-fg-3">
+              <span>还有 {hiddenCount} 项未展开</span>
+              <button
+                type="button"
+                onClick={() => (onOpenSidebar ? onOpenSidebar(pluginName) : setShowAll(true))}
+                className="cursor-pointer font-medium text-accent hover:underline"
+              >
+                {onOpenSidebar ? `在侧栏查看 (${items.length})` : `展开全部 (${items.length})`}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ComponentNode({
   pluginName,
   comp,
@@ -373,6 +589,8 @@ function ComponentNode({
   actions,
   compact,
   busyAction,
+  elapsedLabel,
+  onOpenSidebar,
   onTrigger,
 }: {
   pluginName: string;
@@ -381,6 +599,8 @@ function ComponentNode({
   actions: Record<string, PluginFrontendActionDecl>;
   compact?: boolean;
   busyAction: string | null;
+  elapsedLabel?: string;
+  onOpenSidebar?: (pluginName: string) => void;
   onTrigger: (
     pluginName: string,
     comp: PluginFrontendComponentDecl,
@@ -389,6 +609,7 @@ function ComponentNode({
   ) => void;
 }) {
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [sectionCollapsed, setSectionCollapsed] = useState(Boolean(comp.default_collapsed));
   const popoverRef = useRef<HTMLDivElement>(null);
   const selectId = useId();
 
@@ -410,8 +631,8 @@ function ComponentNode({
     };
   }, [popoverOpen]);
 
-  // 处理数组循环展开 (table 除外, table 自己消费 from)
-  if (comp.from && comp.type !== 'table') {
+  // 处理数组循环展开 (table 与 checklist 各自直接消费 from)
+  if (comp.from && comp.type !== 'table' && comp.type !== 'checklist') {
     const rawList = lookupPath(data, comp.from);
     const arr = Array.isArray(rawList) ? rawList : [];
     if (arr.length === 0) {
@@ -434,6 +655,8 @@ function ComponentNode({
               actions={actions}
               compact={compact}
               busyAction={busyAction}
+              elapsedLabel={elapsedLabel}
+              onOpenSidebar={onOpenSidebar}
               onTrigger={onTrigger}
             />
           );
@@ -445,6 +668,68 @@ function ComponentNode({
   if (!componentVisible(comp, data)) return null;
 
   const isBusy = Boolean(comp.action && busyAction === `${pluginName}:${comp.action}`);
+
+  if (comp.type === 'section') {
+    const title = interpolateTemplate(comp.title || comp.label, data);
+    const children = comp.children || [];
+    if (children.length === 0) return null;
+    return (
+      <div className="space-y-2 rounded-xl border border-line/70 bg-glass/50 p-2.5">
+        {title && (
+          comp.collapsible ? (
+            <button
+              type="button"
+              onClick={() => setSectionCollapsed((prev) => !prev)}
+              aria-expanded={!sectionCollapsed}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs font-semibold text-fg"
+            >
+              <span className="truncate">{title}</span>
+              {sectionCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+              )}
+            </button>
+          ) : (
+            <div className="text-xs font-semibold text-fg">{title}</div>
+          )
+        )}
+        {!sectionCollapsed && (
+          <div className="space-y-2">
+            {children.map((child, idx) => (
+              <ComponentNode
+                key={`${child.id || child.type}-${idx}`}
+                pluginName={pluginName}
+                comp={child}
+                data={data}
+                actions={actions}
+                compact={compact}
+                busyAction={busyAction}
+                elapsedLabel={elapsedLabel}
+                onOpenSidebar={onOpenSidebar}
+                onTrigger={onTrigger}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (comp.type === 'checklist') {
+    return (
+      <ChecklistView
+        pluginName={pluginName}
+        comp={comp}
+        data={data}
+        compact={compact}
+        busyAction={busyAction}
+        elapsedLabel={elapsedLabel}
+        onOpenSidebar={onOpenSidebar}
+        onTrigger={onTrigger}
+      />
+    );
+  }
 
   if (comp.type === 'ring' || comp.type === 'badge') {
     const hasPopover = Boolean(comp.popover && comp.popover.length > 0);
@@ -645,6 +930,8 @@ export function PluginFrontendSlot({
   compact = false,
   emptyText,
   className,
+  elapsedLabel,
+  onOpenSidebar,
   onInvokeAction,
 }: PluginFrontendSlotProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -735,6 +1022,8 @@ export function PluginFrontendSlot({
                     actions={item.actions}
                     compact={compact}
                     busyAction={busyAction}
+                    elapsedLabel={elapsedLabel}
+                    onOpenSidebar={onOpenSidebar}
                     onTrigger={handleTrigger}
                   />
                 ))}
@@ -758,6 +1047,8 @@ export function PluginFrontendSlot({
                   actions={item.actions}
                   compact={compact}
                   busyAction={busyAction}
+                  elapsedLabel={elapsedLabel}
+                  onOpenSidebar={onOpenSidebar}
                   onTrigger={handleTrigger}
                 />
               ))}

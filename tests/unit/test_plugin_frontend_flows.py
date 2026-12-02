@@ -4,13 +4,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 import satrap.core.backend.control_server as control_server
 from satrap.core.framework.BackGroundManager import ModelConfigManager
-from satrap.core.plugin_interop import StandalonePluginHost
+from satrap.core.plugin_interop import PluginInteractionAccess, PluginUiAccess, StandalonePluginHost
+from satrap.core.plugin_interop.environment import EnvironmentSnapshot
 from satrap.core.storage.layout import StorageLayout
 from satrap.core.type.model_config import LLMConfig
 from satrap.core.type.plugin.frontend import FrontendViewContext
@@ -216,7 +217,7 @@ def test_plugin_frontend_runtime_isolation_size_limit_and_action(tmp_path: Path,
         "big_ui",
         frontend_py=(
             "def get_frontend_data(ctx, cfg, *, plugin_host):\n"
-            "    return {'blob': 'x' * 40000}\n"
+            "    return {'blob': 'x' * 70000}\n"
         ),
     )
     slow_dir = _write_demo_plugin(
@@ -375,8 +376,10 @@ def test_chat_and_control_frontend_endpoints(tmp_path: Path, monkeypatch: pytest
         )
         resp_get = await control_server._route_plugin_config(ctx_get)
         assert resp_get is not None
-        code, data = resp_get
+        code, raw_data = resp_get
         assert code == 200
+        assert isinstance(raw_data, dict)
+        data = cast(dict[str, Any], raw_data)
         assert data["items"][0]["data"]["status_text"] == "enforce=False"
 
         post_bytes = json.dumps({"action": "toggle_enforce", "params": {"enabled": True}, "slot": "plugin-detail"}).encode("utf-8")
@@ -390,11 +393,134 @@ def test_chat_and_control_frontend_endpoints(tmp_path: Path, monkeypatch: pytest
         )
         resp_post = await control_server._route_plugin_config(ctx_post)
         assert resp_post is not None
-        code2, data2 = resp_post
+        code2, raw_data2 = resp_post
         assert code2 == 200
+        assert isinstance(raw_data2, dict)
+        data2 = cast(dict[str, Any], raw_data2)
         assert data2["ok"] is True
         assert data2["config_updated"] is True
         assert data2["data"]["status_text"] == "enforce=True"
         assert applied == ["ok_ui"]
 
     asyncio.run(_run_control_checks())
+
+
+def test_parse_dock_sidebar_checklist_and_section_rules() -> None:
+    """校验 chat-dock, chat-sidebar, sidebar 元信息, checklist 与 section 的解析和非法约束"""
+    valid = parse_frontend_spec(
+        {
+            "name": "coding_demo",
+            "frontend": {
+                "sidebar": {
+                    "title": "任务侧栏",
+                    "description": "多步任务与目标",
+                    "icon": "list-todo",
+                    "badge": "{badge_text}",
+                },
+                "actions": {
+                    "toggle_todo": {
+                        "label": "切换",
+                        "params": {"index": {"type": "number", "integer": True, "minimum": 1, "required": True}},
+                    },
+                },
+                "slots": {
+                    "chat-dock": [
+                        {
+                            "type": "checklist",
+                            "display": "active",
+                            "from": "todos",
+                            "title": "{dock_title}",
+                            "collapsible": True,
+                            "show_elapsed": True,
+                            "max_visible": 5,
+                            "toggle_action": "toggle_todo",
+                        },
+                    ],
+                    "chat-sidebar": [
+                        {
+                            "type": "section",
+                            "title": "任务",
+                            "collapsible": True,
+                            "children": [
+                                {"type": "checklist", "from": "todos", "toggle_action": "toggle_todo"},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+    )
+    assert valid is not None
+    assert valid.sidebar is not None
+    assert valid.sidebar.icon == "list-todo"
+    assert valid.slots["chat-dock"][0].display == "active"
+    assert valid.slots["chat-dock"][0].show_elapsed is True
+    assert valid.slots["chat-sidebar"][0].children[0].type == "checklist"
+
+    # 声明 chat-sidebar 未写 sidebar 时自动补充默认标题
+    fallback = parse_frontend_spec({"name": "fallback_p", "frontend": {"slots": {"chat-sidebar": [{"type": "line-item", "label": "k", "value": "v"}]}}})
+    assert fallback is not None and fallback.sidebar is not None and fallback.sidebar.title == "fallback_p"
+
+    # 非法 sidebar 图标拒绝
+    with pytest.raises(ValueError, match="icon"):
+        parse_frontend_spec({"frontend": {"sidebar": {"title": "t", "icon": "evil"}}})
+
+    # chat-dock 禁用 table / section
+    with pytest.raises(ValueError, match="不支持"):
+        parse_frontend_spec({"frontend": {"slots": {"chat-dock": [{"type": "table", "from": "rows", "columns": [{"key": "a", "label": "A"}]}]}}})
+
+    # section 不可嵌套 section, 不可在 popover 内出现 section
+    with pytest.raises(ValueError, match="嵌套"):
+        parse_frontend_spec({"frontend": {"slots": {"chat-sidebar": [{"type": "section", "title": "A", "children": [{"type": "section", "title": "B", "children": [{"type": "line-item", "label": "x"}]}]}]}}})
+
+    with pytest.raises(ValueError, match="popover"):
+        parse_frontend_spec({"frontend": {"slots": {"chat-bar": [{"type": "badge", "label": "x", "popover": [{"type": "section", "title": "B", "children": [{"type": "line-item", "label": "y"}]}]}]}}})
+
+    # checklist 缺少 from 或引用未声明 toggle_action 拒绝
+    with pytest.raises(ValueError, match="from"):
+        parse_frontend_spec({"frontend": {"slots": {"chat-dock": [{"type": "checklist"}]}}})
+
+    with pytest.raises(ValueError, match="toggle_action"):
+        parse_frontend_spec({"frontend": {"slots": {"chat-dock": [{"type": "checklist", "from": "todos", "toggle_action": "nope"}]}}})
+
+
+def test_plugin_host_ui_and_interaction_capabilities() -> None:
+    """PluginUiAccess 与 PluginInteractionAccess 安全包装, 异常隔离与同步/异步提问"""
+    notified: list[tuple[str, tuple[str, ...]]] = []
+    ui = PluginUiAccess("demo", _notifier=lambda name, slots: notified.append((name, slots)))
+    ui.notify("chat-sidebar", "chat-dock")
+    assert notified == [("demo", ("chat-sidebar", "chat-dock"))]
+
+    with pytest.raises(ValueError, match="slot"):
+        ui.notify("bad-slot")
+
+    # notifier 抛出异常不应击穿调用方
+    PluginUiAccess("demo", _notifier=lambda _n, _s: (_ for _ in ()).throw(RuntimeError("boom"))).notify("chat-dock")
+
+    class _SyncSession:
+        def user_input_provider(self, question: str, options: list[str] | None = None) -> str:
+            return f"{question}|{'/'.join(options or [])}"
+
+    class _LegacySyncSession:
+        def user_input_provider(self, question: str) -> str:
+            return question
+
+    class _AsyncSession:
+        async def user_input_provider(self, question: str, options: list[str] | None = None) -> str:
+            return f"async:{question}:{options}"
+
+    inter_sync = PluginInteractionAccess(_session=_SyncSession())  # type: ignore[arg-type]
+    assert inter_sync.available is True
+    assert inter_sync.ask_sync("选哪个?", ["A", "B"]) == "选哪个?|A/B"
+
+    inter_legacy = PluginInteractionAccess(_session=_LegacySyncSession())  # type: ignore[arg-type]
+    assert inter_legacy.ask_sync("确认?", ["是", "否"]) == "确认? 可选: 1. 是  2. 否"
+
+    inter_async = PluginInteractionAccess(_session=_AsyncSession())  # type: ignore[arg-type]
+    assert asyncio.run(inter_async.ask_async("异步问题?", ["X"])) == "async:异步问题?:['X']"
+
+    env = EnvironmentSnapshot(scope="chat:s1")
+    standalone = StandalonePluginHost("demo", _environment=env)
+    assert standalone.environment_snapshot() is env
+    assert standalone.interaction.available is False
+    assert standalone.interaction.ask_sync("q") is None

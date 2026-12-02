@@ -6,7 +6,7 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import { conversationBoundaryReached, restoreConversation, sidebarConversationVisible } from './conversations';
 import { MediaAttachment } from './MediaAttachment';
 import { useChatScroll } from './useChatScroll';
-import { PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
+import { interpolateTemplate, PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
 import { chatPluginFrontendApi } from '@/api/pluginFrontend';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -38,7 +38,9 @@ import {
   type ProjectItem,
   type ToolCall,
 } from '@/api/chat';
-import { AskUserPanel, type PendingUserInput } from './AskUserPanel';
+import type { PendingUserInput } from './AskUserPanel';
+import { ChatDock } from './ChatDock';
+import { ChatRightSidebar } from './ChatRightSidebar';
 import { ChatComposer, type ChatComposerHandle } from './ChatComposer';
 import {
   applyStreamingDeltas,
@@ -240,8 +242,14 @@ export function Chat() {
   const [pluginsLoaded, setPluginsLoaded] = useState(false);
   // 插件配置保存后递增, 用于主动刷新空的预加载会话
   const [pluginConfigRevision, setPluginConfigRevision] = useState(0);
-  // 插件声明式 chat-bar 渲染项
+  // 插件声明式 chat-bar / chat-dock / chat-sidebar 渲染项
   const [chatBarItems, setChatBarItems] = useState<PluginFrontendPluginItem[]>([]);
+  const [chatDockItems, setChatDockItems] = useState<PluginFrontendPluginItem[]>([]);
+  const [chatSidebarItems, setChatSidebarItems] = useState<PluginFrontendPluginItem[]>([]);
+  const [rightSidebarOpen, setRightSidebarOpen] = useState(false);
+  const [activeSidebarPlugin, setActiveSidebarPlugin] = useState<string | null>(null);
+  const [elapsedLabel, setElapsedLabel] = useState('');
+  const turnStartedAtRef = useRef<number | null>(null);
   const refreshChatBarRef = useRef<() => void>(() => {});
   // 能力弹窗当前查看的插件名 (null = 关闭)
   const [capabilityPlugin, setCapabilityPlugin] = useState<string | null>(null);
@@ -783,6 +791,22 @@ export function Chat() {
             return next;
           });
           break;
+        case 'plugin_frontend_update': {
+          const targetId = event.conversation_id ?? conversationId;
+          if (activeRef.current && activeRef.current.id !== targetId) break;
+          const applySlotUpdate = (prev: PluginFrontendPluginItem[]) => {
+            if (!event.item) return prev.filter((item) => item.plugin !== event.plugin);
+            const idx = prev.findIndex((item) => item.plugin === event.plugin);
+            if (idx < 0) return [...prev, event.item];
+            const next = prev.slice();
+            next[idx] = event.item;
+            return next;
+          };
+          if (event.slot === 'chat-bar') setChatBarItems(applySlotUpdate);
+          else if (event.slot === 'chat-dock') setChatDockItems(applySlotUpdate);
+          else if (event.slot === 'chat-sidebar') setChatSidebarItems(applySlotUpdate);
+          break;
+        }
         case 'turn_done': {
           flushStreamingDeltas();
           updateStreamingMessage((message) => {
@@ -2062,15 +2086,40 @@ export function Chat() {
     setPluginConfigRevision((revision) => revision + 1);
   }, []);
 
+  useEffect(() => {
+    if (!generating) {
+      turnStartedAtRef.current = null;
+      setElapsedLabel('');
+      return;
+    }
+    const startedAt = turnStartedAtRef.current ?? Date.now();
+    turnStartedAtRef.current = startedAt;
+    const formatElapsed = (ms: number) => {
+      const secs = Math.max(1, Math.floor(ms / 1000));
+      if (secs < 60) return `${secs}秒`;
+      return `${Math.floor(secs / 60)}分钟`;
+    };
+    setElapsedLabel(formatElapsed(Date.now() - startedAt));
+    const timer = window.setInterval(() => {
+      setElapsedLabel(formatElapsed(Date.now() - startedAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [generating]);
+
   const refreshChatBar = useCallback(async (signal?: AbortSignal) => {
     try {
       const conversation = activeId && activeId !== '__draft__' ? activeId : '';
-      const res = await chatPluginFrontendApi.getSlot(
-        'chat-bar',
-        { conversation, model: settings.model },
-        signal,
-      );
-      if (!signal?.aborted) setChatBarItems(res.items || []);
+      const params = { conversation, model: settings.model };
+      const [barRes, dockRes, sidebarRes] = await Promise.all([
+        chatPluginFrontendApi.getSlot('chat-bar', params, signal),
+        chatPluginFrontendApi.getSlot('chat-dock', params, signal),
+        chatPluginFrontendApi.getSlot('chat-sidebar', params, signal),
+      ]);
+      if (!signal?.aborted) {
+        setChatBarItems(barRes.items || []);
+        setChatDockItems(dockRes.items || []);
+        setChatSidebarItems(sidebarRes.items || []);
+      }
     } catch (error) {
       if (!signal?.aborted) console.error('[Chat] 读取插件前端状态失败:', error);
     }
@@ -2086,6 +2135,15 @@ export function Chat() {
     void refreshChatBar(controller.signal);
     return () => controller.abort();
   }, [backendUnavailable, pluginsLoaded, defaultsLoaded, activeId, refreshChatBar, plugins, pluginConfigRevision]);
+
+  useEffect(() => {
+    if (chatSidebarItems.length === 0) {
+      setRightSidebarOpen(false);
+      setActiveSidebarPlugin(null);
+    } else if (activeSidebarPlugin && !chatSidebarItems.some((item) => item.plugin === activeSidebarPlugin)) {
+      setActiveSidebarPlugin(null);
+    }
+  }, [chatSidebarItems, activeSidebarPlugin]);
 
   const handlePluginFrontendAction = useCallback(
     async (
@@ -2103,11 +2161,11 @@ export function Chat() {
           conversation,
           model: settings.model,
         });
-        if (slot === 'chat-bar') {
-          setChatBarItems((prev) =>
-            prev.map((item) => (item.plugin === pluginName ? { ...item, data: res.data, error: res.data_error } : item)),
-          );
-        }
+        const updateSlotState = (prev: PluginFrontendPluginItem[]) =>
+          prev.map((item) => (item.plugin === pluginName ? { ...item, data: res.data, error: res.data_error } : item));
+        if (slot === 'chat-bar') setChatBarItems(updateSlotState);
+        else if (slot === 'chat-dock') setChatDockItems(updateSlotState);
+        else if (slot === 'chat-sidebar') setChatSidebarItems(updateSlotState);
         if (res.message) toast('success', res.message);
         void refreshChatBar();
       } catch (err) {
@@ -2164,6 +2222,33 @@ export function Chat() {
     (pluginName: string, action: string, params: Record<string, unknown>) => handlePluginFrontendAction(pluginName, action, params, 'chat-bar'),
     [handlePluginFrontendAction],
   );
+  const handleDockPluginAction = useCallback(
+    (pluginName: string, action: string, params: Record<string, unknown>) => handlePluginFrontendAction(pluginName, action, params, 'chat-dock'),
+    [handlePluginFrontendAction],
+  );
+  const handleSidebarPluginAction = useCallback(
+    (pluginName: string, action: string, params: Record<string, unknown>) => handlePluginFrontendAction(pluginName, action, params, 'chat-sidebar'),
+    [handlePluginFrontendAction],
+  );
+  const handleToggleRightSidebar = useCallback(() => {
+    setRightSidebarOpen((prev) => !prev);
+  }, []);
+  const handleOpenRightSidebarPlugin = useCallback((pluginName: string) => {
+    setActiveSidebarPlugin(pluginName);
+    setRightSidebarOpen(true);
+  }, []);
+  const handleCloseRightSidebar = useCallback(() => {
+    setRightSidebarOpen(false);
+  }, []);
+  const rightSidebarBadge = useMemo(() => {
+    for (const item of chatSidebarItems) {
+      const tpl = item.sidebar?.badge;
+      if (!tpl) continue;
+      const text = interpolateTemplate(tpl, item.data).trim();
+      if (text) return text;
+    }
+    return undefined;
+  }, [chatSidebarItems]);
   const handleToggleOptions = useCallback(() => setOptionsOpen((v) => !v), []);
   const handleStopAction = useCallback(() => void handleStop(), [handleStop]);
 
@@ -2253,6 +2338,10 @@ export function Chat() {
         rounds={rounds}
         listOpen={typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches ? mobileList : listOpen}
         onToggleList={toggleSidebar}
+        rightSidebarAvailable={chatSidebarItems.length > 0}
+        rightSidebarOpen={rightSidebarOpen}
+        rightSidebarBadge={rightSidebarBadge}
+        onToggleRightSidebar={handleToggleRightSidebar}
         onToggleTheme={toggleTheme}
         onBack={handleBack}
         onSettings={openSettings}
@@ -2383,19 +2472,26 @@ export function Chat() {
                 </div>
               )}
 
-              {activePendingUserInput && (
-                <AskUserPanel
-                  request={activePendingUserInput}
-                  answer={activePendingUserAnswer}
-                  queueLength={pendingUserInputs[activeId]?.length ?? 1}
-                  submitting={answeringRequestId === activePendingUserInput.requestId}
-                  onAnswerChange={(answer) => setPendingUserAnswers((prev) => ({
+              <ChatDock
+                pendingUserInput={activePendingUserInput}
+                pendingAnswer={activePendingUserAnswer}
+                pendingQueueLength={pendingUserInputs[activeId]?.length ?? 1}
+                submittingAnswer={answeringRequestId === activePendingUserInput?.requestId}
+                onAnswerChange={(answer) => {
+                  if (!activePendingUserInput) return;
+                  setPendingUserAnswers((prev) => ({
                     ...prev,
                     [activePendingUserInput.requestId]: answer,
-                  }))}
-                  onSubmit={(answer) => void handleAnswerUserInput(answer)}
-                />
-              )}
+                  }));
+                }}
+                onSubmitAnswer={(answer) => void handleAnswerUserInput(answer)}
+                dockItems={chatDockItems}
+                sidebarItems={chatSidebarItems}
+                rightSidebarOpen={rightSidebarOpen}
+                elapsedLabel={elapsedLabel}
+                onOpenSidebar={handleOpenRightSidebarPlugin}
+                onInvokePluginAction={handleDockPluginAction}
+              />
 
               <ChatComposer
                 ref={composerRef}
@@ -2424,6 +2520,17 @@ export function Chat() {
             </div>
           </div>
         </main>
+
+        {/* 右侧插件工作区侧栏 */}
+        <ChatRightSidebar
+          open={rightSidebarOpen}
+          items={chatSidebarItems}
+          activePlugin={activeSidebarPlugin}
+          elapsedLabel={elapsedLabel}
+          onSelectPlugin={setActiveSidebarPlugin}
+          onClose={handleCloseRightSidebar}
+          onInvokeAction={handleSidebarPluginAction}
+        />
       </div>
 
       {/* 聊天设置弹窗 */}

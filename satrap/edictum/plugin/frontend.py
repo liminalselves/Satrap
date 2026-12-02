@@ -21,12 +21,16 @@ from satrap.core.type.plugin.frontend import (
     CHAT_BAR_COLLAPSED_MAX,
     CHAT_BAR_DISPLAYS,
     CHAT_BAR_INLINE_MAX,
+    CHAT_DOCK_DISALLOWED_TYPES,
+    CHAT_DOCK_DISPLAYS,
     FRONTEND_SLOTS,
     INLINE_ALLOWED_TYPES,
     MAX_FRONTEND_DATA_BYTES,
     POPOVER_ALLOWED_PARENTS,
     POPOVER_DISALLOWED_CHILDREN,
     POPOVER_MAX_ITEMS,
+    SECTION_MAX_CHILDREN,
+    SIDEBAR_ICONS,
     SLOT_MAX_ITEMS,
     TABLE_COLUMN_KINDS,
     VALID_TONES,
@@ -34,6 +38,7 @@ from satrap.core.type.plugin.frontend import (
     FrontendActionResult,
     FrontendColumnDecl,
     FrontendComponentDecl,
+    FrontendSidebarMeta,
     FrontendSpec,
     FrontendViewContext,
 )
@@ -51,6 +56,33 @@ def _parse_ratio(raw: object, default: float, field_name: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0 < raw <= 1:
         raise ValueError(f"frontend.{field_name} 必须是 (0, 1] 之间的有限数字")
     return float(raw)
+
+
+def _parse_non_negative_int(raw: object, field_name: str) -> int:
+    """解析非负整数限制项"""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{field_name} 必须是非负整数")
+    return raw
+
+
+def _parse_sidebar(raw: object) -> FrontendSidebarMeta | None:
+    """解析并校验 frontend.sidebar 侧栏元数据"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("frontend.sidebar 必须是字典")
+    spec = cast(dict[str, Any], raw)
+    title = str(spec.get("title") or "").strip()
+    if not title:
+        raise ValueError("frontend.sidebar.title 不能为空")
+    description = str(spec.get("description") or "").strip()
+    icon = str(spec.get("icon") or "puzzle").strip()
+    if icon not in SIDEBAR_ICONS:
+        raise ValueError(f"frontend.sidebar.icon 非法: {icon!r}")
+    badge = str(spec.get("badge") or "").strip()
+    return FrontendSidebarMeta(title=title, description=description, icon=icon, badge=badge)
 
 
 def _parse_actions(raw: object) -> dict[str, FrontendActionDecl]:
@@ -104,6 +136,7 @@ def _parse_component(
     slot: str,
     actions: dict[str, FrontendActionDecl],
     in_popover: bool,
+    in_section: bool = False,
     path_label: str,
 ) -> FrontendComponentDecl:
     """解析并校验单个受控前端组件"""
@@ -115,15 +148,24 @@ def _parse_component(
         raise ValueError(f"{path_label}.type 不受支持: {ctype!r}")
     if in_popover and ctype in POPOVER_DISALLOWED_CHILDREN:
         raise ValueError(f"{path_label} 在 popover 内不支持 {ctype}")
+    if in_section and ctype == "section":
+        raise ValueError(f"{path_label} 不允许在 section 内嵌套 section")
+    if slot == "chat-dock" and not in_popover and ctype in CHAT_DOCK_DISALLOWED_TYPES:
+        raise ValueError(f"{path_label} 在 chat-dock 中不支持 {ctype}")
 
     display = str(spec.get("display") or "").strip()
-    if slot == "chat-bar" and not in_popover:
+    if slot == "chat-bar" and not in_popover and not in_section:
         if not display:
             display = "collapsed"
         if display not in CHAT_BAR_DISPLAYS:
             raise ValueError(f"{path_label}.display 非法: {display!r}")
         if display == "inline" and ctype not in INLINE_ALLOWED_TYPES:
             raise ValueError(f"{path_label} 在 chat-bar inline 区域不支持组件 {ctype}")
+    elif slot == "chat-dock" and not in_popover and not in_section:
+        if not display:
+            display = "active"
+        if display not in CHAT_DOCK_DISPLAYS:
+            raise ValueError(f"{path_label}.display 非法: {display!r}")
     elif display:
         raise ValueError(f"{path_label} 不允许在 {slot} 中声明 display")
 
@@ -137,6 +179,13 @@ def _parse_component(
     if ctype in {"button", "toggle", "select"} and not action:
         raise ValueError(f"{path_label} ({ctype}) 必须绑定已声明的 action")
 
+    toggle_action = str(spec.get("toggle_action") or "").strip()
+    if toggle_action:
+        if ctype != "checklist":
+            raise ValueError(f"{path_label} ({ctype}) 不支持 toggle_action")
+        if toggle_action not in actions:
+            raise ValueError(f"{path_label}.toggle_action 引用了未声明动作: {toggle_action}")
+
     now_key = str(spec.get("now") or "").strip()
     full_key = str(spec.get("full") or "").strip()
     if ctype in {"ring", "progress"} and (not now_key or not full_key):
@@ -148,6 +197,8 @@ def _parse_component(
         if not from_key:
             raise ValueError(f"{path_label} (table) 必须提供 from 数据键")
         columns = _parse_columns(spec.get("columns"), path_label)
+    elif ctype == "checklist" and not from_key:
+        raise ValueError(f"{path_label} (checklist) 必须提供 from 数据键")
 
     options_raw = spec.get("options")
     options = tuple(str(o) for o in cast(list[object], options_raw)) if isinstance(options_raw, list) else ()
@@ -169,6 +220,8 @@ def _parse_component(
     if raw_popover is not None:
         if in_popover:
             raise ValueError(f"{path_label} 不允许嵌套 popover")
+        if in_section:
+            raise ValueError(f"{path_label} 不允许在 section 内声明 popover")
         if ctype not in POPOVER_ALLOWED_PARENTS:
             raise ValueError(f"{path_label} ({ctype}) 不支持挂载 popover")
         if not isinstance(raw_popover, list) or len(raw_popover) > POPOVER_MAX_ITEMS:
@@ -180,9 +233,31 @@ def _parse_component(
                     slot=slot,
                     actions=actions,
                     in_popover=True,
+                    in_section=in_section,
                     path_label=f"{path_label}.popover[{idx}]",
                 )
             )
+
+    raw_children = spec.get("children")
+    children: list[FrontendComponentDecl] = []
+    if raw_children is not None:
+        if ctype != "section":
+            raise ValueError(f"{path_label} ({ctype}) 不支持 children")
+        if not isinstance(raw_children, list) or not raw_children or len(raw_children) > SECTION_MAX_CHILDREN:
+            raise ValueError(f"{path_label}.children 必须是 1-{SECTION_MAX_CHILDREN} 项的数组")
+        for idx, sub in enumerate(cast(list[object], raw_children)):
+            children.append(
+                _parse_component(
+                    sub,
+                    slot=slot,
+                    actions=actions,
+                    in_popover=False,
+                    in_section=True,
+                    path_label=f"{path_label}.children[{idx}]",
+                )
+            )
+    elif ctype == "section":
+        raise ValueError(f"{path_label} (section) 必须提供非空 children")
 
     return FrontendComponentDecl(
         type=ctype,
@@ -209,7 +284,13 @@ def _parse_component(
         payload=payload,
         confirm=str(spec.get("confirm") or ""),
         visible_when=visible_when,
+        collapsible=bool(spec.get("collapsible", False)),
+        default_collapsed=bool(spec.get("default_collapsed", False)),
+        show_elapsed=bool(spec.get("show_elapsed", False)),
+        max_visible=_parse_non_negative_int(spec.get("max_visible"), f"{path_label}.max_visible"),
+        toggle_action=toggle_action,
         popover=tuple(popover),
+        children=tuple(children),
     )
 
 
@@ -232,10 +313,11 @@ def parse_frontend_spec(meta: Mapping[str, Any]) -> FrontendSpec | None:
     if frontend.get("enabled") is False:
         return None
 
+    sidebar = _parse_sidebar(frontend.get("sidebar"))
     actions = _parse_actions(frontend.get("actions"))
     raw_slots = frontend.get("slots")
     if raw_slots is None:
-        return FrontendSpec(slots={}, actions=actions) if actions else None
+        return FrontendSpec(slots={}, actions=actions, sidebar=sidebar) if (actions or sidebar) else None
     if not isinstance(raw_slots, dict):
         raise ValueError("frontend.slots 必须是字典")
 
@@ -251,6 +333,7 @@ def parse_frontend_spec(meta: Mapping[str, Any]) -> FrontendSpec | None:
                 slot=slot_name,
                 actions=actions,
                 in_popover=False,
+                in_section=False,
                 path_label=f"frontend.slots.{slot_name}[{idx}]",
             )
             for idx, item in enumerate(cast(list[object], raw_items))
@@ -268,7 +351,11 @@ def parse_frontend_spec(meta: Mapping[str, Any]) -> FrontendSpec | None:
                 raise ValueError(f"{slot_name} 组件最多允许 {limit} 项")
         slots[slot_name] = tuple(items)
 
-    return FrontendSpec(slots=slots, actions=actions)
+    if "chat-sidebar" in slots and sidebar is None:
+        fallback_title = str(meta.get("name") or "插件面板").strip() or "插件面板"
+        sidebar = FrontendSidebarMeta(title=fallback_title)
+
+    return FrontendSpec(slots=slots, actions=actions, sidebar=sidebar)
 
 
 class PluginFrontendRuntime:
