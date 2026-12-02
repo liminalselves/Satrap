@@ -10,6 +10,8 @@ import sqlite3
 from time import time
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, cast
 
+from satrap.core.plugin_interop.environment import current_worktree_id
+
 if TYPE_CHECKING:
     from .store import RunStore
 
@@ -105,11 +107,21 @@ class TurnInputStore:
         - item: 会话内经过校验的补充输入
         """
         with self.store.connect() as db:
-            cursor = db.execute("""
+            return self.insert(db, item)
+
+    def insert(self, db: sqlite3.Connection, item: TurnInput) -> bool:
+        """
+        在已有事务中受理输入, 供后台作业与终态共同提交
+
+        参数:
+        - db: 调用方持有的会话数据库事务
+        - item: 经过宿主校验并带稳定 ID 的输入
+        """
+        cursor = db.execute("""
                 INSERT INTO agent_turn_inputs(scope, id, kind, text, turn_id, variant_index, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope, id) DO NOTHING
-            """, (self.store.scope, item.id, item.kind, item.text, item.turn_id, item.variant_index, time()))
-            return cursor.rowcount == 1
+        """, (self.store.scope, item.id, item.kind, item.text, item.turn_id, item.variant_index, time()))
+        return cursor.rowcount == 1
 
     def pending(self, turn_id: int, variant_index: int) -> list[TurnInput]:
         """
@@ -122,8 +134,10 @@ class TurnInputStore:
         with self.store.connect() as db:
             rows = db.execute("""
                 SELECT * FROM agent_turn_inputs WHERE scope=? AND discarded=0 AND step_key IS NULL
-                AND (turn_id IS NULL OR (turn_id=? AND variant_index=?)) ORDER BY created_at, rowid
-            """, (self.store.scope, turn_id, variant_index)).fetchall()
+                AND (CASE WHEN turn_id IS NOT NULL THEN (turn_id=? AND variant_index=?)
+                          WHEN json_valid(text) THEN json_extract(text, '$.worktree_id') IS ?
+                          ELSE ? IS NULL END) ORDER BY created_at, rowid
+            """, (self.store.scope, turn_id, variant_index, current_worktree_id(), current_worktree_id())).fetchall()
         return [TurnInput.from_row(row) for row in rows]
 
     def has_background(self) -> bool:
@@ -132,6 +146,22 @@ class TurnInputStore:
             return db.execute("""
                 SELECT 1 FROM agent_turn_inputs WHERE scope=? AND turn_id IS NULL AND discarded=0 AND step_key IS NULL LIMIT 1
             """, (self.store.scope,)).fetchone() is not None
+
+    def next_background(self) -> TurnInput | None:
+        """取得最早尚未应用的后台输入, 供宿主绑定正确的工作树后唤醒"""
+        with self.store.connect() as db:
+            row = db.execute("""
+                SELECT * FROM agent_turn_inputs WHERE scope=? AND turn_id IS NULL AND discarded=0 AND step_key IS NULL
+                ORDER BY created_at, rowid LIMIT 1
+            """, (self.store.scope,)).fetchone()
+        return TurnInput.from_row(row) if row is not None else None
+
+    def discard_background(self, input_id: str) -> None:
+        """作废工作树已不可访问的待投递 input_id, 后台作业仍可单独查询"""
+        with self.store.connect() as db:
+            db.execute("""
+                UPDATE agent_turn_inputs SET discarded=1 WHERE scope=? AND id=? AND turn_id IS NULL AND step_key IS NULL
+            """, (self.store.scope, input_id))
 
     def saved_step(self, run_id: str, step_key: str) -> list[TurnInput]:
         """

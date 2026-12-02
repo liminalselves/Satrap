@@ -1,6 +1,7 @@
 """后台任务向当前插件宿主报告的有界完成记录"""
 
 from dataclasses import dataclass
+import json
 from typing import Literal
 
 BackgroundJobKind = Literal["subagent", "shell"]
@@ -22,8 +23,23 @@ class BackgroundJobNotice:
     """要交给主工作流的有界摘要, 完整结果留在发起插件"""
     wake: bool = True
     """结果是否交给主工作流处理, 取消等纯状态更新可关闭"""
+    worktree_id: str | None = None
+    """后台任务启动时绑定的工作树, 普通工作区任务为 None"""
 
     @property
     def input_id(self) -> str:
         """同一后台执行用于宿主投递去重的标识"""
         return f"job:{self.kind}:{self.job_id}:{self.execution}"
+
+    def input_text(self) -> str:
+        """生成供主 Agent 消费的有界通知, 保留任务工作树归属"""
+        limit = 20 * 1024 if self.kind == "subagent" else 4096
+        summary = self.summary
+        if len(summary) > limit:
+            marker = f"\n[后台通知摘要已截断, 可用 {self.kind}_control 查询任务结果]"
+            summary = summary[:limit - len(marker)] + marker
+        record = {"job_id": self.job_id, "execution": self.execution, "kind": self.kind,
+                  "status": self.status, "summary": summary}
+        if self.worktree_id:
+            record["worktree_id"] = self.worktree_id
+        return json.dumps(record, ensure_ascii=False)

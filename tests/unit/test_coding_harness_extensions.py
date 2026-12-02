@@ -1,0 +1,137 @@
+"""验证工作树、持久后台作业和只读代码导航的集成边界"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+import subprocess
+import sys
+
+import pytest
+
+from satrap.core.framework.Base.execution.inbox import TurnInputStore
+from satrap.core.framework.Base.execution.store import RunStore
+from satrap.core.plugin_interop.environment import (
+    EnvironmentSnapshot, acquire_worktree_lease, bind_environment, bind_task_worktree,
+    environment_snapshot,
+)
+from satrap.core.type.plugin.background import BackgroundJobNotice
+from satrap.display.worktrees import WorktreeStore
+from satrap.expend.plugins.satrap_coding.tools import job_store
+from satrap.expend.plugins.satrap_coding.tools.git_read import git_executable
+from satrap.expend.plugins.satrap_coding.tools.shell_jobs import ShellJobs
+from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import SubagentJobs
+
+
+def test_managed_worktree_isolates_uncommitted_files_and_rechecks_ownership(tmp_path):
+    """两个任务从同一提交隔离写入, 只回收无活引用的干净工作树"""
+    git = git_executable()
+    if git is None:
+        pytest.skip("需要本机 Git")
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    def run(*args):
+        """用测试仓库执行固定的 Git 初始化操作"""
+        subprocess.run([git, "-C", str(repository), *args], check=True, capture_output=True)
+
+    run("init", "--quiet")
+    file = repository / "source.txt"
+    file.write_bytes(b"base\n")
+    run("add", "source.txt")
+    run("-c", "user.email=unit@example.test", "-c", "user.name=Unit", "commit", "-qm", "base")
+    file.write_bytes(b"user\n")
+
+    session_root = tmp_path / "session"
+    managed = tmp_path / "managed"
+    directory = session_root / "cache" / "worktrees"
+    store = WorktreeStore(directory, managed)
+    first = store.create(repository)
+    second = store.create(repository, first.base_commit)
+    _, first_path = WorktreeStore(directory, managed).load(first.worktree_id, repository)
+    _, second_path = store.load(second.worktree_id, repository)
+    assert first_path != second_path
+    assert (first_path / "source.txt").read_bytes() == b"base\n"
+    assert (second_path / "source.txt").read_bytes() == b"base\n"
+
+    session = SimpleNamespace()
+    bind_environment(session, EnvironmentSnapshot(workspace_root=repository, session_root=session_root))
+    with bind_task_worktree(session, repository, first_path, first.worktree_id):
+        assert environment_snapshot(session).workspace_root == first_path
+        lease = acquire_worktree_lease()
+        assert lease is not None
+        with lease, pytest.raises(TimeoutError):
+            store.release(first.worktree_id, repository)
+    assert environment_snapshot(session).workspace_root == repository
+
+    (first_path / "source.txt").write_bytes(b"task\n")
+    (first_path / "new.txt").write_bytes(b"new-file\n")
+    diff = store.diff(first.worktree_id, repository)
+    assert "+task" in diff["patch"] and "+new-file" in diff["patch"] and diff["untracked"] == ["new.txt"]
+    assert file.read_bytes() == b"user\n" and (second_path / "source.txt").read_bytes() == b"base\n"
+    with pytest.raises(ValueError, match="有修改"):
+        store.release(first.worktree_id, repository)
+    with pytest.raises(ValueError, match="找不到"):
+        WorktreeStore(tmp_path / "different", managed).load(first.worktree_id, repository)
+    store.release(second.worktree_id, repository)
+    assert not second_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_background_jobs_resume_queries_without_restarting_execution(tmp_path, monkeypatch):
+    """已完成结果、部分子任务与待唤醒通知在新宿主进程中各保留一次"""
+    run_store = RunStore(tmp_path / "chat.db", "main")
+    previous = job_store.BackgroundJobStore(run_store, wake_chat=True)
+    notice = BackgroundJobNotice("old-shell", 1, "shell", "completed", "完整结果")
+    previous.save("shell", None, {"ok": True, "job_id": "old-shell", "status": "completed", "stdout": "done"}, notice=notice)
+    previous.save("shell", None, {"ok": True, "job_id": "old-shell", "status": "completed", "stdout": "done"}, notice=notice)
+    previous.save("subagent", None, {
+        "ok": True, "job_id": "old-subagent", "status": "running",
+        "results": [{"index": 1, "status": "completed", "summary": "已完成一项"}, {"index": 2, "status": "running"}],
+    })
+    monkeypatch.setattr(job_store, "_BOOT", "2" * 32)
+    observer = job_store.BackgroundJobStore(run_store, wake_chat=True)
+    assert observer.get("subagent", None, "old-subagent")["status"] == "running"
+    observer.close()
+    previous.close()
+    reopened = job_store.BackgroundJobStore(run_store, wake_chat=True)
+    commands = ShellJobs(lambda _: None, store=reopened)
+    agents = SubagentJobs(store=reopened)
+    assert (await commands.control("output", "old-shell", 1))["stdout"] == "done"
+    assert (await commands.control("list", "", 1))["jobs"][0]["status"] == "completed"
+    result = await agents.control("status", "old-subagent", None, 1, "")
+    assert result["status"] == "interrupted"
+    assert result["results"][0]["summary"] == "已完成一项"
+    assert result["results"][1]["status"] == "interrupted"
+    with pytest.raises(ValueError, match="没有可接续"):
+        await agents.control("message", "old-subagent", 2, 1, "继续")
+    inputs = TurnInputStore(run_store).pending(1, 0)
+    assert [item.id for item in inputs] == ["job:shell:old-shell:1", "job:subagent:old-subagent:1"]
+    assert job_store.BackgroundJobStore(RunStore(tmp_path / "chat.db", "other"), wake_chat=True).recent("shell", None) == []
+    reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_shell_job_persists_real_output_and_freezes_worktree_notification(tmp_path):
+    """使用真实后台进程验证终态与指定工作树的输入一起落库"""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    run_store = RunStore(tmp_path / "chat.db", "main")
+    store = job_store.BackgroundJobStore(run_store, wake_chat=True)
+    notices = []
+    jobs = ShellJobs(notices.append, store=store)
+    session = SimpleNamespace()
+    source = tmp_path
+    bind_environment(session, EnvironmentSnapshot(workspace_root=source, session_root=tmp_path / "session"))
+    try:
+        with bind_task_worktree(session, source, root, "5" * 32):
+            running = await jobs.start([sys.executable, "-c", "print('后台输出')"], root, 10, frozenset(), lambda: None)
+            completed = await jobs.control("wait", running["job_id"], 10)
+            assert completed["status"] == "completed" and "后台输出" in completed["stdout"]
+            assert TurnInputStore(run_store).pending(1, 0)[0].id == notices[0].input_id
+        assert TurnInputStore(run_store).pending(1, 0) == []
+        reopened = ShellJobs(notices.append, store=store)
+        assert "后台输出" in (await reopened.control("output", running["job_id"], 1))["stdout"]
+        assert len(notices) == 1
+    finally:
+        jobs.close()
+        await jobs.drain()
+        store.close()

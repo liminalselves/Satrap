@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from contextvars import Context
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
@@ -10,12 +11,15 @@ import traceback
 from uuid import uuid4
 
 from satrap.core.framework.Base.execution.inbox import collect_background_result
+from satrap.core.call_context import current_tool_task
+from satrap.core.plugin_interop.environment import acquire_worktree_lease, background_workspace_context, current_worktree_id
 from satrap.core.log import logger
 from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.TCBuilder import AsyncTool, tool_error
 
 from .approval import _parse_integer_argument
 from .background import BackgroundOwner, background_owner
+from .job_store import BackgroundJobStore
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, _MAX_TASKS, _AsyncCodingSubAgent, _explore_error
 from .subagent_context import background_exploration
 
@@ -105,6 +109,12 @@ class _Job:
     """状态发生变化时唤醒等待者"""
     execution: int = 1
     """整批结束后再次接续时递增, 用于完成通知去重"""
+    worktree_id: str | None = None
+    """启动时实际使用的独立工作树"""
+    task_id: str | None = None
+    """发起委派的主任务 ID"""
+    workspace_context: Context = field(default_factory=background_workspace_context)
+    """从原轮次选择性继承的工作区, 不含用户或审批上下文"""
 
     def notice(self) -> BackgroundJobNotice:
         """整理本批次终态和逐项摘要, 保留任务输入顺序"""
@@ -116,7 +126,8 @@ class _Job:
                 text = text[:480 - len(truncated)] + truncated
             lines.append(f"{item.index}. [{item.status}] {text}")
         summary = "\n".join(lines)
-        return BackgroundJobNotice(self.id, self.execution, "subagent", self.status, summary, wake=self.status != "cancelled")
+        return BackgroundJobNotice(self.id, self.execution, "subagent", self.status, summary,
+                                   wake=self.status != "cancelled", worktree_id=self.worktree_id)
 
     @property
     def status(self) -> str:
@@ -146,7 +157,7 @@ class SubagentJobs:
 
     def __init__(
         self, notify: _JobNotifier | None = None, *, report: Callable[[BackgroundJobNotice], None] | None = None,
-        max_concurrency: int = DEFAULT_SUBAGENT_CONCURRENCY,
+        max_concurrency: int = DEFAULT_SUBAGENT_CONCURRENCY, store: BackgroundJobStore | None = None,
     ) -> None:
         """
         创建会话任务表
@@ -155,6 +166,7 @@ class SubagentJobs:
         - notify: 整批到达终态时接收任务标识和状态的宿主回调
         - report: 向主工作流交付整批完成结果的宿主接口
         - max_concurrency: 前后台共享的并发上限, 由工具工厂校验, 默认 3
+        - store: 主工作流的持久作业存储, 无文件数据库时可省略
         """
         self.slots = asyncio.Semaphore(max_concurrency)
         """供前台和后台子代理共同使用的并发名额"""
@@ -162,6 +174,7 @@ class SubagentJobs:
         self._notify = notify
         self._report = report
         self._closed = False
+        self._store = store
 
     def start(
         self, tasks: list[str], agents: list[_AsyncCodingSubAgent], max_turns: int, timeout_seconds: int,
@@ -183,13 +196,44 @@ class SubagentJobs:
                 raise ValueError("后台任务已达到会话上限, 请等待已有任务结束")
             del self._jobs[expired.id]
         items = [_JobItem(index, task, agent) for index, (task, agent) in enumerate(zip(tasks, agents, strict=True), 1)]
-        job = _Job(uuid4().hex, background_owner(), items, max_turns, timeout_seconds)
+        task = current_tool_task()
+        job = _Job(uuid4().hex, background_owner(), items, max_turns, timeout_seconds,
+                   worktree_id=current_worktree_id(), task_id=task[0] if task else None)
+        try:
+            self._save(job)
+        except (OSError, sqlite3.Error) as error:
+            logger.warning(f"[编程子代理] 未能登记后台探索 {job.id}: {error}")
+            raise ValueError("无法保存后台探索启动状态") from error
         self._jobs[job.id] = job
         for item in items:
             item.agent.tools_manager.tool_call_start = None
             item.agent.tools_manager.tool_call_end = None
             self._schedule(job, item, item.task)
         return job.snapshot()
+
+    def _save(self, job: _Job, notice: BackgroundJobNotice | None = None) -> None:
+        """保存 job 的分项状态, 同时登记可选的终态通知 notice"""
+        if self._store is not None:
+            snapshot = job.snapshot()
+            results = []
+            for item in job.items:
+                result = item.snapshot()
+                for field in ("task", "summary", "error"):
+                    value = result.get(field)
+                    if isinstance(value, str) and len(value) > 32768:
+                        result[field] = value[:32768]
+                        result["truncated"] = True
+                results.append(result)
+            snapshot["results"] = results
+            self._store.save("subagent", job.owner, snapshot, execution=job.execution,
+                             worktree_id=job.worktree_id, task_id=job.task_id, notice=notice)
+
+    def _checkpoint(self, job: _Job, notice: BackgroundJobNotice | None = None) -> None:
+        """记录已发生的 job 状态变化, 存储异常由日志保留"""
+        try:
+            self._save(job, notice)
+        except (OSError, sqlite3.Error) as error:
+            logger.warning(f"[编程子代理] 保存后台作业 {job.id} 失败: {error}")
 
     def _schedule(self, job: _Job, item: _JobItem, text: str | _Instruction) -> None:
         """
@@ -200,8 +244,16 @@ class SubagentJobs:
         - item: 本次执行的子任务
         - text: 启动输入或需要跟踪送达状态的补充指令
         """
-        future = asyncio.create_task(self._run(job, item, text), context=Context())
+        context = job.workspace_context.copy()
+        try:
+            lease = context.run(acquire_worktree_lease)
+        except (OSError, RuntimeError) as error:
+            self._settle(job, item, error=error)
+            return
+        future = asyncio.create_task(self._run(job, item, text), context=context)
         item.future = future
+        if lease is not None:
+            future.add_done_callback(lambda _: lease.close(), context=Context())
         future.add_done_callback(lambda finished: self._done(job, item, finished), context=Context())
 
     async def _run(self, job: _Job, item: _JobItem, text: str | _Instruction) -> None:
@@ -217,6 +269,7 @@ class SubagentJobs:
         async with self.slots:
             item.status = "running"
             job.changed.set()
+            self._checkpoint(job)
             background_exploration.set(True)   # 任务使用独立上下文, 工作线程继承相同的文件访问边界
             async with asyncio.timeout(job.timeout_seconds):
                 while True:
@@ -270,12 +323,14 @@ class SubagentJobs:
             if instruction.status in ("queued", "staged"):
                 instruction.status = "discarded"
         job.changed.set()
+        notice = job.notice() if not self._closed and self._finished(job) else None
+        self._checkpoint(job, notice)
         if not self._closed and self._finished(job):
             try:
                 if self._notify is not None:
                     self._notify(job.id, job.status)
-                if self._report is not None:
-                    self._report(job.notice())
+                if self._report is not None and notice is not None:
+                    self._report(notice)
             except Exception:
                 logger.error(f"[编程子代理] 发布后台任务完成事件失败, job_id={job.id}\n{traceback.format_exc()}")
 
@@ -318,8 +373,28 @@ class SubagentJobs:
         - timeout_seconds: wait 的最长阻塞时间, 超时即返回当前状态
         - instructions: message 需要发送的补充文本
         """
+        owner = background_owner()
+        if operation == "list" and not self._closed:
+            jobs = (await asyncio.to_thread(self._store.recent, "subagent", owner) if self._store is not None
+                    else [job.snapshot() for job in self._jobs.values() if job.owner == owner])
+            return {"ok": True, "jobs": jobs}
         job = self._jobs.get(job_id)
-        if self._closed or job is None or job.owner != background_owner():
+        if not self._closed and job is None and self._store is not None:
+            saved = await asyncio.to_thread(self._store.get, "subagent", owner, job_id)
+            if saved is not None:
+                if operation == "message":
+                    raise ValueError("已持久化的旧子代理作业没有可接续的实时上下文")
+                results = saved.get("results", [])
+                assert isinstance(results, list)
+                if operation == "wait" and (index is None or len(results) == 1):
+                    collect_background_result(f"job:subagent:{job_id}:{saved['execution']}")
+                if index is not None:
+                    if not 1 <= index <= len(results):
+                        raise ValueError("index 超出任务批次范围")
+                    item = results[index - 1]
+                    return {**saved, "results": [item], "status": item["status"]}
+                return saved
+        if self._closed or job is None or job.owner != owner:
             raise ValueError("当前调用方的后台任务不存在或会话已关闭")
         if index is not None and not 1 <= index <= len(job.items):
             raise ValueError("index 超出任务批次范围")
@@ -338,6 +413,7 @@ class SubagentJobs:
         elif operation == "cancel":
             for entry in job.items if item is None else [item]:
                 self._cancel(job, entry)
+            self._checkpoint(job)
         elif operation == "message":
             if item is None and len(job.items) == 1:
                 item = job.items[0]
@@ -356,6 +432,7 @@ class SubagentJobs:
                 if self._finished(job):
                     job.execution += 1
                 item.status, item.summary = "queued", None
+                self._checkpoint(job)
                 self._schedule(job, item, message)
                 job.changed.set()
             return {**job.snapshot(item), "message": message.public()}
@@ -384,9 +461,9 @@ class AsyncSubagentControlTool(AsyncTool):
     tool_name = "subagent_control"
     description = "控制 subagent 启动的后台探索。查询、等待、取消可用于整批或一项；补充指令用于指定子任务。"
     params_dict: dict[str, Any] = {
-        "operation": {"type": "string", "enum": ["status", "wait", "cancel", "message"],
+        "operation": {"type": "string", "enum": ["status", "wait", "cancel", "message", "list"],
                       "description": "查询状态、有限等待、取消任务或发送补充指令"},
-        "job_id": {"type": "string", "minLength": 1, "description": "后台委派返回的 job_id"},
+        "job_id": {"type": "string", "description": "后台委派返回的 job_id, list 时省略"},
         "index": {"type": "integer", "minimum": 1, "maximum": _MAX_TASKS,
                   "description": "起始于 1 的任务序号, 省略时查询、等待或取消整批"},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30,
@@ -405,7 +482,7 @@ class AsyncSubagentControlTool(AsyncTool):
         self._jobs = jobs
 
     async def execute(
-        self, operation: str, job_id: str, *, index: int | None = None, timeout_seconds: int = 30,
+        self, operation: str, job_id: str = "", *, index: int | None = None, timeout_seconds: int = 30,
         instructions: str = "",
     ) -> dict[str, object]:
         """
@@ -419,7 +496,7 @@ class AsyncSubagentControlTool(AsyncTool):
         - instructions: message 要发送的补充文本
         """
         try:
-            if not isinstance(job_id, str) or not job_id.strip() or not isinstance(instructions, str):
+            if not isinstance(job_id, str) or (operation != "list" and not job_id.strip()) or not isinstance(instructions, str):
                 raise ValueError("job_id 必须是非空文本, instructions 必须是文本")
             if index is not None:
                 index, error = _parse_integer_argument(index, "index", minimum=1, maximum=_MAX_TASKS)
@@ -429,5 +506,6 @@ class AsyncSubagentControlTool(AsyncTool):
             if error is not None or duration is None:
                 raise ValueError(error or "timeout_seconds 无效")
             return await self._jobs.control(operation, job_id, index, duration, instructions)
-        except ValueError as error:
+        except (ValueError, OSError, sqlite3.Error) as error:
+            logger.warning(f"[编程子代理] 查询后台任务失败: {error}")
             return tool_error(self.get_tool_name(), str(error), "invalid_arguments")

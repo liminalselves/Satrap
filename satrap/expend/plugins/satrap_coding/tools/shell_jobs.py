@@ -7,6 +7,7 @@ from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
+import sqlite3
 from threading import Event
 from time import monotonic
 import traceback
@@ -14,12 +15,15 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from satrap.core.framework.Base.execution.inbox import collect_background_result
+from satrap.core.call_context import current_tool_task
+from satrap.core.plugin_interop.environment import acquire_worktree_lease, current_worktree_id
 from satrap.core.log import logger
 from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.TCBuilder import AsyncTool, tool_error
 
 from .approval import _parse_integer_argument
 from .background import BackgroundOwner, background_owner
+from .job_store import BackgroundJobStore
 from .shell import ShellResult, _start_shell, _wait_shell
 
 
@@ -41,6 +45,10 @@ class _ShellJob:
     """运行中读取两路有界输出尾部的线程安全快照"""
     result: ShellResult | None = None
     """已确认进程退出后的终态与输出"""
+    worktree_id: str | None = None
+    """启动时实际使用的工作树"""
+    task_id: str | None = None
+    """发起工具调用的主任务 ID"""
 
     @property
     def status(self) -> str:
@@ -74,22 +82,25 @@ class _ShellJob:
         result = self.result
         assert result is not None
         summary = f"退出码: {result.exit_code}\n{result.error}\nSTDOUT:\n{result.stdout[-1500:]}\nSTDERR:\n{result.stderr[-1500:]}"
-        return BackgroundJobNotice(self.id, 1, "shell", result.status, summary.strip(), wake=not self.stop.is_set())
+        return BackgroundJobNotice(self.id, 1, "shell", result.status, summary.strip(),
+                                   wake=not self.stop.is_set(), worktree_id=self.worktree_id)
 
 
 class ShellJobs:
     """会话内已经过原轮次审批的后台 Shell 注册表"""
 
-    def __init__(self, report: Callable[[BackgroundJobNotice], None]) -> None:
+    def __init__(self, report: Callable[[BackgroundJobNotice], None], *, store: BackgroundJobStore | None = None) -> None:
         """
         创建当前插件实例的任务表
 
         参数:
         - report: 任务结束后接收结果的宿主接口
+        - store: 持久工作流作用域, 嵌入式无文件数据库时可省略
         """
         self._jobs: dict[str, _ShellJob] = {}
         self._report = report
         self._closed = False
+        self._store = store
 
     async def start(
         self, args: list[str], workdir: Path, timeout: int, allow: frozenset[str], check: Callable[[], None],
@@ -113,10 +124,26 @@ class ShellJobs:
             del self._jobs[expired.id]
 
         loop = asyncio.get_running_loop()
-        job = _ShellJob(uuid4().hex, background_owner(), loop.create_future())
+        task = current_tool_task()
+        job = _ShellJob(uuid4().hex, background_owner(), loop.create_future(), worktree_id=current_worktree_id(),
+                        task_id=task[0] if task else None)
+        lease = acquire_worktree_lease()
+        try:
+            await self._save(job)
+        except (OSError, sqlite3.Error) as error:
+            if lease is not None:
+                lease.close()
+            logger.warning(f"[编程插件] 未能登记后台命令 {job.id}: {error}")
+            raise ValueError("无法保存后台命令启动状态") from error
+        except BaseException:
+            if lease is not None:
+                lease.close()
+            raise
         self._jobs[job.id] = job
         future = asyncio.create_task(self._run(job, args, workdir, timeout, allow, check, copy_context()), context=Context())
         job.future = future
+        if lease is not None:
+            future.add_done_callback(lambda _: lease.close(), context=Context())
         try:
             error = await asyncio.shield(job.started)
             if error is not None:
@@ -135,6 +162,25 @@ class ShellJobs:
             finally:
                 self._jobs.pop(job.id, None)
             raise
+
+    async def _save(self, job: _ShellJob, notice: BackgroundJobNotice | None = None) -> None:
+        """异步落库 job 快照, 终态时同时登记 notice"""
+        if self._store is not None:
+            await asyncio.to_thread(self._store.save, "shell", job.owner, job.snapshot(output=True),
+                                    worktree_id=job.worktree_id, task_id=job.task_id, notice=notice)
+
+    async def _checkpoint(self, job: _ShellJob) -> None:
+        """只有状态或输出尾部发生变化时才更新在途作业快照"""
+        previous = None
+        while job.result is None:
+            snapshot = job.snapshot(output=True)
+            if snapshot != previous:
+                try:
+                    await self._save(job)
+                    previous = snapshot
+                except (OSError, sqlite3.Error) as error:
+                    logger.warning(f"[编程插件] 无法保存后台命令 {job.id} 的在途状态: {error}")
+            await asyncio.sleep(1)
 
     async def _run(
         self, job: _ShellJob, args: list[str], workdir: Path, timeout: int, allow: frozenset[str],
@@ -169,11 +215,13 @@ class ShellJobs:
             logger.warning(f"[编程插件] 后台 Shell 启动失败, job_id={job.id}, 类型={type(error).__name__}")
             job.result = ShellResult("failed", None, error="后台命令启动失败或启动许可已失效")
             job.started.set_result(job.result.error)
+            await self._settle(job, notify=False)
             return
         except Exception:
             logger.error(f"[编程插件] 后台 Shell 启动异常, job_id={job.id}\n{traceback.format_exc()}")
             job.result = ShellResult("failed", None, error="后台命令启动失败, 请查看诊断日志")
             job.started.set_result(job.result.error)
+            await self._settle(job, notify=False)
             return
         del launch_context, launch, check_launch, check
 
@@ -189,15 +237,28 @@ class ShellJobs:
             loop.call_soon_threadsafe(setattr, job, "preview", read)
 
         job.started.set_result("后台命令启动已取消" if job.stop.is_set() else None)
+        checkpoint = asyncio.create_task(self._checkpoint(job)) if self._store is not None else None
         try:
             job.result = await asyncio.to_thread(_wait_shell, process, timeout, job.stop, publish_output=publish_output, started_at=started_at)
         except Exception:
             logger.error(f"[编程插件] 后台 Shell 收尾异常, job_id={job.id}\n{traceback.format_exc()}")
             job.result = ShellResult("failed", process.returncode, error="后台命令收尾失败, 请查看诊断日志")
         job.preview = None
-        if not self._closed and job.started.result() is None:
+        if checkpoint is not None:
+            # 等待已经提交到工作线程的快照结束, 防止运行态覆盖终态
+            await checkpoint
+        await self._settle(job, notify=not self._closed and job.started.result() is None)
+
+    async def _settle(self, job: _ShellJob, *, notify: bool) -> None:
+        """持久化 job 的最终结果, notify 控制是否向原会话发布通知"""
+        notice = job.notice() if notify else None
+        try:
+            await self._save(job, notice)
+        except (OSError, sqlite3.Error) as error:
+            logger.warning(f"[编程插件] 无法保存后台命令 {job.id} 的终态: {error}")
+        if notice is not None:
             try:
-                self._report(job.notice())
+                self._report(notice)
             except Exception:
                 logger.error(f"[编程插件] 后台 Shell 完成通知失败, job_id={job.id}\n{traceback.format_exc()}")
 
@@ -212,13 +273,26 @@ class ShellJobs:
         - job_id: 启动工具分配的任务标识
         - timeout_seconds: wait 的最大等待秒数
         """
+        owner = background_owner()
+        if operation == "list" and not self._closed:
+            jobs = (await asyncio.to_thread(self._store.recent, "shell", owner) if self._store is not None
+                    else [job.snapshot() for job in self._jobs.values() if job.owner == owner])
+            return {"ok": True, "jobs": jobs}
         job = self._jobs.get(job_id)
-        if self._closed or job is None or job.owner != background_owner():
+        if not self._closed and job is None and self._store is not None:
+            saved = await asyncio.to_thread(self._store.get, "shell", owner, job_id)
+            if saved is not None:
+                if operation == "wait":
+                    collect_background_result(f"job:shell:{job_id}:{saved['execution']}")
+                if operation == "status":
+                    saved = {key: value for key, value in saved.items() if key not in ("stdout", "stderr")}
+                return saved
+        if self._closed or job is None or job.owner != owner:
             raise ValueError("当前调用方的后台命令不存在或会话已关闭")
         if operation == "cancel" and job.result is None:
             job.stop.set()
         elif operation == "wait":
-            if job.future is not None and job.result is None:
+            if job.future is not None and not job.future.done():
                 try:
                     async with asyncio.timeout(timeout_seconds):
                         await asyncio.shield(job.future)
@@ -251,9 +325,9 @@ class AsyncShellControlTool(AsyncTool):
     tool_name = "shell_control"
     description = "查询后台命令状态、读取输出尾部，或者等待、取消后台命令。"
     params_dict: dict[str, Any] = {
-        "operation": {"type": "string", "enum": ["status", "output", "wait", "cancel"],
+        "operation": {"type": "string", "enum": ["status", "output", "wait", "cancel", "list"],
                       "description": "查询、读输出、等待或取消后台命令"},
-        "job_id": {"type": "string", "minLength": 1, "description": "shell 后台执行返回的任务标识"},
+        "job_id": {"type": "string", "description": "shell 后台执行返回的任务标识, list 时省略"},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30,
                             "description": "wait 最长等待秒数, 超时保留命令运行"},
     }
@@ -268,21 +342,22 @@ class AsyncShellControlTool(AsyncTool):
         super().__init__()
         self._jobs = jobs
 
-    async def execute(self, operation: str, job_id: str, *, timeout_seconds: int = 30) -> dict[str, object]:
+    async def execute(self, operation: str, job_id: str = "", *, timeout_seconds: int = 30) -> dict[str, object]:
         """
         解析控制参数并调用注册表
 
         参数:
-        - operation: status、output、wait 或 cancel
-        - job_id: 当前会话内的后台命令标识
+        - operation: status、output、wait、cancel 或 list
+        - job_id: 当前会话内的后台命令标识, list 时省略
         - timeout_seconds: wait 超时秒数, 默认 30
         """
         try:
-            if not isinstance(job_id, str) or not job_id.strip():
+            if not isinstance(job_id, str) or (operation != "list" and not job_id.strip()):
                 raise ValueError("job_id 必须是非空文本")
             duration, error = _parse_integer_argument(timeout_seconds, "timeout_seconds", minimum=1, maximum=60)
             if error is not None or duration is None:
                 raise ValueError(error or "timeout_seconds 无效")
             return await self._jobs.control(operation, job_id, duration)
-        except ValueError as error:
+        except (ValueError, OSError, sqlite3.Error) as error:
+            logger.warning(f"[编程插件] 查询后台 Shell 失败: {error}")
             return tool_error(self.get_tool_name(), str(error), "invalid_arguments")

@@ -13,7 +13,7 @@
 - DisplayRecorder 内部 RLock + 独立连接, 多会话并发安全
 """
 from __future__ import annotations
-from satrap.core.plugin_interop.environment import EnvironmentSnapshot, bind_environment, environment_snapshot
+from satrap.core.plugin_interop.environment import EnvironmentSnapshot, acquire_worktree_lease, bind_environment, bind_task_worktree, environment_snapshot
 from satrap.core.file_access.artifacts import FileArtifact, artifact_lease, artifact_from_metadata, bind_file_receiver, copy_artifact
 from satrap.core.storage.file_lock import FileLease
 from typing import BinaryIO
@@ -24,6 +24,7 @@ from satrap.core.type.plugin.compatibility import PluginEnvironment
 from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
+from contextlib import ExitStack
 import asyncio
 import hashlib
 from pathlib import Path
@@ -76,6 +77,7 @@ from satrap.display.recorder import (
 )
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.display.settings import ChatSettings, ChatSettingsStore, validate_temperature
+from satrap.display.worktrees import WorktreeStore
 from satrap.edictum.plugin import load_plugin_meta
 from satrap.core.storage import (
     CHAT_PLATFORM_ID,
@@ -460,17 +462,11 @@ class ChatService:
                                    "kind": notice.kind, "status": notice.status})
         if not notice.wake:
             return
-        limit = 20 * 1024 if notice.kind == "subagent" else 4096  # 容纳最多 32 条各 480 字符的子任务摘要
-        summary = notice.summary
-        if len(summary) > limit:
-            control = "subagent_control" if notice.kind == "subagent" else "shell_control"
-            marker = f"\n[后台通知摘要已截断, 可用 {control} 查询任务结果]"
-            summary = summary[:limit - len(marker)] + marker
-        text = json.dumps({"job_id": notice.job_id, "execution": notice.execution, "kind": notice.kind,
-                           "status": notice.status, "summary": summary}, ensure_ascii=False)
-        item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result", text)
+        item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result",
+                         notice.input_text())
         try:
-            if self._turn_input_store(conv.conversation_id).enqueue(item):
+            inbox = self._turn_input_store(conv.conversation_id)
+            if inbox.enqueue(item) or inbox.has_background():
                 conv.wake_pending = True
                 self._schedule_background_turn(conv)
         except Exception:
@@ -512,7 +508,8 @@ class ChatService:
         if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
             return {"ok": False}
         inbox = self._turn_input_store(conversation_id)
-        expected.wake_pending = inbox.has_background()
+        pending = inbox.next_background()
+        expected.wake_pending = pending is not None
         if not expected.wake_pending:
             return {"ok": False}
         self._require_model(expected.model)
@@ -521,13 +518,32 @@ class ChatService:
             return {"ok": False}
         if inbox.store.has_unfinished_run_at_current_history():
             return {"ok": False}   # 保留结果队列, 等待原任务恢复或放弃后再投递
+        assert pending is not None
+        worktree_id = None
+        try:
+            details = json.loads(pending.text)
+            if isinstance(details, dict):
+                worktree_id = details.get("worktree_id")
+        except json.JSONDecodeError:
+            pass   # 旧宿主投入的纯文本后台通知归属普通工作区
+        if worktree_id is not None:
+            try:
+                worktrees, source = self._worktree_store(expected)
+                await asyncio.to_thread(worktrees.load, worktree_id, source)
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天] 后台结果的工作树不可用, input_id={pending.id}: {error}")
+                inbox.discard_background(pending.id)
+                expected.wake_pending = inbox.has_background()
+                self._broadcast(expected, {"type": MSG_ERROR, "error": "后台作业的工作树不可用, 可通过控制工具查询结果"})
+                return {"ok": False, "code": "workspace_unavailable"}
         turn = expected.recorder.start_turn(BACKGROUND_TURN_PROMPT)
         expected.wake_count += 1
         self._broadcast(expected, {"type": "turn_start", "user_input": BACKGROUND_TURN_PROMPT,
                                    "turn_source": "background", **turn})
         self._start_turn_task(
             expected, turn, self._run_turn(expected, BACKGROUND_TURN_PROMPT, expected.default_think,
-                                           context_start=expected.session.ctx.static_message(), generation_parameters=generation),
+                                           context_start=expected.session.ctx.static_message(), generation_parameters=generation,
+                                           worktree_id=worktree_id),
             source="background",
         )
         return {"ok": True, **turn}
@@ -2216,6 +2232,8 @@ class ChatService:
 
         if publish:
             self._conversations[conversation_id] = conv
+            conv.wake_pending = self._turn_input_store(conversation_id).has_background()
+            self._schedule_background_turn(conv)
             orphans = self._orphan_queues.pop(conversation_id, None)
             if orphans:
                 conv.subscribers.update(orphans)
@@ -2434,6 +2452,8 @@ class ChatService:
         attachments: list[dict[str, Any]] | None = None,
         preload_settings: dict[str, Any] | None = None,
         expected_model: str | None = None,
+        workspace_mode: str = "shared",
+        base_ref: str | None = None,
     ) -> dict[str, Any]:
         """
         发送消息: 立即返回, run 在后台 task 执行, 流式经 WS 推送
@@ -2445,6 +2465,8 @@ class ChatService:
         - attachments: 附件列表
         - preload_settings: 首次发送时用于校验预加载运行时的最新设置
         - expected_model: 前端已确认的会话绑定, 不一致时先要求同步而不生成
+        - workspace_mode: shared 使用原工作区, worktree 为本轮创建独立检出
+        - base_ref: worktree 模式的本地基础引用, 省略使用 HEAD
 
         同一会话不支持并发 send (上一个 run 未完成时拒绝)
         think 为 None 时使用会话默认 (conversation_meta)
@@ -2454,6 +2476,8 @@ class ChatService:
         """
         if not text.strip() and not attachments:
             return {"ok": False, "error": "消息不能为空"}
+        if workspace_mode not in ("shared", "worktree") or (workspace_mode == "shared" and base_ref is not None):
+            return {"ok": False, "code": "invalid_request", "error": "workspace_mode 或 base_ref 无效"}
 
         settings = preload_settings or {}
         conv = self._conversations.get(conversation_id)
@@ -2508,7 +2532,16 @@ class ChatService:
             att_lines = [f"[附件: {a.get('name', 'file')}]" for a in attachments]
             display_text = "\n".join(att_lines) + "\n" + text if text.strip() else "\n".join(att_lines)
 
+        worktree = None
+        if workspace_mode == "worktree":
+            try:
+                store, source = self._worktree_store(conv)
+                worktree = await asyncio.to_thread(store.create, source, base_ref if base_ref is not None else "HEAD")
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天] 会话 {conversation_id} 创建任务工作树失败: {error}")
+                return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
         turn = conv.recorder.start_turn(text, attachments=attachments)
+        worktree_data = {"worktree_id": worktree.worktree_id, "base_commit": worktree.base_commit} if worktree else {}
         conv.wake_count = 0
         conv.wake_paused = False
         from satrap.core.telemetry.capture import bind_scope, record_message
@@ -2528,6 +2561,7 @@ class ChatService:
                 "user_input": text,
                 "attachments": attachments,
                 **turn,
+                **worktree_data,
             },
         )
         self._start_turn_task(
@@ -2539,15 +2573,65 @@ class ChatService:
                 img_urls=img_urls, video_urls=video_urls,
                 context_start=context_start,
                 generation_parameters=generation_parameters,
+                worktree_id=worktree.worktree_id if worktree else None,
             ), accepting=not conv.session.command_handler._is_cmd(text),
         )
-        return {"ok": True, "conversation_id": conversation_id, **turn}
+        return {"ok": True, "conversation_id": conversation_id, **turn, **worktree_data}
+
+    def _worktree_store(self, conv: _Conversation) -> tuple[WorktreeStore, Path]:
+        """为已绑定 Git 项目的 conv 取得会话私有工作树存储和原绑定目录"""
+        env = environment_snapshot(conv.session)
+        if env.session_root is None or env.workspace_root is None or not env.project or env.worktree_id is not None:
+            raise ValueError("当前会话未绑定可用的项目工作区")
+        return WorktreeStore(env.session_root / "cache" / "worktrees"), env.workspace_root
+
+    @_exclusive_conversation_operation
+    async def manage_worktree(self, conversation_id: str, worktree_id: str, operation: str) -> dict[str, Any]:
+        """
+        交付或清理本会话拥有的任务工作树
+
+        参数:
+        - conversation_id: 受宿主管理的会话 ID
+        - worktree_id: 创建任务时返回的工作树 ID
+        - operation: diff 获取补丁或 release 回收干净的工作树
+        """
+        conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
+        if conv is None:
+            return {"ok": False, "error": "会话不存在"}
+        if conv.task is not None and not conv.task.done():
+            return {"ok": False, "code": "workspace_busy", "error": "会话正在运行任务"}
+        try:
+            store, source = self._worktree_store(conv)
+            if operation == "diff":
+                return {"ok": True, **await asyncio.to_thread(store.diff, worktree_id, source)}
+            if operation == "release":
+                with store_for_session(conv.session).connect() as db:
+                    pending = db.execute("""
+                        SELECT 1 FROM agent_runs WHERE scope=? AND status NOT IN ('completed','cancelled')
+                        AND json_extract(payload, '$.origin.worktree_id')=? LIMIT 1
+                    """, (conv.session.ctx.conversation_id, worktree_id)).fetchone()
+                    has_jobs = db.execute("SELECT 1 FROM sqlite_master WHERE name='coding_background_jobs'").fetchone()
+                    unknown = db.execute("""
+                        SELECT 1 FROM coding_background_jobs WHERE scope=? AND worktree_id=? AND kind='shell'
+                        AND status IN ('starting','running','cancelling','interrupted') LIMIT 1
+                    """, (conv.session.ctx.conversation_id, worktree_id)).fetchone() if has_jobs else None
+                if pending is not None:
+                    return {"ok": False, "code": "workspace_busy", "error": "仍有可恢复的任务引用该工作树"}
+                if unknown is not None:
+                    return {"ok": False, "code": "workspace_busy", "error": "工作树中有尚未确认退出的后台命令"}
+                await asyncio.to_thread(store.release, worktree_id, source)
+                return {"ok": True, "worktree_id": worktree_id}
+            return {"ok": False, "code": "invalid_request", "error": "未知工作树操作"}
+        except (OSError, ValueError) as error:
+            logger.warning(f"[聊天] 会话 {conversation_id} 工作树操作失败: {error}")
+            return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
 
     async def _run_turn(
         self, conv: _Conversation, text: str, think: str, *, img_urls: list[str] | None = None,
         video_urls: list[str] | None = None, context_start: int, resume_run_id: str | None = None,
         model_metadata: dict[str, object] | None = None,
         generation_parameters: _GenerationParameters | None = None,
+        worktree_id: str | None = None,
     ) -> None:
         """
         为实际 Chat 执行创建独立诊断请求
@@ -2562,6 +2646,7 @@ class ChatService:
         - resume_run_id: 可选恢复任务
         - model_metadata: 已完成任务回放资料
         - generation_parameters: 已接受轮次的参数快照, 恢复旧任务时保持 None
+        - worktree_id: 本轮使用的受管工作树, 普通轮次省略
         """
         from satrap.core.log.debug.capture import debug_request, record_debug, previous_chat_request
         from satrap.core.type.debug import DebugObject
@@ -2585,7 +2670,7 @@ class ChatService:
             with bind_turn_inputs(conv.turn_input):
                 await self._run_turn_traced(conv, text, think, img_urls=img_urls, video_urls=video_urls,
                                              context_start=context_start, resume_run_id=resume_run_id, model_metadata=model_metadata,
-                                             generation_parameters=generation_parameters)
+                                             generation_parameters=generation_parameters, worktree_id=worktree_id)
 
     async def _run_turn_traced(
         self,
@@ -2599,6 +2684,7 @@ class ChatService:
         resume_run_id: str | None = None,
         model_metadata: dict[str, object] | None = None,
         generation_parameters: _GenerationParameters | None = None,
+        worktree_id: str | None = None,
     ) -> None:
         """
         后台执行一轮 run, 结束回填 recorder + 广播完成
@@ -2613,6 +2699,7 @@ class ChatService:
         - resume_run_id: 已校验恢复指纹的任务 ID, 默认创建新执行
         - model_metadata: 已完成任务回放时的旧模型资料, 默认取本轮实际客户端
         - generation_parameters: 本轮接受时固定的生成参数, None 保留恢复任务配置
+        - worktree_id: 在实际模型循环和工具操作期间绑定的工作树标识
         """
         async with conv.plugin_lock:
             if generation_parameters is not None:
@@ -2620,11 +2707,14 @@ class ChatService:
                 # 显式 None 清除上轮覆盖, 整个工具循环不再读取可变偏好
             response_model: dict[str, object] = model_metadata if model_metadata is not None else {
                 "model": conv.model, "model_id": getattr(conv.session.llm, "model", conv.model_id)}
+            if worktree_id:
+                response_model = {**response_model, "worktree_id": worktree_id}
             if conv.turn_source == "background":
                 response_model = {**response_model, "turn_source": "background"}
             try:
                 await self._refresh_session_plugins(conv)
-                conv.session.recovery_origin = conv.recorder.recovery_origin()
+                conv.session.recovery_origin = {**conv.recorder.recovery_origin(),
+                                                **({"worktree_id": worktree_id} if worktree_id else {})}
                 file_owner = conv.recorder.recovery_origin()
 
                 async def receive_file(artifact: FileArtifact) -> dict[str, object]:
@@ -2640,7 +2730,14 @@ class ChatService:
                     conv.recorder.add_output_file(artifact.public(), file_owner)
                     return {"ok": True, "status": "available", "file": artifact.public()}
 
-                with bind_file_receiver(receive_file):
+                with bind_file_receiver(receive_file), ExitStack() as stack:
+                    if worktree_id:
+                        store, source = self._worktree_store(conv)
+                        _, root = await asyncio.to_thread(store.load, worktree_id, source)
+                        stack.enter_context(bind_task_worktree(conv.session, source, root, worktree_id))
+                        lease = acquire_worktree_lease()
+                        assert lease is not None
+                        stack.enter_context(lease)
                     result = (await conv.session.resume_run(resume_run_id) if resume_run_id is not None
                               else await conv.session.run(text, img_urls=img_urls, video_urls=video_urls, thinking=think))
                 self._discard_turn_inputs(conv)
@@ -2738,7 +2835,18 @@ class ChatService:
                 if action != "resume":
                     return {"ok": False, "error": "未知任务操作"}
                 await self._refresh_session_plugins(conv)
-                prepare_session_recovery(conv.session)
+                origin = run["payload"].get("origin", {})
+                worktree_id = origin.get("worktree_id")
+                try:
+                    with ExitStack() as stack:
+                        if worktree_id is not None:
+                            worktrees, source = self._worktree_store(conv)
+                            _, workspace = await asyncio.to_thread(worktrees.load, worktree_id, source)
+                            stack.enter_context(bind_task_worktree(conv.session, source, workspace, worktree_id))
+                        prepare_session_recovery(conv.session)
+                except (OSError, ValueError) as error:
+                    logger.warning(f"[聊天] 恢复任务 {run_id} 的工作树失败: {error}")
+                    return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
                 if run["status"] == "cancelled":
                     return {"ok": False, "error": "任务已取消"}
                 if run["status"] == "completed" and run["payload"].get("committed_context_fingerprint") != store.history_signature():
@@ -2751,7 +2859,6 @@ class ChatService:
                     or run["config_fingerprint"] != configuration(workflow)
                 ):
                     return {"ok": False, "error": "历史或执行配置已改变, 请使用重新生成或分支"}
-                origin = run["payload"].get("origin", {})
                 turn = conv.recorder.resume_turn(int(origin["turn_id"]), int(origin["variant_index"]))
                 old_metadata = turn.get("response_metadata") or {}
                 replay_model = {key: old_metadata[key] for key in ("model", "model_id") if key in old_metadata} if run["status"] == "completed" else None
@@ -2759,7 +2866,8 @@ class ChatService:
                 self._broadcast(conv, {"type": "turn_start", "retry": True, "resumed": True, **turn})
                 self._start_turn_task(
                     conv, turn, self._run_turn(conv, "", conv.default_think,
-                                              context_start=context_start, resume_run_id=run_id, model_metadata=replay_model),
+                                              context_start=context_start, resume_run_id=run_id, model_metadata=replay_model,
+                                              worktree_id=worktree_id),
                     accepting=False, source="background" if run["payload"].get("user_input") == BACKGROUND_TURN_PROMPT else "user",
                 )
                 return {"ok": True, **turn}
@@ -2816,6 +2924,15 @@ class ChatService:
         if not latest:
             return {"ok": False, "error": "没有可重试的轮次"}
         attachments = cast(list[dict[str, Any]] | None, latest[-1].get("attachments"))
+        metadata = latest[-1].get("response_metadata") or {}
+        worktree_id = metadata.get("worktree_id")
+        if worktree_id is not None:
+            try:
+                store, source = self._worktree_store(conv)
+                await asyncio.to_thread(store.load, worktree_id, source)
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天重试] 工作树不可用, 会话={conversation_id}: {error}")
+                return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
         try:
             img_urls, video_urls = self._attachment_media(conv, attachments)
             generation_parameters = await self._generation_parameters(conv)
@@ -2868,6 +2985,7 @@ class ChatService:
                     "turn_index": retry_turn["turn_index"],
                     "variant_index": retry_turn["variant_index"],
                     **({"turn_source": "background"} if source == "background" else {}),
+                    **({"worktree_id": worktree_id} if worktree_id else {}),
                 },
             )
             self._start_turn_task(
@@ -2879,6 +2997,7 @@ class ChatService:
                     img_urls=img_urls, video_urls=video_urls,
                     context_start=context_start,
                     generation_parameters=generation_parameters,
+                    worktree_id=worktree_id,
                 ), accepting=not conv.session.command_handler._is_cmd(text), source=source,
             )
             return {

@@ -505,7 +505,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
             )
         catalog_owners = dict(connection.execute("SELECT context_id, session_id FROM context_catalog")) if "context_catalog" in tables else {}
         scopes = {session_id} | {identity for identity, owner in catalog_owners.items() if owner == session_id}
-        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope"), ("agent_turn_inputs", "scope")):
+        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope"), ("agent_turn_inputs", "scope"), ("coding_background_jobs", "scope")):
             if table in tables:
                 suffix = " WHERE namespace='conversation'" if table.startswith("state_") else ""
                 for row in connection.execute(f"SELECT DISTINCT {column} FROM {table}{suffix}"):
@@ -518,7 +518,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
         for table in ("agent_step_inputs", "agent_steps"):
             if table in tables and "agent_runs" in tables:
                 connection.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT id FROM agent_runs WHERE scope IN ({placeholders}))", params)
-        for table, column in (("agent_turn_inputs", "scope"), ("agent_runs", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
+        for table, column in (("agent_turn_inputs", "scope"), ("agent_runs", "scope"), ("coding_background_jobs", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
             if table in tables:
                 connection.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", params)
         for table in ("session_configs", SESSION_OVERRIDE_TABLE):

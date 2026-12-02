@@ -937,7 +937,17 @@ class ChatHTTPServer(MiniHTTPServer):
                 attachments=attachments,
                 preload_settings=preload_settings,
                 expected_model=str(payload["expected_model"]) if payload.get("expected_model") is not None else None,
+                workspace_mode=str(payload.get("workspace_mode", "shared")),
+                base_ref=str(payload["base_ref"]) if payload.get("base_ref") is not None else None,
             )
+            return (200 if result.get("ok") else 400), result
+
+        if method == "POST" and clean == "/api/chat/worktree":
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) or not payload[key]
+                                                    for key in ("conversation", "worktree_id", "operation")):
+                return 400, {"ok": False, "code": "invalid_request", "error": "缺少会话、工作树或操作"}
+            result = await svc.manage_worktree(payload["conversation"], payload["worktree_id"], payload["operation"])
             return (200 if result.get("ok") else 400), result
 
         if method == "POST" and clean == "/api/chat/steer":

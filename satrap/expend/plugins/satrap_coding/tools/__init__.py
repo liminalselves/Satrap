@@ -29,6 +29,7 @@ from satrap.core.approval.policy import (
 )
 from satrap.expend.plugins.satrap_coding.state import get_plugin_state
 from satrap.edictum.plugin.resources import PluginResources
+from satrap.edictum.simple_session.recovery import store_for_session
 from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.config_text import comma_names
 from satrap.core.utils.TCBuilder import AsyncTool, Tool
@@ -77,6 +78,7 @@ from .approval import (
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .shell_jobs import AsyncShellControlTool, ShellJobs
+from .job_store import BackgroundJobStore
 from .task_changes import TaskChangeStore
 from .workspace_diff import AsyncWorkspaceDiffTool, WorkspaceDiffTool
 from .workspace_undo import AsyncWorkspaceUndoTool, WorkspaceUndoTool
@@ -158,6 +160,14 @@ def get_tools(
     todos_path = cast("Path | None", state.get("todos_path"))
 
     if isinstance(session, AsyncSimpleSession):
+        job_store = state.get("job_store")
+        if not isinstance(job_store, BackgroundJobStore) and str(session.ctx.db_path) != ":memory:":
+            job_store = BackgroundJobStore(
+                store_for_session(session), wake_chat=session.plugin_environment.session_type == "chat",
+            )
+            state["job_store"] = job_store
+        if not isinstance(job_store, BackgroundJobStore):
+            job_store = None
         def notify_subagent(job_id: str, status: str) -> None:
             """
             将结束状态转发给当前宿主, 宿主可能在安装完成后绑定回调
@@ -184,11 +194,11 @@ def get_tools(
 
         jobs = cast("SubagentJobs | None", state.get("subagent_jobs"))
         if jobs is None:
-            jobs = SubagentJobs(notify_subagent, report=report_job, max_concurrency=subagent_concurrency)
+            jobs = SubagentJobs(notify_subagent, report=report_job, max_concurrency=subagent_concurrency, store=job_store)
             state["subagent_jobs"] = jobs
         shell_jobs = cast("ShellJobs | None", state.get("shell_jobs"))
         if shell_jobs is None:
-            shell_jobs = ShellJobs(report_job)
+            shell_jobs = ShellJobs(report_job, store=job_store)
             state["shell_jobs"] = shell_jobs
         tools: list[Any] = [
             AsyncAskUserTool(),

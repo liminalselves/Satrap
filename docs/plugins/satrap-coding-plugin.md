@@ -59,6 +59,14 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 
 `workspace_undo` 默认执行 `preview`, 传入原任务 `task_id` 获取净变化的逆向差异。执行时传 `operation="apply"` 及预览返回的 `preview_id`, 复用文件写审批和批量提交。任一路径发生外部覆盖或版本不匹配时整批取消, 重复提交已完成的预览返回原回执。只跟踪编程文件工具发布的工作区内普通文本, 一次最多撤销 32 个净变更路径。无法确认发布结果、历史仅有哈希、含硬链接或 NTFS 命名数据流时返回 `not_undoable`。原始字节存放于宿主私有目录, 每个任务有独立的快照上限。
 
+### 任务工作树
+
+Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `base_ref`, 默认从当前 `HEAD` 建立独立 Git worktree, 返回 `worktree_id`。原项目已有未提交修改不会复制到检出目录。恢复和重试沿用已登记的工作树, 本轮及其派生后台任务使用同一个工作区。通过 `POST /api/chat/worktree` 传 `conversation`、`worktree_id` 和 `operation="diff"` 查询相对基础提交的文本补丁, 或传 `operation="release"` 清理无在途引用的干净工作树。补丁导出受长度与保护目录限制, 遇到缺失路径或截断时通过 `omitted_paths` 和 `truncated` 提示。交付后的合并由用户或经批准的文件工具执行。
+
+### 后台作业记录
+
+`shell_control` 与 `subagent_control` 的 `list` 返回当前发起者最近的作业。已完成结果和 Shell 输出尾部可跨重启查询, 子代理按输入顺序保留已完成子项。旧进程中无法确认结束的作业标记为 `interrupted`, 不自动重试。Chat 的完成通知与作业终态同事务入队, 通过作业 ID 和执行序号去重。有工作树归属的通知只交给该工作树的轮次。结束后七天的查询记录在加载时清理。
+
 ### 子代理
 
 `subagent` 传入单条 `task` 时默认使用 `worker` 并返回文本。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
