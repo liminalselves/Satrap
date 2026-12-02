@@ -64,13 +64,13 @@ tools:
   shell_control: 查询、读取、等待或取消已审批的异步后台命令
   subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, worker 支持单项执行
   subagent_control: 查询、等待或取消异步后台探索, 也可向指定任务补充指令
-  read_file: 分页读取单个文件并返回行号和编辑版本, 外部文件按宿主三档模式审批
+  read_file: 分页读取单个文件并返回行号、编辑版本和适用的子目录 AGENTS.md, 外部文件按宿主三档模式审批
   write_file: 新建文件, 或在读取已有文件后覆盖或追加
   edit_file: 按读到的版本精确匹配文本或替换指定行范围
   search_replace: 基于同一个已读版本批量替换互不重叠的文本或行范围
   apply_patch: 同批新建、修改、移动或删除 UTF-8 文本文件, 整批预检和审批
   todo_write: 管理任务清单, 用于多步任务跟踪
-  list_dir: 列出工作区内目录内容
+  list_dir: 列出工作区内目录内容及适用的子目录 AGENTS.md
   glob_files: 按 glob 模式递归搜索文件
   grep_files: 在指定目录内按正则分页搜索文件内容, 默认遵守 .gitignore
   workspace_diff: 只读查看 Git 工作区变更, 或按任务查看主 Agent 和子 Agent 实际发布的文件操作

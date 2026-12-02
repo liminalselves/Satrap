@@ -922,6 +922,72 @@ async def test_coding_workspace_instructions_use_original_run_snapshot(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_file_tools_load_only_the_applicable_directory_instructions(
+    tmp_path: Path, workspace: Path, asynchronous: bool,
+) -> None:
+    """读文件和列目录只加载目标祖先的指令, 保留读取版本和正文字节上限"""
+    (workspace / "apps" / "web" / "src").mkdir(parents=True)
+    (workspace / "apps" / "api").mkdir()
+    (workspace / ".git").mkdir()
+    (tmp_path / "AGENTS.md").write_text("工作区外规则", encoding="utf-8")
+    (workspace / "AGENTS.md").write_text("单独注入根规则", encoding="utf-8")
+    (workspace / "apps" / "AGENTS.md").write_text("应用通用规则", encoding="utf-8-sig")
+    web_rules = workspace / "apps" / "web" / "AGENTS.md"
+    web_rules.write_text("Web 专属规则", encoding="utf-8")
+    (workspace / "apps" / "web" / "src" / "main.py").write_text("first\nsecond\n", encoding="utf-8")
+    (workspace / "apps" / "api" / "AGENTS.md").write_text("API 专属规则", encoding="utf-8")
+    (workspace / ".git" / "AGENTS.md").write_text("保护目录规则", encoding="utf-8")
+    if asynchronous:
+        async_manager = (await _make_async_session(tmp_path)).tools_manager
+    else:
+        session = _make_session(tmp_path)
+        _install_tools(session)
+        sync_manager = session.tools_manager
+
+    async def execute(name: str, **arguments: Any) -> str:
+        """通过实际会话工具管理器执行同步或异步读取"""
+        result = (await async_manager.execute_tool(name, arguments) if asynchronous
+                  else sync_manager.execute_tool(name, arguments))
+        assert isinstance(result, str)
+        return result
+
+    page = await execute("read_file", path="apps/web/src/main.py", offset=1, limit=1)
+    assert _read_version(page) and "2\tsecond" in page and "first" not in page
+    listing = await execute("list_dir", path="apps/web/src")
+    for result in (page, listing):
+        assert result.index("apps/AGENTS.md") < result.index("apps/web/AGENTS.md")
+        assert "应用通用规则" in result and "Web 专属规则" in result
+        for unrelated in ("API 专属规则", "工作区外规则", "单独注入根规则"):
+            assert unrelated not in result
+    assert "Web 专属规则" not in await execute("list_dir", path="apps")
+    assert "目录项目指令" not in await execute("list_dir")
+    assert "保护目录规则" not in await execute("list_dir", path=".git")
+    explicit = await execute("read_file", path="apps/web/AGENTS.md")
+    assert explicit.count("Web 专属规则") == 1 and "应用通用规则" in explicit
+
+    leaf = "最具体的规则".encode("utf-8")
+    web_rules.write_bytes(leaf.ljust(128 * 1024 - 1, b" ") + "超限".encode("utf-8"))
+    capped = await execute("list_dir", path="apps/web")
+    assert "最具体的规则" in capped and "128 KiB, 已截断" in capped
+    assert "应用通用规则" not in capped and "超限" not in capped and "�" not in capped
+
+
+def test_directory_instruction_loader_rejects_links_outside_workspace(tmp_path: Path, workspace: Path) -> None:
+    """目录指令的自动读取不会跟随指向工作区外的链接"""
+    outside = tmp_path / "outside.md"
+    outside.write_text("外部文件内容", encoding="utf-8")
+    target = workspace / "app"
+    target.mkdir()
+    try:
+        (target / "AGENTS.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("当前系统无法创建文件符号链接")
+    tools = _install_tools(_make_session(tmp_path))
+    assert "外部文件内容" not in tools["list_dir"].execute("app")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_workspace_diff_reports_only_visible_paths_and_runs_no_filters(
     tmp_path: Path, workspace: Path, asynchronous: bool,
 ) -> None:

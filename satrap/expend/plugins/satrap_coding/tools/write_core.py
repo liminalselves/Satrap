@@ -230,7 +230,7 @@ class _WriteFileCore(_FileWriteCore):
     """新建, 覆盖或追加文件的模型工具定义"""
 
     tool_name = "write_file"
-    description = "新建或覆盖文件。覆盖已有文件需 read_file 完整读取；append=true 需读取已有文件最后一行"
+    description = "新建或覆盖文件。新建前用 list_dir 查看适用的目录指令；覆盖已有文件需 read_file 完整读取；append=true 需读取最后一行"
     params_dict = {
         "path": _PATH,
         "content": _CONTENT,
@@ -266,7 +266,7 @@ class _ApplyPatchCore(_FileWriteCore):
     """在一批内新建, 修改, 移动或删除文本文件"""
 
     tool_name = "apply_patch"
-    description = "批量新建、修改、移动或删除 UTF-8 文本文件。除新建外，每项须提供 read_file 取得的 read_version"
+    description = "批量新建、修改、移动或删除 UTF-8 文本文件。新建或移动前用 list_dir 查看目标的目录指令；除新建外须提供 read_version"
     params_dict = {
         "files": {
             "type": "array", "minItems": 1, "maxItems": _MAX_PATCH_FILES,

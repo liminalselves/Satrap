@@ -17,7 +17,6 @@ from .file_core import (
     _GrepFilesToolCore,
     _TodoWriteToolCore,
 )
-from .file_snapshot import read_file_page
 from .paths import _tool_environment
 
 class AsyncReadFileTool(_ReadFileToolCore, AsyncTool):
@@ -34,9 +33,11 @@ class AsyncReadFileTool(_ReadFileToolCore, AsyncTool):
         - 操作结果或输入错误说明, 文件操作还可能返回访问失败说明
         """
         try:
-            read, start, page_size = self._prepare_read(path, offset, limit)
-            page = await read.read_async(lambda target: read_file_page(target, start, page_size))
-            return page.render(read.session)
+            read, root, start, page_size = self._prepare_read(path, offset, limit)
+            page, instructions = await read.read_async(
+                lambda target: self._read_scoped_page(target, root, start, page_size),
+            )
+            return page.render(read.session) + instructions
         except Exception as error:
             return read_error(error)
 

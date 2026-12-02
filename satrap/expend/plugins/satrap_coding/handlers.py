@@ -5,11 +5,10 @@ satrap_coding 处理器: 持续目标和工作区项目指令
 """
 from __future__ import annotations
 
-from codecs import getincrementaldecoder
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from satrap.core.log import logger
 from satrap.core.type.model import RequestContextBlock
 from satrap.core.utils.config_text import comma_names
 from satrap.expend.plugins.satrap_coding.core.goal_state import GoalState
@@ -22,12 +21,9 @@ from satrap.edictum import (
     SimpleSession,
 )
 from satrap.expend.plugins.satrap_coding.tools.paths import _protection_reason, _session_sandbox_root, _workspace_root
+from satrap.expend.plugins.satrap_coding.tools.project_instructions import read_project_instruction
 
 _HEADER = "【持续目标】\n"
-_PROJECT_INSTRUCTIONS_LIMIT = 128 * 1024
-"""工作区项目指令正文的最大读取字节数"""
-
-
 SessionType = SimpleSession | AsyncSimpleSession
 """插件支持的会话类型"""
 
@@ -75,24 +71,10 @@ def _read_project_instructions(root: Path, protected_dirs: frozenset[str], sandb
     - protected_dirs: 插件实例配置的保护目录名
     - sandbox_root: 本轮生效的会话沙箱根
     """
-    source = root / "AGENTS.md"
-    try:
-        if source.is_symlink() or not source.is_file():
-            return None
-        if _protection_reason(source, root, protected_dirs, sandbox_root=sandbox_root) is not None:
-            return None
-        with source.open("rb") as stream:
-            data = stream.read(_PROJECT_INSTRUCTIONS_LIMIT + 1)
-        truncated = len(data) > _PROJECT_INSTRUCTIONS_LIMIT
-        decode = getincrementaldecoder("utf-8-sig")()
-        content = decode.decode(data[:_PROJECT_INSTRUCTIONS_LIMIT], final=not truncated).strip()
-    except (OSError, UnicodeError) as error:
-        logger.debug(f"[satrap_coding] 读取工作区 AGENTS.md 失败: {error}")
-        return None
+    protection = partial(_protection_reason, root=root, protected_dirs=protected_dirs, sandbox_root=sandbox_root)
+    content, _ = read_project_instruction(root / "AGENTS.md", protection)
     if not content:
         return None
-    if truncated:
-        content += f"\n[AGENTS.md 内容超过 {_PROJECT_INSTRUCTIONS_LIMIT // 1024} KiB, 已截断]"
     return RequestContextBlock(
         name="AGENTS.md", producer="satrap_coding",
         content=f"【项目指令 · 工作区根目录 AGENTS.md】\n{content}",

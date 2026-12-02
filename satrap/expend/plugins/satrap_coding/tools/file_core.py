@@ -7,6 +7,7 @@
 from __future__ import annotations
 from collections.abc import Iterator
 from fnmatch import fnmatch
+from functools import partial
 from itertools import chain
 from threading import Lock
 from pathlib import Path
@@ -22,8 +23,9 @@ from satrap.expend.plugins.satrap_coding.state import load_todos, normalize_todo
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
 from .approval import _parse_integer_argument
-from .file_snapshot import read_file_page
+from .file_snapshot import ReadPage, read_file_page
 from .git_read import git_ignores_case
+from .project_instructions import scoped_project_instructions
 from .subagent_context import background_exploration
 from .paths import (
     _tool_root,
@@ -42,7 +44,7 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
     recovery_policy = "retry"
 
     tool_name = "read_file"
-    description = "分页读取代码或纯文本，行号从 1 开始，修改前取得 read_version。文档和媒体使用 read_document（若有）"
+    description = "分页读取代码或纯文本及目标的目录级 AGENTS.md，行号从 1 开始，修改前取得 read_version。文档和媒体使用 read_document（若有）"
     params_dict = {
         "path": {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"},
         "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "从 0 开始的行偏移"},
@@ -53,7 +55,7 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         """初始化 ReadFileTool"""
         super().__init__()
 
-    def _prepare_read(self, path: str, offset: int, limit: int) -> tuple[FileRead, int, int]:
+    def _prepare_read(self, path: str, offset: int, limit: int) -> tuple[FileRead, Path, int, int]:
         """
         校验分页并固定宿主文件读取目标
 
@@ -63,7 +65,7 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         - limit: 最大返回行数
 
         返回:
-        - 读取计划与规范化分页参数, 非法参数或保护路径抛出异常
+        - 读取计划, 同一次请求的工作区及规范化分页参数; 非法参数或保护路径抛出异常
         """
         from . import _SYSTEM_PROTECTED_ROOT
 
@@ -74,8 +76,9 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         if error is not None or page_size is None:
             raise ValueError(error or "limit 无效")
         environment = _tool_environment(self)
+        root = _tool_root(self)
         read = prepare_file_read(
-            self, path, workspace=_tool_root(self), environment=environment,
+            self, path, workspace=root, environment=environment,
             current_environment=lambda: _tool_environment(self),
             parameters={"offset": start, "limit": page_size},
             sandbox_root=_session_sandbox_root(getattr(self, "_session", None), self.sandbox_root),
@@ -83,7 +86,26 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         )
         if background_exploration.get() and read.external:
             raise PermissionError("后台探索只能读取会话工作区、上传目录和会话沙箱内的文件")
-        return read, start, page_size
+        return read, root, start, page_size
+
+    def _read_scoped_page(self, target: Path, root: Path, start: int, page_size: int) -> tuple[ReadPage, str]:
+        """
+        在同一个文件读取权限检查内取得文件分页和适用的项目指令
+
+        参数:
+        - target: 已通过当前读取计划权限校验的规范文件路径
+        - root: 当前读取计划使用的工作区根
+        - start: 本页的 0 基行偏移
+        - page_size: 本页最大行数
+
+        返回:
+        - 待渲染的文件分页及目录指令附录, 工作区外文件的附录为空
+        """
+        page = read_file_page(target, start, page_size)
+        instructions = scoped_project_instructions(
+            root, target.parent, partial(self._protection_reason, root=root), exclude=target,
+        )
+        return page, instructions
 
     def _execute(self, path: str, offset: int = 0, limit: int = 200) -> str:
         """
@@ -98,9 +120,9 @@ class _ReadFileToolCore(_FileProtectionMixin, _ToolBase):
         - 分页结果; 无批准或目标失效时返回明确错误
         """
         try:
-            read, start, page_size = self._prepare_read(path, offset, limit)
-            page = read.read_sync(lambda target: read_file_page(target, start, page_size))
-            return page.render(read.session)
+            read, root, start, page_size = self._prepare_read(path, offset, limit)
+            page, instructions = read.read_sync(lambda target: self._read_scoped_page(target, root, start, page_size))
+            return page.render(read.session) + instructions
         except Exception as error:
             return read_error(error)
 
@@ -111,7 +133,7 @@ class _ListDirToolCore(_FileProtectionMixin, _ToolBase):
     recovery_policy = "retry"
 
     tool_name = "list_dir"
-    description = "查看目录内容；不传 path 时列出工作区根目录"
+    description = "查看目录内容及适用的目录级 AGENTS.md；新建文件前查看其所在目录，不传 path 时列出工作区根目录"
     params_dict = {
         "path": {"type": "string", "default": "", "description": "目录路径；省略表示工作区根目录"},
     }
@@ -143,7 +165,8 @@ class _ListDirToolCore(_FileProtectionMixin, _ToolBase):
             lines.append(f"  {entry.name}{tag}")
         if len(entries) > 200:
             lines.append(f"  ... 共 {len(entries)} 项")
-        return "\n".join(lines)
+        instructions = scoped_project_instructions(root, base, partial(self._protection_reason, root=root))
+        return "\n".join(lines) + instructions
 
 
 class _GlobFilesToolCore(_FileProtectionMixin, _ToolBase):
