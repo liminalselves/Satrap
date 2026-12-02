@@ -22,6 +22,7 @@ from satrap.core.framework.Base import (
 )
 from .async_read import AsyncGlobFilesTool, AsyncGrepFilesTool, AsyncListDirTool, AsyncReadFileTool
 from .sync_read import GlobFilesTool, GrepFilesTool, ListDirTool, ReadFileTool
+from .code_nav import AsyncCodeNavTool, CodeNavTool
 from .approval import _parse_integer_argument
 from .constants import _SUBAGENT_PROMPT
 
@@ -41,6 +42,7 @@ _DELEGATION_TOOLS = frozenset({"subagent", "sub_agent", "subagent_control"})
 _READ_ONLY_TOOLS = frozenset({
     ReadFileTool, ListDirTool, GlobFilesTool, GrepFilesTool,
     AsyncReadFileTool, AsyncListDirTool, AsyncGlobFilesTool, AsyncGrepFilesTool,
+    CodeNavTool, AsyncCodeNavTool,
 })
 _EXPLORE_PROMPT = "你负责一个独立的只读调研任务。只读文件和搜索，不修改环境。返回发现、依据和未解决的问题。"
 
@@ -220,7 +222,10 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         parent_guard = tools_manager.effectiveness_guard
         allowed = {
             name: tool for name, tool in parent_tools.items()
-            if name not in _DELEGATION_TOOLS and (role == "worker" or type(tool) in _READ_ONLY_TOOLS)
+            if name not in _DELEGATION_TOOLS and (
+                role == "worker" or (type(tool) in _READ_ONLY_TOOLS
+                                     and (not isinstance(tool, (CodeNavTool, AsyncCodeNavTool)) or tool.configured))
+            )
             and tool.assert_tool() and tool.is_enabled() and (parent_guard is None or parent_guard(name))
         }
         if tools is not None:

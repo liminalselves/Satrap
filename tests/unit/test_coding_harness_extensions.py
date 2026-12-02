@@ -1,7 +1,9 @@
 """验证工作树、持久后台作业和只读代码导航的集成边界"""
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
+import json
 import subprocess
 import sys
 
@@ -16,7 +18,9 @@ from satrap.core.plugin_interop.environment import (
 from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.display.worktrees import WorktreeStore
 from satrap.expend.plugins.satrap_coding.tools import job_store
+from satrap.expend.plugins.satrap_coding.tools.code_nav import AsyncCodeNavTool, CodeNavTool
 from satrap.expend.plugins.satrap_coding.tools.git_read import git_executable
+from satrap.expend.plugins.satrap_coding.tools.lsp_transport import LanguageServers, parse_server_command
 from satrap.expend.plugins.satrap_coding.tools.shell_jobs import ShellJobs
 from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import SubagentJobs
 
@@ -135,3 +139,73 @@ async def test_shell_job_persists_real_output_and_freezes_worktree_notification(
         jobs.close()
         await jobs.drain()
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_code_nav_lsp_wire_encoding_workspace_limits_and_symbols(tmp_path, asynchronous):
+    """真实启动 JSON-RPC 子进程, 复用文档并转换 UTF-16 列号"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "source.py"
+    source.write_text("汉😀x\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside", encoding="utf-8")
+    fixture = tmp_path / "lsp.py"
+    fixture.write_text(r"""
+import json, re, sys
+
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+docs = {}
+while header := reader.readline():
+    length = int(header.split(b':', 1)[1])
+    reader.readline()
+    message = json.loads(reader.read(length))
+    method, params = message['method'], message['params']
+    if method == 'initialize':
+        result = {'capabilities': {'positionEncoding': 'utf-16'}}
+    elif method == 'textDocument/didOpen':
+        doc = params['textDocument']
+        docs[doc['uri']] = doc['version']
+        continue
+    elif method == 'textDocument/didChange':
+        doc = params['textDocument']
+        assert doc['version'] == docs[doc['uri']] + 1
+        docs[doc['uri']] = doc['version']
+        continue
+    elif method in ('textDocument/definition', 'textDocument/references', 'textDocument/documentSymbol'):
+        uri = params['textDocument']['uri']
+        assert uri in docs
+        if 'position' in params:
+            assert params['position']['character'] == 3
+        span = {'start': {'line': 0, 'character': 3}, 'end': {'line': 0, 'character': 4}}
+        encoded_uri = re.sub(r'^(file:///[A-Za-z]):', r'\1%3A', uri)
+        result = [{'uri': encoded_uri, 'range': span}, {'uri': sys.argv[1], 'range': span}]
+        if method.endswith('documentSymbol'):
+            result = [{'name': 'x', 'kind': 13, 'range': span, 'selectionRange': span}]
+    else:
+        continue
+    payload = json.dumps({'jsonrpc':'2.0','id':message['id'],'result':result}).encode()
+    writer.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)
+    writer.flush()
+""", encoding="utf-8")
+    command = parse_server_command(json.dumps([sys.executable, str(fixture), outside.as_uri()]))
+    pool = LanguageServers()
+    tool = (AsyncCodeNavTool if asynchronous else CodeNavTool)(pool, {"python": command})
+    tool.workspace_root = workspace
+    try:
+        async def query(operation):
+            """通过实际工具入口查询指定导航操作"""
+            result = tool.execute(operation, "source.py", column=3)
+            return await result if asynchronous else result
+
+        definition = await query("definition")
+        assert definition["ok"], definition
+        assert definition["locations"] == [{"path": "source.py", "line": 1, "column": 3, "end_line": 1, "end_column": 4}]
+        source.write_text("汉😀x\n# 变更", encoding="utf-8")
+        references = await query("references")
+        assert references["document_sha256"] != definition["document_sha256"]
+        symbols = await query("document_symbols")
+        assert symbols["locations"][0]["name"] == "x"
+    finally:
+        pool.close()

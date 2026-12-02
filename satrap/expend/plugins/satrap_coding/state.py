@@ -206,6 +206,9 @@ def _detach_plugin_state(session: SessionType) -> list[SubagentJobs | ShellJobs]
         jobs = [cast("SubagentJobs | ShellJobs", state[key]) for key in ("subagent_jobs", "shell_jobs") if key in state]
         for registry in jobs:
             registry.close()
+        servers = state.get("language_servers")
+        if servers is not None:
+            servers.close()
         delattr(session, "_coding_plugin_state")
         session_approval(session).set_plan_mode(False)   # 只解除 coding 计划限制, 保留宿主审批模式
         return jobs

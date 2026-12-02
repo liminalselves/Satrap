@@ -39,6 +39,7 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | 文件 | read_file / write_file / edit_file / search_replace / apply_patch / list_dir / glob_files / grep_files | 工作区内操作, 外部单文件读取与写类按下表审批 |
 | 工作区变更 | workspace_diff | 查看 Git 工作区变更摘要或单文件补丁 |
 | 任务撤销 | workspace_undo | 预览并撤销同一任务已发布的普通文本文件变更 |
+| 代码导航 | code_nav | 使用宿主配置的语言服务器查询定义、引用和文档符号 |
 | 询问 | ask_user | 获取缺失信息, 建议提供 2-3 个推荐选项, 未配置输入通道时返回占位说明 |
 | 执行 | shell | 本机 Windows PowerShell/cmd 或 POSIX bash/sh, 默认按系统选择, 按三档模式审批, 计划模式禁用 |
 | 后台命令 | shell_control | 查询、读取输出尾部、等待或取消异步 Shell 命令 |
@@ -67,9 +68,15 @@ Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `
 
 `shell_control` 与 `subagent_control` 的 `list` 返回当前发起者最近的作业。已完成结果和 Shell 输出尾部可跨重启查询, 子代理按输入顺序保留已完成子项。旧进程中无法确认结束的作业标记为 `interrupted`, 不自动重试。Chat 的完成通知与作业终态同事务入队, 通过作业 ID 和执行序号去重。有工作树归属的通知只交给该工作树的轮次。结束后七天的查询记录在加载时清理。
 
+### 代码导航
+
+`code_nav` 提供 `definition`、`references` 和 `document_symbols`。给出工作区文件路径, 查询定义或引用时传从 1 开始的行号和 Unicode 字符列。结果位置使用工作区相对路径, 只返回通过文件保护校验的位置。
+
+部署者通过 `python_lsp_command` 和 `typescript_lsp_command` 配置可信的本机语言服务器, 参数为 JSON 字符串数组。Windows 上可写成 `["C:/Program Files/nodejs/node.exe","C:/langservers/pyright/dist/pyright-langserver.js","--stdio"]`。语言服务器可能加载项目配置, 只在可信项目启用。没有配置时工具返回 `lsp_unavailable`, 文本搜索仍可使用。
+
 ### 子代理
 
-`subagent` 传入单条 `task` 时默认使用 `worker` 并返回文本。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
+`subagent` 传入单条 `task` 时默认使用 `worker` 并返回文本。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files` 和已配置语言服务器的 `code_nav`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
 
 ```json
 {"task": ["梳理插件注册入口", "找出覆盖该入口的测试"], "role": "explore"}

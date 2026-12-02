@@ -82,6 +82,8 @@ from .job_store import BackgroundJobStore
 from .task_changes import TaskChangeStore
 from .workspace_diff import AsyncWorkspaceDiffTool, WorkspaceDiffTool
 from .workspace_undo import AsyncWorkspaceUndoTool, WorkspaceUndoTool
+from .code_nav import AsyncCodeNavTool, CodeNavTool
+from .lsp_transport import LanguageServers, parse_server_command
 from .paths import (
     _workspace_root,
     _tool_root,
@@ -150,6 +152,12 @@ def get_tools(
 
     state = get_plugin_state(session, config=cfg)
     engine = cast(PermissionEngine, state["engine"])
+    lsp_commands = {language: parse_server_command(cfg.get(f"{language}_lsp_command"))
+                    for language in ("python", "typescript")}
+    lsp_servers = state.get("language_servers")
+    if not isinstance(lsp_servers, LanguageServers):
+        lsp_servers = LanguageServers()
+        state["language_servers"] = lsp_servers
     data_root = state.get("_data_root")
     task_changes = None
     if isinstance(data_root, (str, Path)) and data_root:
@@ -217,6 +225,7 @@ def get_tools(
             AsyncGrepFilesTool(),
             AsyncWorkspaceDiffTool(task_changes=task_changes),
             AsyncWorkspaceUndoTool(engine, task_changes=task_changes),
+            AsyncCodeNavTool(lsp_servers, lsp_commands),
         ]
     else:
         tools = [
@@ -234,6 +243,7 @@ def get_tools(
             GrepFilesTool(),
             WorkspaceDiffTool(task_changes=task_changes),
             WorkspaceUndoTool(engine, task_changes=task_changes),
+            CodeNavTool(lsp_servers, lsp_commands),
         ]
     for tool in tools:
         tool._plugin_host = plugin_host

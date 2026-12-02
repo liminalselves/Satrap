@@ -47,6 +47,14 @@ config_schema:
     type: string
     default: ""
     description: "shell 子进程显式放行的环境变量名 (逗号分隔); 其余密钥类变量 (如 *_API_KEY, *_TOKEN) 默认剥离"
+  python_lsp_command:
+    type: string
+    default: ""
+    description: "受信任的 Python 语言服务器命令, 使用 JSON 字符串数组 (含可执行文件), 留空禁用"
+  typescript_lsp_command:
+    type: string
+    default: ""
+    description: "受信任的 JavaScript/TypeScript 语言服务器命令, 使用 JSON 字符串数组 (含可执行文件), 留空禁用"
 
 # 能力组成描述 (可选, 名字 -> 描述; 仅作展示补充, 自动扫描为注册真相源)
 # 注: search/fetch_page 由 base_take 提供, memory 由独立记忆插件提供
@@ -67,6 +75,7 @@ tools:
   grep_files: 在指定目录内按正则分页搜索文件内容, 默认遵守 .gitignore
   workspace_diff: 只读查看 Git 工作区变更, 或按任务查看主 Agent 和子 Agent 实际发布的文件操作
   workspace_undo: 预览和按整批撤销同一任务发布的普通文本文件变更
+  code_nav: 使用宿主配置的语言服务器查定义、查引用或列出文档符号
 skills:
   goal: "持续目标: 设置后每轮推进直至完成, 与 /goal 命令搭配"
   plan: "计划模式: 只读分析和规划, 禁止修改文件和运行本机命令, 使用 /plan 切换"
