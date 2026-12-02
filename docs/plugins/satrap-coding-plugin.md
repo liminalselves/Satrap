@@ -38,6 +38,7 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 | --- | --- | --- |
 | 文件 | read_file / write_file / edit_file / search_replace / apply_patch / list_dir / glob_files / grep_files | 工作区内操作, 外部单文件读取与写类按下表审批 |
 | 工作区变更 | workspace_diff | 查看 Git 工作区变更摘要或单文件补丁 |
+| 任务撤销 | workspace_undo | 预览并撤销同一任务已发布的普通文本文件变更 |
 | 询问 | ask_user | 获取缺失信息, 建议提供 2-3 个推荐选项, 未配置输入通道时返回占位说明 |
 | 执行 | shell | 本机 Windows PowerShell/cmd 或 POSIX bash/sh, 默认按系统选择, 按三档模式审批, 计划模式禁用 |
 | 后台命令 | shell_control | 查询、读取输出尾部、等待或取消异步 Shell 命令 |
@@ -53,6 +54,10 @@ session.uninstall_plugin("satrap_coding")   # 全部回收
 ### 项目指令
 
 启用 `satrap_coding.inject` 后, 主会话在每轮首次调用模型前读取当前工作区根目录的 `AGENTS.md`。文件按 UTF-8 读取, 最多读取 128 KiB 正文, 超出时标记截断。项目指令随本轮请求固定, 恢复中断的任务使用原快照, 新一轮读取当前文件。
+
+### 按任务撤销
+
+`workspace_undo` 默认执行 `preview`, 传入原任务 `task_id` 获取净变化的逆向差异。执行时传 `operation="apply"` 及预览返回的 `preview_id`, 复用文件写审批和批量提交。任一路径发生外部覆盖或版本不匹配时整批取消, 重复提交已完成的预览返回原回执。只跟踪编程文件工具发布的工作区内普通文本, 一次最多撤销 32 个净变更路径。无法确认发布结果、历史仅有哈希、含硬链接或 NTFS 命名数据流时返回 `not_undoable`。原始字节存放于宿主私有目录, 每个任务有独立的快照上限。
 
 ### 子代理
 

@@ -14,6 +14,8 @@ from satrap.core.storage.persist import atomic_write_text
 
 from .file_io import FileChange
 from .file_snapshot import path_key
+from .constants import _SYSTEM_PROTECTED_ROOT
+from .undo_store import UndoStore
 
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 """匹配执行引擎生成的任务 ID"""
@@ -94,6 +96,16 @@ class TaskChangeStore:
             raise ValueError("task_id 必须是任务返回的 32 位十六进制 ID")
         identity = sha256(os.fsencode(f"{self.namespace}\0{path_key(workspace)}\0{task_id}")).hexdigest()
         return self.directory / f"{identity}.json"
+
+    def undo(self, workspace: Path, task_id: str) -> UndoStore:
+        """
+        取得存放原始正文的私有撤销日志
+
+        参数:
+        - workspace: 当前工具绑定的规范工作区
+        - task_id: 本会话已知的执行任务 ID
+        """
+        return UndoStore(_SYSTEM_PROTECTED_ROOT / "coding-undo" / self._file(workspace, task_id).name)
 
     @staticmethod
     def _read(path: Path) -> list[dict[str, object]]:

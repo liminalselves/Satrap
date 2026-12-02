@@ -132,6 +132,7 @@ class StagedEdit:
 def stage_edit(
     target: Path, content: bytes, existed: bool, resources: ExitStack, *, copy_from: Path | None = None,
     cleanup_errors: list[dict[str, str]] | None = None,
+    restore_metadata: Callable[[Path], None] | None = None,
 ) -> StagedEdit:
     """
     在与目标相同的目录准备持久化字节和权限
@@ -143,6 +144,7 @@ def stage_edit(
     - resources: 发布流程持有的资源栈, 退出时清理未使用的临时文件
     - copy_from: 跨文件系统移动时提供继承权限的原始文件
     - cleanup_errors: 本批次收集未清理暂存文件的回执列表, 单文件编辑可省略
+    - restore_metadata: 撤销时在暂存文件上还原原始访问属性, 普通写入省略
     """
     with NamedTemporaryFile(dir=target.parent, prefix=".satrap-edit-", delete=False) as stream:
         staged = StagedEdit(Path(stream.name))
@@ -158,6 +160,8 @@ def stage_edit(
                 staged.path.chmod(stat.S_IMODE(info.st_mode))
             if copy_from is not None:
                 os.utime(staged.path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        if restore_metadata is not None:
+            restore_metadata(staged.path)
         os.fsync(stream.fileno())
     return staged
 
@@ -172,11 +176,12 @@ class FileChange:
     version: FileVersion | None  # 用于等待后复核的文件身份和内容
     after: bytes | None  # 审批和发布共用的最终字节, None 表示移除原路径
     ranges: tuple[tuple[int, int], ...]  # 发生字节变化的原始 1 基行范围
+    force: bool = False  # 撤销时允许仅恢复访问属性
 
     @property
     def changed(self) -> bool:
         """目标不存在或最终字节有变化时需要提交"""
-        return self.before != self.after
+        return self.force or self.before != self.after
 
     def action(self) -> dict[str, object]:
         """生成对应提交字节的审批材料和完整 diff"""
@@ -228,13 +233,17 @@ class FileChange:
         if cancelled is not None and cancelled.is_set():
             raise FileEditError("cancelled", "已取消文件修改")
 
-    def commit(self, check: Callable[[], None], cancelled: Event | None = None) -> dict[str, object]:
+    def commit(
+        self, check: Callable[[], None], cancelled: Event | None = None,
+        *, observed: dict[Path, FileVersion | None] | None = None,
+    ) -> dict[str, object]:
         """
         按路径串行复核快照, 使用同目录临时文件原子发布
 
         参数:
         - check: 提交前重新核验权限和来源的回调
         - cancelled: 异步调用取消时阻止尚未发布的变更
+        - observed: 可选的发布证据输出, 用暂存文件身份标识本次写入
         """
         result = self.receipt()
         published = False
@@ -246,6 +255,7 @@ class FileChange:
                 assert self.after is not None  # 单文件入口只负责发布文本
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 staged = stage_edit(self.path, self.after, self.before is not None, resources)
+                stamp = file_stamp(staged.path.stat()) if observed is not None else None
                 self.verify(check, cancelled)
                 check()
                 if cancelled is not None and cancelled.is_set():
@@ -255,6 +265,8 @@ class FileChange:
                 else:
                     staged.replace(self.path)
                 published = True
+                if observed is not None and stamp is not None:
+                    observed[self.path] = FileVersion(stamp, hashlib.sha256(self.after).hexdigest())
             return result
         except FileEditError as error:
             return error.result(self.operation)

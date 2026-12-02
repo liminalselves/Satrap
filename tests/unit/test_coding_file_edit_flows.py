@@ -144,6 +144,82 @@ async def test_task_journal_failure_does_not_turn_a_published_write_into_a_retry
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_workspace_undo_restores_net_changes_and_detects_conflicts(tmp_path, asynchronous):
+    """撤销净变化, 复核任务发布后的版本并保留原始字节"""
+    session, tools = await _session(tmp_path, asynchronous, "undo")
+    task_id = "d" * 32
+    original = tmp_path / "original.txt"
+    moved = tmp_path / "moved.txt"
+    original.write_bytes(b"\xef\xbb\xbfold\r\n")
+    original_time = original.stat().st_mtime_ns
+    try:
+        with bind_tool_workflow(SimpleNamespace(), task_id=task_id):
+            changed = await _execute(tools, "edit_file", path=str(original), old="old", new="first",
+                                     read_version=await _read(tools, original))
+            assert changed.get("undo_available"), changed
+            assert (await _execute(tools, "apply_patch", files=[
+                {"path": str(original), "new_path": str(moved), "read_version": await _read(tools, original)},
+                {"path": "new.txt", "content": "new"},
+            ]))["undo_available"]
+            assert (await _execute(tools, "edit_file", path=str(moved), old="first", new="last",
+                                   read_version=await _read(tools, moved)))["undo_available"]
+        preview = await _execute(tools, "workspace_undo", task_id=task_id)
+        assert preview["status"] == "preview" and len(preview["files"]) == 3, preview
+        arguments = {"task_id": task_id, "operation": "apply", "preview_id": preview["preview_id"]}
+        result = await _execute(tools, "workspace_undo", **arguments)
+        assert result["status"] == "undone", result
+        assert await _execute(tools, "workspace_undo", **arguments) == result
+        assert original.read_bytes() == b"\xef\xbb\xbfold\r\n"
+        assert original.stat().st_mtime_ns == original_time
+        assert not moved.exists() and not (tmp_path / "new.txt").exists()
+        with bind_tool_workflow(SimpleNamespace(), task_id="e" * 32):
+            assert (await _execute(tools, "write_file", path="conflict.txt", content="agent"))["undo_available"]
+        preview = await _execute(tools, "workspace_undo", task_id="e" * 32)
+        (tmp_path / "conflict.txt").write_text("external", encoding="utf-8")
+        result = await _execute(tools, "workspace_undo", task_id="e" * 32, operation="apply",
+                                preview_id=preview["preview_id"])
+        assert result["error_type"] == "undo_conflict"
+        assert (tmp_path / "conflict.txt").read_text(encoding="utf-8") == "external"
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_workspace_undo_rechecks_all_targets_after_approval(tmp_path, asynchronous):
+    """审批后任一路径改变时, 整批撤销拒绝覆盖并保留其他文件"""
+    session, tools = await _session(tmp_path, asynchronous, "undo-approval", sandbox=False)
+    source = tmp_path / "a.txt"
+    original = tmp_path / "b.txt"
+    source.write_bytes(b"from")
+    original.write_bytes(b"from")
+    task_id = "f" * 32
+    approvals = []
+
+    def approve(request):
+        """仅在撤销审批期间模拟另一个编辑者抢先写入文件"""
+        if request.tool.rsplit(".", 1)[-1] == "workspace_undo":
+            approvals.append(request.payload()["action"])
+            original.write_bytes(b"external")
+        return ApprovalResult.for_request(request, "allow", "用户批准", "user")
+
+    session.approval_provider = approve
+    try:
+        with bind_tool_workflow(SimpleNamespace(), task_id=task_id):
+            plan = [await _patch_entry(tools, path, {"old": "from", "new": "agent"}) for path in (source, original)]
+            assert (await _execute(tools, "apply_patch", files=plan))["undo_available"]
+        preview = await _execute(tools, "workspace_undo", task_id=task_id)
+        result = await _execute(tools, "workspace_undo", task_id=task_id, operation="apply",
+                                preview_id=preview["preview_id"])
+        assert not result["ok"] and result["error_type"] in ("undo_conflict", "stale_file"), result
+        assert len(approvals) == 1 and len(approvals[0]["files"]) == 2
+        assert source.read_bytes() == b"agent" and original.read_bytes() == b"external"
+    finally:
+        reset_plugin_state(session)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_apply_patch_preflights_files_and_requests_one_approval(tmp_path, asynchronous):
     """真实工具入口验证整批参数, 一次审批携带所有逐文件差异"""

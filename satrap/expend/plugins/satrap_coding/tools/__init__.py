@@ -79,6 +79,7 @@ from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .shell_jobs import AsyncShellControlTool, ShellJobs
 from .task_changes import TaskChangeStore
 from .workspace_diff import AsyncWorkspaceDiffTool, WorkspaceDiffTool
+from .workspace_undo import AsyncWorkspaceUndoTool, WorkspaceUndoTool
 from .paths import (
     _workspace_root,
     _tool_root,
@@ -205,6 +206,7 @@ def get_tools(
             AsyncGlobFilesTool(),
             AsyncGrepFilesTool(),
             AsyncWorkspaceDiffTool(task_changes=task_changes),
+            AsyncWorkspaceUndoTool(engine, task_changes=task_changes),
         ]
     else:
         tools = [
@@ -221,6 +223,7 @@ def get_tools(
             GlobFilesTool(),
             GrepFilesTool(),
             WorkspaceDiffTool(task_changes=task_changes),
+            WorkspaceUndoTool(engine, task_changes=task_changes),
         ]
     for tool in tools:
         tool._plugin_host = plugin_host

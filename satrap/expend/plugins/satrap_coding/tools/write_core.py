@@ -15,9 +15,10 @@ from satrap.edictum import AsyncSimpleSession, SimpleSession
 
 from .file_batch import BatchFileEdit, FileEditBatch
 from .file_io import FileChange, FileEditError, prepare_change
-from .file_snapshot import path_key
+from .file_snapshot import FileVersion, path_key
 from .paths import _FileProtectionMixin, _execution_guard, _full_access, _in_sandbox, _resolve_path, _tool_root
 from .task_changes import TaskChangeStore, capture_task_file_change
+from .undo_store import UndoState, record_before, settle_versions
 
 
 _PATH = {"type": "string", "minLength": 1, "description": "文件路径，绝对路径或相对工作区"}
@@ -119,8 +120,75 @@ class _FileWriteCore(_FileProtectionMixin, _ToolBase):
         返回:
         - 文件提交回执, 记录成功时附上任务 ID
         """
-        root = _tool_root(self)
-        return self._record_changes(change.commit(check, cancelled), root, (BatchFileEdit(change, check),))
+        return self._commit_recorded(
+            (BatchFileEdit(change, check),), lambda observed: change.commit(check, cancelled, observed=observed),
+        )
+
+    def _commit_recorded(
+        self, edits: tuple[BatchFileEdit, ...],
+        publish: Callable[[dict[Path, FileVersion | None] | None], dict[str, object]],
+    ) -> dict[str, object]:
+        """
+        先持久化撤销意图, 再发布文件并保存实际版本
+
+        参数:
+        - edits: 本次已预检的单文件或批量编辑
+        - publish: 实际提交入口, 可接收发布身份的输出字典
+        """
+        task = current_tool_task()
+        store = self._task_changes
+        workspace = _tool_root(self)
+        if (task is None or store is None
+                or not any(item.change.changed and any(path.is_relative_to(workspace) for path in item.paths)
+                           for item in edits)):
+            return publish(None)
+        task_id, _ = task
+        journal = store.undo(workspace, task_id)
+        result = None
+        try:
+            with journal.lock():
+                previous = journal.read()
+                initial: UndoState = {"paths": {}, "blocked": None, "pending": False, "revision": 0,
+                                      "receipt": None, "preview": None}
+                if previous is None and store.read(workspace, task_id):
+                    initial["blocked"] = "任务包含早于撤销日志的文件操作"
+                initial = previous or initial
+                if initial["receipt"] is not None:
+                    raise FileEditError("task_already_undone", "文件变更已经撤销, 请使用新的任务修改")
+                blocked = initial["blocked"] or ("先前的文件提交结果未能确认" if initial["pending"] else None)
+                paths = initial["paths"]
+                if blocked is None:
+                    try:
+                        paths = record_before(workspace, initial, edits)
+                    except (OSError, ValueError) as error:
+                        blocked = str(error)
+                        logger.info(f"[satrap_coding] 任务 {task_id} 无法完整撤销: {error}")
+                draft: UndoState = {**initial, "paths": paths, "blocked": blocked, "pending": True}
+                journal.write(draft)
+                observed: dict[Path, FileVersion | None] = {}
+                result = publish(observed)
+                if result.get("rollback_failed"):
+                    journal.write({**draft, "blocked": "文件操作回滚不完整", "pending": False})
+                    return result
+                if not (result.get("ok") or result.get("error_type") == "cleanup_failed") or not result.get("changed"):
+                    journal.write(initial)
+                    return result
+                if blocked is None:
+                    try:
+                        paths = settle_versions(workspace, paths, observed)
+                    except (OSError, ValueError) as error:
+                        blocked = str(error)
+                        logger.warning(f"[satrap_coding] 无法确认任务 {task_id} 发布后的版本: {error}")
+                journal.write({**draft, "paths": paths if blocked is None else {}, "blocked": blocked,
+                               "pending": False, "revision": initial["revision"] + 1, "preview": None})
+                return {**self._record_changes(result, workspace, edits), "undo_available": blocked is None}
+        except FileEditError as error:
+            return self._write_error(error)
+        except (OSError, ValueError) as error:
+            logger.warning(f"[satrap_coding] 任务 {task_id} 的撤销快照记录失败: {error}")
+            if result is not None:
+                return {**self._record_changes(result, workspace, edits), "undo_available": False}
+            return tool_error(self.get_tool_name(), str(error), "snapshot_failed")
 
     def _record_changes(
         self, result: dict[str, object], workspace: Path, edits: tuple[BatchFileEdit, ...],
@@ -365,5 +433,4 @@ class _ApplyPatchCore(_FileWriteCore):
         返回:
         - 批次回执; 批次整体失败时不生成成功变更记录
         """
-        root = _tool_root(self)
-        return self._record_changes(batch.commit(cancelled), root, batch.files)
+        return self._commit_recorded(batch.files, lambda observed: batch.commit(cancelled, observed=observed))

@@ -26,6 +26,7 @@ class BatchFileEdit:
     change: FileChange  # 预检时固定的文件原始版本和最终字节
     check: Callable[[], None]  # 审批前冻结的目标权限与会话来源
     destination: tuple[Path, Callable[[], None]] | None = None  # 移动的目标路径及其独立授权
+    restore_metadata: Callable[[Path], None] | None = None  # 撤销时还原暂存文件属性的回调
 
     @property
     def paths(self) -> tuple[Path, ...]:
@@ -52,6 +53,8 @@ class BatchFileEdit:
             result.update(operation="move", new_path=str(target), after=result["before"], diff="")
         elif self.change.after is None:
             result["operation"] = "delete"
+        elif self.change.force:
+            result["restore_metadata"] = True
         return result
 
     def receipt(self) -> dict[str, object]:
@@ -245,8 +248,18 @@ class FileEditBatch:
         """为审批界面和审批模型提供每个实际变更文件的完整差异"""
         return {"files": [item.action() for item in self.files if item.change.changed]}
 
-    def commit(self, cancelled: Event | None = None) -> dict[str, object]:
-        """先锁定并复核所有文件, cancelled 触发时停止并恢复已发布部分"""
+    def commit(
+        self, cancelled: Event | None = None, *, observed: dict[Path, FileVersion | None] | None = None,
+        preflight: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """
+        先锁定并复核所有文件, 失败时恢复已发布部分
+
+        参数:
+        - cancelled: 当前批次的取消信号, 同步发布可省略
+        - observed: 可选的成功发布证据输出, 删除路径的值为 None
+        - preflight: 获取全部写锁后核验额外版本约束, 普通写入省略
+        """
         indexed = tuple(enumerate(self.files, start=1))
         staged: dict[int, _StagedWrite | _StagedRemoval] = {}  # 按输入序号存放待发布操作和回滚记录
         directories: dict[Path, tuple[int, int]] = {}  # 由本批创建的目录及其文件系统身份
@@ -260,6 +273,8 @@ class FileEditBatch:
             targets = [(path, index, item) for index, item in indexed for path in item.paths]
             for path, index, item in sorted(targets, key=lambda target: path_key(target[0])):
                 locks.enter_context(file_edit_lock(path))
+            if preflight is not None:
+                preflight()
             for index, item in indexed:
                 item.verify(cancelled)
             for index, item in indexed:
@@ -281,7 +296,7 @@ class FileEditBatch:
                 else:
                     backup = stage_edit(change.path, b"", False, resources, cleanup_errors=cleanup_failed)
                 updated = stage_edit(change.path, change.after, change.before is not None, resources,
-                                     cleanup_errors=cleanup_failed)
+                                     cleanup_errors=cleanup_failed, restore_metadata=item.restore_metadata)
                 staged[index] = _StagedWrite(item, backup, updated)
             for index, item in indexed:
                 item.verify(cancelled)
@@ -321,6 +336,12 @@ class FileEditBatch:
             "ok": True, "changed": bool(staged),
             "files": [item.receipt() for item in self.files],
         }
+        if observed is not None:
+            for operation in staged.values():
+                item = operation.item
+                observed[item.change.path] = operation.version if isinstance(operation, _StagedWrite) else None
+                if item.destination is not None:
+                    observed[item.destination[0]] = operation.version
         if cleanup_failed:
             receipt.update(tool_error("apply_patch", "文件变更已发布, 部分暂存文件未能清理", "cleanup_failed"))
             receipt["cleanup_failed"] = cleanup_failed
