@@ -13,6 +13,7 @@ import time
 
 from satrap.core.schema_names import SESSION_OVERRIDE_TABLE
 from satrap.core.storage.context_catalog import CATALOG_SCHEMA
+from satrap.core.storage.subagent_schema import SUBAGENT_SCHEMA
 
 
 _RESTORABLE_TABLES = frozenset({
@@ -28,6 +29,8 @@ _RESTORABLE_TABLES = frozenset({
     "agent_runs",
     "agent_steps",
     "agent_step_inputs",
+    "agent_turn_inputs",
+    "coding_subagents",
     "state_scopes",
     "state_checkpoints",
     "state_snapshots",
@@ -129,7 +132,9 @@ def snapshot_session_domain(database: str | Path, session_id: str) -> dict[str, 
         tables = _table_names(connection)
         related_pattern = _related_scope_pattern(session_id)
         selectors: dict[str, tuple[str, tuple[object, ...]]] = {
+            "coding_subagents": ("scope = ?", (session_id,)),
             "agent_runs": ("scope = ? OR scope LIKE ? ESCAPE '\\'", (session_id, related_pattern)),
+            "agent_turn_inputs": ("scope = ? OR scope LIKE ? ESCAPE '\\'", (session_id, related_pattern)),
             "agent_steps": (
                 "run_id IN (SELECT id FROM agent_runs WHERE scope = ? OR scope LIKE ? ESCAPE '\\')",
                 (session_id, related_pattern),
@@ -183,7 +188,7 @@ def snapshot_session_domain(database: str | Path, session_id: str) -> dict[str, 
         if "context_catalog" in tables:
             selectors["context_catalog"] = ("session_id=? OR (session_id IS NULL AND (context_id=? OR context_id LIKE ? ESCAPE '\\'))", (session_id, session_id, related_pattern))
             for table, (where, params) in list(selectors.items()):
-                column = {"chat_history": "conversation_id", "conversation_data_backups": "conversation_id", "state_scopes": "scope_id", "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "agent_runs": "scope", "agent_steps": "scope", "agent_step_inputs": "scope"}.get(table)
+                column = {"chat_history": "conversation_id", "conversation_data_backups": "conversation_id", "state_scopes": "scope_id", "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "agent_runs": "scope", "agent_steps": "scope", "agent_step_inputs": "scope", "agent_turn_inputs": "scope"}.get(table)
                 if column:
                     original = f"{column} = ? OR {column} LIKE ? ESCAPE '\\'"
                     expanded = f"({original}) AND {column} NOT IN (SELECT context_id FROM context_catalog WHERE session_id IS NOT NULL AND session_id<>?) OR {column} IN (SELECT context_id FROM context_catalog WHERE session_id=?)"
@@ -231,10 +236,13 @@ def restore_session_domain(
     """
     database_path = Path(database)
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    if records.get("agent_step_inputs"):
+    if any(records.get(table) for table in ("agent_runs", "agent_step_inputs", "agent_turn_inputs", "coding_subagents")):
         from satrap.core.framework.Base.execution.store import RunStore
 
         RunStore(database_path, session_id)  # 兼容尚未加载恢复功能的旧数据库结构
+    if records.get("coding_subagents"):
+        with closing(sqlite3.connect(str(database_path))) as setup:
+            setup.executescript(SUBAGENT_SCHEMA)
     with closing(sqlite3.connect(str(database_path))) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")   # 身份检查和插入共用写事务, 防止并发恢复交错
@@ -308,6 +316,7 @@ def restore_session_domain(
                     SESSION_OVERRIDE_TABLE: "session_id",
                     "rag_knowledge_bases": "session_id",
                     "rag_jobs": "session_id", "rag_documents": "session_id",
+                    "coding_subagents": "scope",
                     "display_turns": "conversation_id", "context_sessions": "session_id", "context_session_history": "session_id",
                 }.get(table)
                 if identity_column and row.get(identity_column) != session_id:
@@ -322,12 +331,14 @@ def restore_session_domain(
                     raise ValueError("执行步骤引用了归档外的任务")
                 if table == "agent_step_inputs" and (row.get("run_id") not in run_ids or (row.get("run_id"), row.get("step_key")) not in step_ids):
                     raise ValueError("请求正文引用了归档外的模型步骤")
+                if table == "agent_turn_inputs" and row.get("run_id") is not None and (row.get("run_id"), row.get("step_key")) not in step_ids:
+                    raise ValueError("轮次输入引用了归档外的模型步骤")
                 if table == "agent_step_inputs":
                     body = json.loads(row.get("body") or "{}")
                     if not isinstance(body, dict) or body.get("version") != 2 or (body.get("base") is not None and (not isinstance(body["base"], str) or (row.get("run_id"), body["base"]) not in step_ids)):
                         raise ValueError("请求正文版本无效或引用了其他任务的步骤")
                 scope_column = {
-                    "agent_runs": "scope",
+                    "agent_runs": "scope", "agent_turn_inputs": "scope",
                     "chat_history": "conversation_id", "state_scopes": "scope_id",
                     "conversation_data_backups": "conversation_id",
                     "state_checkpoints": "scope_id", "state_snapshots": "scope_id", "memories": "scope",
@@ -364,6 +375,12 @@ def restore_session_domain(
                 if table == "user_info":
                     continue
                 for row in rows:
+                    if table == "coding_subagents":
+                        row = {**row, "boot": "", "state": "interrupted" if row["state"] in {"running", "queued"} else row["state"]}
+                    if table == "agent_runs" and str(row.get("scope", "")).startswith(session_id + "_coding_sub_") and row.get("status") == "running":
+                        row = {**row, "status": "interrupted"}
+                    if table == "agent_steps" and row.get("recovery_policy") == "approved_retry":
+                        row = {**row, "recovery_policy": "manual"}
                     if table == "rag_jobs" and row.get("status") in {"queued", "running"}:
                         row = {**row, "status": "interrupted", "phase": "finished", "finished_at": time.time(),
                                "error_json": json.dumps({"phase": row.get("phase", "queued"), "code": "archive_restored", "message": "归档恢复, 未自动重放任务"}), "input_name": ""}
@@ -501,7 +518,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
             )
         catalog_owners = dict(connection.execute("SELECT context_id, session_id FROM context_catalog")) if "context_catalog" in tables else {}
         scopes = {session_id} | {identity for identity, owner in catalog_owners.items() if owner == session_id}
-        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope")):
+        for table, column in (("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("state_scopes", "scope_id"), ("state_checkpoints", "scope_id"), ("state_snapshots", "scope_id"), ("agent_runs", "scope"), ("agent_turn_inputs", "scope"), ("coding_background_jobs", "scope")):
             if table in tables:
                 suffix = " WHERE namespace='conversation'" if table.startswith("state_") else ""
                 for row in connection.execute(f"SELECT DISTINCT {column} FROM {table}{suffix}"):
@@ -514,7 +531,7 @@ def delete_session_domain_rows(database: str | Path, session_id: str, *, orphan_
         for table in ("agent_step_inputs", "agent_steps"):
             if table in tables and "agent_runs" in tables:
                 connection.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT id FROM agent_runs WHERE scope IN ({placeholders}))", params)
-        for table, column in (("agent_runs", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
+        for table, column in (("agent_turn_inputs", "scope"), ("agent_runs", "scope"), ("coding_background_jobs", "scope"), ("coding_subagents", "scope"), ("chat_history", "conversation_id"), ("context_runtime_state", "conversation_id"), ("conversation_data_backups", "conversation_id"), ("context_catalog", "context_id")):
             if table in tables:
                 connection.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", params)
         for table in ("session_configs", SESSION_OVERRIDE_TABLE):

@@ -1,6 +1,6 @@
 import { useConfirm } from '@/hooks/useConfirm';
 import { formatBytes } from '@/utils/format';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArchiveRestore, RefreshCw, Trash2 } from 'lucide-react';
 
 import { chatApi } from '@/api/chat';
@@ -24,7 +24,7 @@ interface ChatHistoryManagerProps {
   models: string[];
   activeConversationId?: string;
   preferCold?: boolean;
-  onOpenConversation: (conversationId: string) => void;
+  onOpenConversation: (conversationId: string) => void | Promise<void>;
   onChanged: (removedIds?: string[]) => void | Promise<void>;
 }
 
@@ -50,6 +50,7 @@ export function ChatHistoryManager({
   const [trashSize, setTrashSize] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [projectId, setProjectId] = useState('');
   const [model, setModel] = useState('');
   const [turnCount, setTurnCount] = useState<'all' | 'empty' | 'single'>('all');
@@ -58,20 +59,37 @@ export function ChatHistoryManager({
   const [loading, setLoading] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  const historySeqRef = useRef(0);
+  const trashSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const query = useMemo<ChatHistoryQuery>(() => ({
-    search: search.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     project_id: projectId || undefined,
     model: model || undefined,
     turn_count: turnCount,
     older_than_days: olderThanDays.trim() ? Number(olderThanDays) : undefined,
     page,
     page_size: 50,
-  }), [model, olderThanDays, page, projectId, search, turnCount]);
+  }), [model, olderThanDays, page, projectId, debouncedSearch, turnCount]);
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (preserveError = false) => {
+    const seq = ++historySeqRef.current;
     setLoading(true);
-    setError('');
+    if (!preserveError) setError('');
     try {
       let next: ChatHistoryResult;
       if (preferCold) {
@@ -83,29 +101,36 @@ export function ChatHistoryManager({
           next = await controlApi.queryChatHistory(query);
         }
       }
+      if (historySeqRef.current !== seq || !mountedRef.current) return;
       setResult(next);
       const available = new Set(next.items.map((item) => item.conversation_id));
       setSelected((current) => new Set([...current].filter((id) => available.has(id))));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '历史读取失败');
+      if (historySeqRef.current === seq && mountedRef.current) {
+        setError(reason instanceof Error ? reason.message : '历史读取失败');
+      }
     } finally {
-      setLoading(false);
+      if (historySeqRef.current === seq && mountedRef.current) setLoading(false);
     }
   }, [preferCold, query]);
 
   const loadTrash = useCallback(async () => {
+    const seq = ++trashSeqRef.current;
     setLoading(true);
     setError('');
     try {
       const response = result.mode === 'cold' || preferCold
         ? await controlApi.listChatHistoryTrash()
         : await chatApi.listHistoryTrash();
+      if (trashSeqRef.current !== seq || !mountedRef.current) return;
       setTrash(response.items);
       setTrashSize(response.storage_size_bytes);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '回收站读取失败');
+      if (trashSeqRef.current === seq && mountedRef.current) {
+        setError(reason instanceof Error ? reason.message : '回收站读取失败');
+      }
     } finally {
-      setLoading(false);
+      if (trashSeqRef.current === seq && mountedRef.current) setLoading(false);
     }
   }, [preferCold, result.mode]);
 
@@ -118,10 +143,6 @@ export function ChatHistoryManager({
     if (!open || tab !== 'trash') return;
     void loadTrash();
   }, [loadTrash, open, tab]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [search, projectId, model, turnCount, olderThanDays]);
 
   const deleteHistory = useCallback(async (
     mode: ChatHistoryDeleteRequest['mode'],
@@ -148,9 +169,12 @@ export function ChatHistoryManager({
       return;
     }
     if (!(await confirm(`确定将 ${estimatedCount} 个匹配会话移入回收站吗？`))) return;
-    const force = mode === 'selected'
-      && selectedItems.some((item) => item.generating)
-      && (await confirm('所选会话中有正在生成的任务, 是否强制停止并继续删除？'));
+    let force = false;
+    if (mode === 'selected' && selectedItems.some((item) => item.generating)) {
+      const confirmedForce = await confirm('所选会话中有正在生成的任务, 是否强制停止并继续删除？');
+      if (!confirmedForce) return;
+      force = true;
+    }
     setWorking(true);
     setError('');
     try {
@@ -164,11 +188,12 @@ export function ChatHistoryManager({
         ? await controlApi.deleteChatHistory(payload)
         : await chatApi.deleteHistory(payload);
       const failed = response.results.filter((item) => !item.ok);
-      if (failed.length > 0) {
-        setError(`${response.deleted_count} 个会话已回收, ${failed.length} 个失败: ${failed[0].error || '未知错误'}`);
-      }
+      const partialMessage = failed.length > 0
+        ? `${response.deleted_count} 个会话已回收, ${failed.length} 个失败: ${failed[0].error || '未知错误'}`
+        : '';
+      if (partialMessage) setError(partialMessage);
       setSelected(new Set());
-      await loadHistory();
+      await loadHistory(Boolean(partialMessage));
       try { await onChanged(response.results.filter((item) => item.ok).map((item) => item.conversation_id)); }
       catch (reason) { setError(`${response.deleted_count} 个会话已回收, 侧栏刷新失败: ${reason instanceof Error ? reason.message : String(reason)}`); }
     } catch (reason) {
@@ -255,16 +280,16 @@ export function ChatHistoryManager({
           <>
             <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
               <input className="field md:col-span-2" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索标题或会话 ID" aria-label="搜索标题或会话 ID" />
-              <KitSelect className="field" aria-label="筛选历史项目" value={projectId} onChange={(value) => setProjectId(value)}>
+              <KitSelect className="field" aria-label="筛选历史项目" value={projectId} onChange={(value) => { setProjectId(value); setPage(1); }}>
                 <option value="">全部项目</option>
                 <option value="__none__">无项目</option>
                 {projects.map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
               </KitSelect>
-              <KitSelect className="field" aria-label="筛选历史模型" value={model} onChange={(value) => setModel(value)}>
+              <KitSelect className="field" aria-label="筛选历史模型" value={model} onChange={(value) => { setModel(value); setPage(1); }}>
                 <option value="">全部模型</option>
                 {models.map((name) => <option key={name} value={name}>{name}</option>)}
               </KitSelect>
-              <KitSelect className="field" aria-label="筛选历史轮数" value={turnCount} onChange={(value) => setTurnCount(value as typeof turnCount)}>
+              <KitSelect className="field" aria-label="筛选历史轮数" value={turnCount} onChange={(value) => { setTurnCount(value as typeof turnCount); setPage(1); }}>
                 <option value="all">全部轮数</option>
                 <option value="empty">0 轮</option>
                 <option value="single">仅 1 轮</option>
@@ -273,7 +298,7 @@ export function ChatHistoryManager({
             <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-2 text-sm text-fg-2">
                 超过
-                <input className="field !h-8 w-20" type="number" min="0" value={olderThanDays} onChange={(event) => setOlderThanDays(event.target.value)} placeholder="天数" aria-label="超过天数" />
+                <input className="field !h-8 w-20" type="number" min="0" value={olderThanDays} onChange={(event) => { setOlderThanDays(event.target.value); setPage(1); }} placeholder="天数" aria-label="超过天数" />
                 天未使用
               </label>
               <div className="ml-auto flex flex-wrap gap-2">
@@ -283,7 +308,7 @@ export function ChatHistoryManager({
                 <Button variant="danger" size="sm" disabled={working || selected.size === 0} onClick={() => void deleteHistory('selected')}>删除所选 ({selected.size})</Button>
               </div>
             </div>
-            <div className="scroll h-[28rem] overflow-auto rounded-xl border border-line">
+            <div className="scroll fade-edges-bottom h-[28rem] overflow-auto rounded-xl border border-line">
               <table className="w-full min-w-[850px] text-sm">
                 <thead className="sticky top-0 z-10 bg-[var(--glass-bg-strong)] text-left text-fg-2 backdrop-blur">
                   <tr>
@@ -299,7 +324,12 @@ export function ChatHistoryManager({
                       <td className="p-3 text-fg-2">{item.model}</td><td className="num p-3 text-fg-2">{item.turn_count}</td>
                       <td className="p-3"><div className="flex gap-1">{item.conversation_id === activeConversationId && <Badge variant="info">当前</Badge>}{item.generating ? <Badge variant="warning">生成中</Badge> : item.active ? <Badge variant="success">已加载</Badge> : <Badge variant="default">已持久化</Badge>}</div></td>
                       <td className="num whitespace-nowrap p-3 text-fg-2">{new Date(item.last_at * 1000).toLocaleString()}</td>
-                      <td className="p-3"><div className="flex gap-1">{result.mode === 'hot' && <Button variant="ghost" size="sm" onClick={() => onOpenConversation(item.conversation_id)}>打开</Button>}<Button variant="ghost" size="sm" className="text-red" onClick={() => void deleteHistory('selected', [item.conversation_id])} title="移入回收站"><Trash2 className="h-4 w-4" /></Button></div></td>
+                      <td className="p-3"><div className="flex gap-1">{result.mode === 'hot' && <Button variant="ghost" size="sm" disabled={working} onClick={() => {
+                        setError('');
+                        void Promise.resolve(onOpenConversation(item.conversation_id)).catch((reason) => {
+                          if (mountedRef.current) setError(reason instanceof Error ? reason.message : '对话读取失败');
+                        });
+                      }}>打开</Button>}<Button variant="ghost" size="sm" className="text-red" disabled={working} onClick={() => void deleteHistory('selected', [item.conversation_id])} title="移入回收站"><Trash2 className="h-4 w-4" /></Button></div></td>
                     </tr>
                   ))}
                   {!loading && result.items.length === 0 && <tr><td colSpan={7} className="p-10 text-center text-fg-3">暂无匹配历史</td></tr>}
@@ -313,7 +343,7 @@ export function ChatHistoryManager({
             </div>
           </>
         ) : (
-          <div className="scroll h-[32rem] space-y-2 pr-1">
+          <div className="scroll fade-edges h-[32rem] space-y-2 py-2 pr-1">
             {trash.map((item) => (
               <div key={item.archive_id} className="tile flex items-center justify-between gap-4 rounded-xl p-3">
                 <div className="min-w-0"><div className="truncate font-medium text-fg">{item.title}</div><div className="num mt-1 text-xs text-fg-4">{item.turn_count} 轮 · {item.model} · {formatBytes(item.size_bytes)} · {new Date(item.deleted_at * 1000).toLocaleString()}</div></div>

@@ -84,4 +84,24 @@ describe('按使用范围刷新配置', () => {
     expect(store.getState().sessionClasses).toBe(previous);
     release();
   });
+
+  it('fetchWatchedConfigs 冷启动直拉快照, 已缓存多资源合并为单次 versions 探测', async () => {
+    const controller = new AbortController();
+    await store.getState().fetchWatchedConfigs(['llm', 'sessions', 'edictum'], controller.signal);
+    expect(modelApi.list).toHaveBeenCalledTimes(1);
+    expect(sessionApi.list).toHaveBeenCalledTimes(1);
+    expect(edictumApi.list).toHaveBeenCalledTimes(1);
+    expect(controlClient.get).toHaveBeenCalledTimes(3);
+    expect(controlClient.get).not.toHaveBeenCalledWith('/config/versions', expect.anything());
+
+    await store.getState().fetchWatchedConfigs(['llm', 'sessions', 'edictum'], controller.signal);
+    expect(controlClient.get).toHaveBeenCalledTimes(4);
+    expect(controlClient.get).toHaveBeenLastCalledWith('/config/versions', {
+      params: { resources: 'edictum_configs,models,plugin_catalog,session_classes' },
+      signal: expect.any(AbortSignal),
+    });
+    expect(modelApi.list).toHaveBeenCalledTimes(1);
+    expect(sessionApi.list).toHaveBeenCalledTimes(1);
+    expect(edictumApi.list).toHaveBeenCalledTimes(1);
+  });
 });

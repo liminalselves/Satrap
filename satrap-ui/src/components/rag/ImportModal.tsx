@@ -9,6 +9,7 @@ import { Button } from '@/components/kit/Button';
 import { Field, Input, Textarea } from '@/components/kit/Field';
 import { Modal } from '@/components/kit/Modal';
 import { formatBytes } from '@/utils/format';
+import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { isAbortError, isJobPayload, jobsUnavailable, newOperationId, recoverJob, waitForJob } from './jobs';
 import { docTint, estimateChunks, type ImportSummary, type ImportSummaryItem as SummaryItem, type Kb } from './types';
 
@@ -224,16 +225,21 @@ export function ImportModal({ context, target, capabilities, existingSources = [
       if (controller.signal.aborted || !mounted.current) return;
       if (result.ok === false) throw new Error(String(result.error || '导入失败'));
       const chunks = Number(result.chunks || 0);
+      const skipped = result.status === 'skipped';
       const summary: ImportSummary = {
-        indexed: result.status === 'skipped' ? 0 : 1,
-        skipped: result.status === 'skipped' ? 1 : 0,
+        indexed: skipped ? 0 : 1,
+        skipped: skipped ? 1 : 0,
         failed: 0,
         chunks,
-        items: [{ source: source.trim(), status: result.status === 'skipped' ? 'skipped' : 'indexed', chunks }],
+        items: [{ source: source.trim(), status: skipped ? 'skipped' : 'indexed', chunks }],
       };
       setDone(summary);
       onComplete(summary);
-      onClose();
+      if (skipped) {
+        setError('该来源名称已存在，已按“跳过导入”策略跳过；可修改来源名称后重新导入。');
+      } else {
+        onClose();
+      }
     } catch (reason) {
       if (!isAbortError(reason) && !controller.signal.aborted && mounted.current) setError(ragErrorMessage(reason));
     } finally {
@@ -251,6 +257,15 @@ export function ImportModal({ context, target, capabilities, existingSources = [
   const overLimit = text.length > maxChars;
   const canSubmitText = Boolean(text.trim() && source.trim() && !overLimit);
 
+  const hasUnsavedWork = items.some((item) => item.status === 'pending' || item.status === 'failed')
+    || (text.trim().length > 0 && !(done && done.indexed > 0 && done.skipped === 0));
+
+  const guardedClose = () => {
+    if (busy) return;
+    if (hasUnsavedWork && !confirmDiscard()) return;
+    onClose();
+  };
+
   const drop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
@@ -259,31 +274,42 @@ export function ImportModal({ context, target, capabilities, existingSources = [
 
   const primary = () => {
     if (mode === 'text') { void runText(); return; }
-    if (!pending) { onClose(); return; }
-    void runQueue();
+    if (pending > 0) { void runQueue(false); return; }
+    if (failed > 0) { void runQueue(true); return; }
+    onClose();
   };
+
+  const primaryLabel = mode === 'text'
+    ? '导入到此库'
+    : pending > 0
+      ? '导入到此库'
+      : failed > 0
+        ? '重试失败文件'
+        : done
+          ? '完成'
+          : '导入到此库';
 
   return (
     <Modal
       open
-      onClose={() => { if (!busy) onClose(); }}
+      onClose={guardedClose}
       title="导入文档"
       description={`导入到「${target.name}」· ${target.scope === 'global' ? '全局库' : `会话库 ${target.sessionId || ''}`}`}
       icon={<UploadCloud className="h-[18px] w-[18px]" />}
       size="lg"
       className="tint-purple"
       footer={<>
-        <Button variant="ghost" disabled={busy} onClick={onClose}>关闭</Button>
-        {mode === 'file' && failed > 0 && (
+        <Button variant="ghost" disabled={busy} onClick={guardedClose}>关闭</Button>
+        {mode === 'file' && pending > 0 && failed > 0 && (
           <Button variant="tinted" disabled={busy} onClick={() => void runQueue(true)}>重试失败文件</Button>
         )}
         <Button
           variant="primary"
           loading={busy}
-          disabled={mode === 'file' ? pending === 0 && !done : !canSubmitText}
+          disabled={mode === 'file' ? pending === 0 && failed === 0 && !done : !canSubmitText}
           onClick={primary}
         >
-          导入到此库
+          {primaryLabel}
         </Button>
       </>}
     >

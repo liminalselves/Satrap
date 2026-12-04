@@ -11,9 +11,12 @@ import { errorText } from '@/utils/errorText';
 import { sourceStateLabels } from '@/api/contracts';
 import { pluginCatalogHealthRead, pluginExecutionApi, type CatalogPlugin, type PluginExecutionSaveResult } from '@/api/pluginsContracts';
 import { PluginInteractions } from '@/components/common/PluginCapabilities';
-import type { PluginRuntimeResult } from '@/api/types';
+import { PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
+import { controlPluginFrontendApi } from '@/api/pluginFrontend';
+import type { PluginFrontendPluginItem, PluginRuntimeResult } from '@/api/types';
 import { useDirtyGuard, confirmDiscard } from '@/hooks/useDirtyGuard';
 import { GlobalPluginSettings, PluginRuntimeStatus } from './GlobalPluginSettings';
+import { FlowNodeDefaults } from './FlowNodeDefaults';
 import { PluginUsages } from './PluginUsages';
 import { SkillLibrary } from './SkillLibrary';
 import { StickerLibrary } from './StickerLibrary';
@@ -25,7 +28,7 @@ import {
   pluginCapabilities, pluginHealth, sessionText, platformText, timestampText,
 } from './pluginModel';
 
-type Tab = 'overview' | 'config' | 'usages' | 'skills' | 'stickers';
+type Tab = 'overview' | 'status' | 'config' | 'usages' | 'skills' | 'stickers';
 
 function usePluginCatalog() {
   const [plugins, setPlugins] = useState<CatalogPlugin[]>([]);
@@ -50,7 +53,7 @@ function usePluginCatalog() {
 }
 
 function normalizeTab(value: string | null, pluginName?: string): Tab {
-  if (value === 'config' || value === 'usages' || value === 'overview') return value;
+  if (value === 'status' || value === 'config' || value === 'usages' || value === 'overview') return value;
   if (value === 'skills' && pluginName === 'skills') return 'skills';
   if (value === 'stickers' && pluginName === 'group_chat') return 'stickers';
   return 'overview';
@@ -237,17 +240,25 @@ export function PluginDetail() {
   const plugin = plugins.find((item) => item.name === name);
   const [tab, setTab] = useState<Tab>('overview');
   const [dirty, setDirty] = useState(false);
+  const [flowDirty, setFlowDirty] = useState(false);
   const [execution, setExecution] = useState<{ enabled: boolean; revision: number } | null>(null);
   const [executionBusy, setExecutionBusy] = useState(false);
   const [executionError, setExecutionError] = useState('');
   const [executionRuntime, setExecutionRuntime] = useState<PluginRuntimeResult[]>([]);
-  useDirtyGuard(dirty);
+  useDirtyGuard(dirty || flowDirty);
 
   const tabParam = params.get('tab');
-  useEffect(() => { setDirty(false); }, [name]);
-  // URL 中的 tab 变化时同步标签; 目录轮询刷新不会重置当前标签
+  useEffect(() => { setDirty(false); setFlowDirty(false); }, [name]);
+  // URL 中的 tab 变化时同步标签并清理前一个标签遗留的脏标记; 目录轮询刷新不会重置当前标签
   useEffect(() => {
-    setTab(normalizeTab(tabParam, plugin?.name));
+    const next = normalizeTab(tabParam, plugin?.name);
+    setTab((current) => {
+      if (current !== next) {
+        setDirty(false);
+        setFlowDirty(false);
+      }
+      return next;
+    });
   }, [tabParam, plugin?.name]);
 
   const pluginName = plugin?.name;
@@ -260,8 +271,9 @@ export function PluginDetail() {
 
   const changeTab = (next: Tab) => {
     if (next === tab) return;
-    if (dirty && !confirmDiscard()) return;
+    if ((dirty || flowDirty) && !confirmDiscard()) return;
     setDirty(false);
+    setFlowDirty(false);
     setTab(next);
   };
 
@@ -286,6 +298,9 @@ export function PluginDetail() {
     if (!plugin) return [];
     const items: { value: Tab; label: string; icon: ReactNode }[] = [
       { value: 'overview', label: '概览', icon: <Info className="h-3.5 w-3.5" /> },
+      ...(plugin.frontend?.slots?.['plugin-detail']?.length
+        ? [{ value: 'status' as const, label: '运行状态', icon: <Gauge className="h-3.5 w-3.5" /> }]
+        : []),
       { value: 'config', label: '全局参数', icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
       { value: 'usages', label: '使用位置', icon: <Server className="h-3.5 w-3.5" /> },
     ];
@@ -411,13 +426,77 @@ export function PluginDetail() {
 
       <div key={tab} className="animate-rise">
         {tab === 'overview' && <Overview plugin={plugin} onOpenTab={changeTab} />}
-        {tab === 'config' && <GlobalPluginSettings key={plugin.name} name={plugin.name} onDirty={setDirty} />}
+        {tab === 'status' && <PluginFrontendDetailPanel key={`${plugin.name}-status`} pluginName={plugin.name} />}
+        {tab === 'config' && (
+          <div className="space-y-4">
+            <GlobalPluginSettings key={plugin.name} name={plugin.name} onDirty={setDirty} />
+            {(plugin.flow_nodes?.length ?? 0) > 0 && <FlowNodeDefaults key={`${plugin.name}-flow`} name={plugin.name} nodes={plugin.flow_nodes ?? []} onDirty={setFlowDirty} />}
+          </div>
+        )}
         {tab === 'usages' && <PluginUsages key={plugin.name} plugin={plugin} onDirty={setDirty} onSaved={refresh} />}
         {tab === 'skills' && plugin.name === 'skills' && <SkillLibrary onDirty={setDirty} />}
         {tab === 'stickers' && plugin.name === 'group_chat' && <StickerLibrary onDirty={setDirty} />}
       </div>
 
       {executionRuntime.length > 0 && <PluginRuntimeStatus results={executionRuntime} onRetry={() => void saveExecution(execution?.enabled ?? true)} busy={executionBusy} />}
+    </div>
+  );
+}
+
+function PluginFrontendDetailPanel({ pluginName }: { pluginName: string }) {
+  const [items, setItems] = useState<PluginFrontendPluginItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    try {
+      const res = await controlPluginFrontendApi.getSlot(pluginName, 'plugin-detail', signal);
+      if (!signal?.aborted) {
+        setItems(res.items || []);
+        setError('');
+      }
+    } catch (err) {
+      if (!signal?.aborted) setError(errorText(err));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [pluginName]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const handleAction = async (targetPlugin: string, action: string, params: Record<string, unknown>) => {
+    try {
+      const res = await controlPluginFrontendApi.invokeAction(targetPlugin, {
+        action,
+        params,
+        slot: 'plugin-detail',
+      });
+      setItems((prev) => prev.map((it) => (it.plugin === targetPlugin ? { ...it, data: res.data, error: res.data_error } : it)));
+      if (res.message) toast.success(res.message);
+    } catch (err) {
+      toast.error(errorText(err));
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <span className="text-xs text-fg-3">插件运行统计与快捷操作</span>
+        <Button size="sm" icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin-slow')} />} disabled={loading} onClick={() => void load()}>
+          刷新状态
+        </Button>
+      </div>
+      {error && <p role="alert" className="text-xs text-red">{error}</p>}
+      <PluginFrontendSlot
+        items={items}
+        emptyText={loading ? '正在加载运行状态…' : '暂无可展示状态'}
+        onInvokeAction={handleAction}
+      />
     </div>
   );
 }

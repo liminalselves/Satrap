@@ -37,7 +37,7 @@ import {
   type CreateSessionInput,
 } from './runtimeCreate';
 import {
-  edictumEntry, errorMessage, providerLabel, providerTone, relativeTime, sessionClassEntry, sumKnown,
+  agentModelLabel, edictumEntry, errorMessage, providerLabel, providerTone, relativeTime, sessionClassEntry, sumKnown,
   type AgentEntry, type Provider,
 } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -84,16 +84,18 @@ function AgentsPage() {
   useConfigWatch(['sessions', 'edictum', 'llm']);
   const [searchParams] = useSearchParams();
   const linkedName = searchParams.get('edictum');
+  const linkedPlugins = searchParams.get('plugins') === '1';
   const openedLink = useRef<string | null>(null);
 
   const {
-    sessionClasses, edictumConfigs, llmConfigs, fetchSessionClasses, fetchEdictumConfigs, acceptEdictumConfig,
+    sessionClasses, edictumConfigs, llmConfigs, fetchSessionClasses, fetchEdictumConfigs, fetchWatchedConfigs, acceptEdictumConfig,
   } = useConfigStore(useShallow((state) => ({
     sessionClasses: state.sessionClasses,
     edictumConfigs: state.edictumConfigs,
     llmConfigs: state.llmConfigs,
     fetchSessionClasses: state.fetchSessionClasses,
     fetchEdictumConfigs: state.fetchEdictumConfigs,
+    fetchWatchedConfigs: state.fetchWatchedConfigs,
     acceptEdictumConfig: state.acceptEdictumConfig,
   })));
   const { isRunning, health, reloadConfig } = useBackendStore(useShallow((state) => ({
@@ -162,18 +164,18 @@ function AgentsPage() {
         edictumApi.listTypes(),
         edictumApi.listPlugins(),
         controlApi.listPlatforms(),
+        fetchWatchedConfigs(['sessions', 'edictum', 'llm']),
       ]);
       setTypes(availableTypes);
       setAvailablePlugins(plugins);
       setPlatforms(platformResult.platforms || []);
-      await Promise.all([fetchSessionClasses(), fetchEdictumConfigs()]);
     } catch (error) {
       toast.error('读取 Agent 配置失败', errorMessage(error));
     } finally {
       setRefreshing(false);
       setBooting(false);
     }
-  }, [fetchEdictumConfigs, fetchSessionClasses]);
+  }, [fetchWatchedConfigs]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -209,8 +211,10 @@ function AgentsPage() {
     if (!linkedName || booting || openedLink.current === linkedName) return;
     if (!edictumConfigs[linkedName]) return;
     openedLink.current = linkedName;
+    // 流程编辑器返回时也带这个链接, 只有显式要求 (plugins=1) 才打开流程的插件管理
+    if (edictumConfigs[linkedName].edictum_type === 'flow' && !linkedPlugins) return;
     setPluginTarget(linkedName);
-  }, [linkedName, booting, edictumConfigs]);
+  }, [linkedName, linkedPlugins, booting, edictumConfigs]);
 
   const openEdit = useCallback((agent: AgentEntry) => {
     setFullApplyLabel(null);
@@ -353,8 +357,8 @@ function AgentsPage() {
     }
   }, [fetchSessionClasses]);
 
-  const handleSaveAgent = useCallback(async (input: AgentSaveInput) => {
-    if (!editor) return;
+  const handleSaveAgent = useCallback(async (input: AgentSaveInput): Promise<boolean> => {
+    if (!editor) return false;
     setSaving(true);
     try {
       const editingName = editor.mode === 'edit' ? editor.initial?.name ?? null : null;
@@ -362,6 +366,7 @@ function AgentsPage() {
         ? await commitEdictum(input, editingName)
         : await commitSessionClass(input, editingName);
       if (ok) setEditor(null);
+      return ok;
     } finally {
       setSaving(false);
     }
@@ -715,7 +720,7 @@ function AgentsPage() {
           />
         </Card>
       ) : view === 'grid' ? (
-        <div key={`${tab}-${query}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div key={tab} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {visible.map((agent, index) => (
             <AgentCard
               key={agent.name}
@@ -767,7 +772,7 @@ function AgentsPage() {
                       key={agent.name}
                       tabIndex={0}
                       onClick={() => openEdit(agent)}
-                      onKeyDown={(event) => { if (event.key === 'Enter') openEdit(agent); }}
+                      onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') openEdit(agent); }}
                       className="cursor-pointer border-b border-line transition-colors last:border-0 hover:bg-glass-hover focus-visible:bg-glass-hover"
                     >
                       <td className="px-4 py-3">
@@ -785,7 +790,7 @@ function AgentsPage() {
                         <div><Badge tone={providerTone(agent.provider)}>{kindLabel(agent, types)}</Badge></div>
                         <div className="mt-1 max-w-[190px] truncate font-mono text-[10px] text-fg-4">{agent.provider === 'edictum' ? agent.edictum_type : agent.class_path}</div>
                       </td>
-                      <td className="px-3 py-3 font-mono text-xs text-fg-2">{agent.model_name || '未绑定'}</td>
+                      <td className="px-3 py-3 font-mono text-xs text-fg-2">{agentModelLabel(agent) || '未绑定'}</td>
                       <td className="px-3 py-3 text-xs text-fg-2">
                         {agent.provider === 'edictum' ? `${enabledPluginCount(agent)}/${agent.plugins.length} 启用` : (
                           <>
@@ -806,7 +811,7 @@ function AgentsPage() {
                         </span>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
                           <IconButton label={createDisabled ? '创建会话 (需先启用配置)' : '创建会话'} title="创建会话" size="sm" disabled={createDisabled} onClick={() => openCreateSession(agent)}><Plus className="h-3.5 w-3.5" /></IconButton>
                           {agent.provider === 'edictum' && <IconButton label="管理插件" title="管理插件" size="sm" onClick={() => setPluginTarget(agent.name)}><Puzzle className="h-3.5 w-3.5" /></IconButton>}
                           <IconButton label="编辑配置" title="编辑配置" size="sm" onClick={() => openEdit(agent)}><Settings className="h-3.5 w-3.5" /></IconButton>
@@ -842,7 +847,7 @@ function AgentsPage() {
         saving={saving}
         statusContent={editor && application.view?.kind === 'full' && application.view.application.label === fullApplyLabel ? progressCard : undefined}
         onClose={() => { if (!saving) setEditor(null); }}
-        onSave={(input) => void handleSaveAgent(input)}
+        onSave={handleSaveAgent}
         onManagePlugins={(name) => setPluginTarget(name)}
       />
 
@@ -940,7 +945,7 @@ function AgentCard({
       <p className="mt-3 line-clamp-2 min-h-[38px] text-[12px] leading-5 text-fg-3">{agent.description || '暂无描述'}</p>
 
       <div className="mt-3 flex flex-wrap gap-1.5">
-        <Badge tone={agent.model_name ? 'accent' : 'neutral'}><Cpu className="h-3 w-3" />{agent.model_name || '未绑定模型'}</Badge>
+        <Badge tone={agentModelLabel(agent) ? 'accent' : 'neutral'}><Cpu className="h-3 w-3" />{agentModelLabel(agent) || '未绑定模型'}</Badge>
         {isEdictum ? (
           <Badge tone={enabledPluginCount(agent) > 0 ? 'teal' : 'neutral'}><Puzzle className="h-3 w-3" />{enabledPluginCount(agent)}/{agent.plugins.length} 插件</Badge>
         ) : (
@@ -957,7 +962,7 @@ function AgentCard({
 
       <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
         <span className="text-[10.5px] text-fg-4">更新于 {agent.updatedAt ? relativeTime(agent.updatedAt) : '—'}</span>
-        <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
           <IconButton label={createDisabled ? '创建会话 (需先启用配置)' : '创建会话'} title="创建会话" size="sm" disabled={createDisabled} onClick={onCreate}><Plus className="h-3.5 w-3.5" /></IconButton>
           {isEdictum && <IconButton label="管理插件" title="管理插件" size="sm" onClick={onPlugins}><Puzzle className="h-3.5 w-3.5" /></IconButton>}
           <IconButton label="编辑配置" title="编辑配置" size="sm" onClick={onEdit}><Settings className="h-3.5 w-3.5" /></IconButton>
@@ -983,24 +988,33 @@ function CreateSessionModal({
   const [form, setForm] = useState({ session_id: '', adapter_id: '', llm_name: '', params: '{}', platform_id: '' });
   const [busy, setBusy] = useState(false);
   const [paramsError, setParamsError] = useState('');
+  const initializedKeyRef = useRef<string | null>(null);
+  const platformsRef = useRef(platforms);
+  platformsRef.current = platforms;
   const isEdictum = agent?.provider === 'edictum';
   const platformOptions = isEdictum && agent
     ? platforms.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name)
     : [];
 
   useEffect(() => {
-    if (!open || !agent) return;
-    const bound = platforms.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name);
+    if (!open || !agent) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    const key = `${agent.provider}:${agent.name}`;
+    if (initializedKeyRef.current === key) return;
+    initializedKeyRef.current = key;
+    const bound = platformsRef.current.filter((platform) => platform.session_provider === 'edictum' && platform.session_type === agent.name);
     setForm({
       session_id: '',
       adapter_id: '',
-      llm_name: agent.model_name || '',
+      llm_name: agent.edictum_type === 'flow' ? '' : agent.model_name || '',
       params: '{}',
       platform_id: agent.provider === 'edictum' ? bound[0]?.id ?? '' : '',
     });
     setParamsError('');
     setBusy(false);
-  }, [open, agent, platforms]);
+  }, [open, agent]);
 
   if (!agent) return null;
 
@@ -1066,12 +1080,14 @@ function CreateSessionModal({
             </KitSelect>
           </Field>
         )}
-        <Field label="LLM 模型" hint="留空使用配置绑定的模型">
-          <KitSelect className="field w-full" value={form.llm_name} onChange={(value) => setForm((current) => ({ ...current, llm_name: value }))}>
-            <option value="">使用配置绑定</option>
-            {llmNames.map((name) => <option key={name} value={name}>{name}</option>)}
-          </KitSelect>
-        </Field>
+        {agent.edictum_type !== 'flow' && (
+          <Field label="LLM 模型" hint="留空使用配置绑定的模型">
+            <KitSelect className="field w-full" value={form.llm_name} onChange={(value) => setForm((current) => ({ ...current, llm_name: value }))}>
+              <option value="">使用配置绑定</option>
+              {llmNames.map((name) => <option key={name} value={name}>{name}</option>)}
+            </KitSelect>
+          </Field>
+        )}
         <Field label="附加参数 (JSON)" error={paramsError} hint="会与此配置的 params 合并">
           <Textarea rows={5} value={form.params} onChange={(event) => { setForm((current) => ({ ...current, params: event.target.value })); setParamsError(''); }} spellCheck={false} className="font-mono text-[12px]" />
         </Field>

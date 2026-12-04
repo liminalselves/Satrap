@@ -15,12 +15,12 @@ from typing import Any, cast, Iterator, TYPE_CHECKING
 import json
 import time
 
-from satrap.core.framework.providers.base import SessionProviderDefinition
-from satrap.edictum.plugin_catalog import PluginCatalog
-from satrap.edictum.plugin_apply import EdictumPluginApplySnapshot
-from satrap.edictum.plugin_settings import resolve_runtime_specs
+from satrap.core.type.session_provider import SessionProviderDefinition
+from satrap.edictum.plugin.catalog import PluginCatalog
+from satrap.edictum.plugin.apply import EdictumPluginApplySnapshot
+from satrap.edictum.plugin.settings import resolve_runtime_specs
 from satrap.core.utils.performance import PhaseTimings
-from satrap.edictum.plugin_runtime import (
+from satrap.edictum.plugin.runtime import (
     PluginRuntimeState,
     preview_plugin_reconciliation,
     reconcile_plugin_states_async,
@@ -28,7 +28,8 @@ from satrap.edictum.plugin_runtime import (
 )
 from satrap.core.APICall.LLMCall import AsyncLLM, LLM
 from satrap.core.framework.Base import AsyncSession, Session
-from satrap.edictum.plugin_spec import PluginSpec, parse_plugin_specs, plugin_specs_fingerprint
+from satrap.core.type.plugin.spec import PluginSpec
+from satrap.edictum.plugin.spec import parse_plugin_specs, plugin_specs_fingerprint
 from satrap.edictum.registry import (
     EDICTUM_PROVIDER,
     EdictumTypeDefinition,
@@ -36,7 +37,8 @@ from satrap.edictum.registry import (
 )
 from satrap.edictum.config import EdictumConfigManager
 from satrap.edictum.settings import normalize_session_settings
-from satrap.core.type import SessionConfig
+from satrap.core.type.session import SessionConfig
+
 
 from satrap.core.log import logger
 
@@ -65,6 +67,8 @@ class _EdictumRuntimeState:
     last_restarted_at: float | None = None
     config_applied_at: float | None = None
     applied_revision: str | None = None
+    flow_plugin_specs: list[PluginSpec] | None = None
+    """创建流程会话时的插件页规格, 非流程会话为 None"""
 
 
 def _runtime_config_fingerprint(config: dict[str, Any]) -> str:
@@ -223,14 +227,16 @@ class EdictumProvider:
         session_config: SessionConfig,
         llm: LLM | AsyncLLM | None = None,
         *, apply_snapshot: EdictumPluginApplySnapshot | None = None,
+        model_resolver: Any = None,
     ) -> Session | AsyncSession:
         """
         根据实例配置创建 Edictum 会话
 
         参数:
         - session_config: 持久化的会话实例配置
-        - llm: 已按类型构建的同步或异步模型
+        - llm: 非 flow 类型已按类型构建的同步或异步模型
         - apply_snapshot: 可选候选实例来源, 不进入会话持久化或工具执行上下文
+        - model_resolver: flow 按 WF 生效模型名严格解析客户端及配置的可调用对象
 
         返回:
         - Session | AsyncSession: 已创建的 Edictum 会话实例
@@ -241,11 +247,17 @@ class EdictumProvider:
             raise ValueError(f"未知 Edictum 配置: {name}")
         if not definition.enabled:
             raise ValueError(f"Edictum 配置已禁用: {name}")
-        if llm is None:
-            raise ValueError(f"Edictum 配置缺少可用 LLM: {name}")
 
         type_name = str(definition.metadata.get("edictum_type", ""))
+        if type_name == "flow":
+            if model_resolver is None:
+                raise ValueError(f"流程配置缺少模型配置解析器: {name}")
+        elif llm is None:
+            raise ValueError(f"Edictum 配置缺少可用 LLM: {name}")
         type_definition = self.type_registry.require(type_name)
+        raw_plugins = definition.metadata.get("plugins", [])
+        snapshot_specs = apply_snapshot.specs_for(name) if apply_snapshot is not None else None
+        flow_plugin_specs: list[PluginSpec] | None = None
         factory = type_definition.factory
         signature = inspect.signature(factory)
         parameters = signature.parameters
@@ -253,6 +265,21 @@ class EdictumProvider:
         payload = {**definition.params, **(session_config.session_config or {})}
         if type_name in {"simple", "async_simple"}:
             payload = normalize_session_settings(payload)
+        elif type_name == "flow":
+            # 流程会话不走 simple 的参数归一化; params.flow 由工厂按节点解析;
+            # flow_name 用命名配置名, 同一配置跨会话共享阈值位置与状态槽
+            payload.setdefault("flow_name", name)
+            # 插件目录与配置管理器由宿主注入, 会话据此解析插件节点与全局默认
+            payload.setdefault("plugin_catalog", self.plugin_catalog)
+            flow_plugin_specs = snapshot_specs if snapshot_specs is not None else parse_plugin_specs(
+                raw_plugins, self.plugin_catalog, require_available=False,
+            )
+            payload["plugin_specs"] = flow_plugin_specs
+            payload["model_resolver"] = model_resolver
+            from satrap.edictum.plugin.config import PluginConfigManager
+            payload.setdefault("plugin_config", PluginConfigManager())
+            from satrap.edictum.simple_session.async_plugins import install_workflow_plugin
+            payload["plugin_installer"] = install_workflow_plugin
         payload.pop("model_name", None)
         payload.pop("plugins", None)
         payload.pop("plugin_environment", None)
@@ -266,15 +293,13 @@ class EdictumProvider:
             payload["db_path"] = self.default_checkpoint_db
         if not has_var_kw:
             payload = {key: value for key, value in payload.items() if key in parameters}
-        session = factory(
-            session_id=session_config.session_id or "",
-            llm=llm,
-            **payload,
-        )
+        factory_kwargs = {"session_id": session_config.session_id or "", **payload}
+        if type_name != "flow":
+            factory_kwargs["llm"] = llm
+        session = factory(**factory_kwargs)
         if not isinstance(session, (Session, AsyncSession)):
             raise TypeError(f"Edictum 工厂返回了无效会话类型: {type(session).__name__}")
-        plugin_states = self._normalize_plugin_states(definition.metadata.get("plugins", []),
-                                                     specs=apply_snapshot.specs_for(name) if apply_snapshot is not None else None)
+        plugin_states = [] if flow_plugin_specs is not None else self._normalize_plugin_states(raw_plugins, specs=snapshot_specs)
         if plugin_states and (
             not type_definition.supports_plugins
             or type_definition.plugin_installer is None
@@ -293,17 +318,15 @@ class EdictumProvider:
             runtime_config = self._effective_runtime_config(name, instance_overrides,
                                                            apply_snapshot.config_for(name) if apply_snapshot is not None else None)
             runtime_config_fingerprint = _runtime_config_fingerprint(runtime_config)
-            fingerprint = plugin_specs_fingerprint([
-                item.desired_spec
-                for item in plugin_states
-                if item.desired_spec is not None
+            fingerprint = plugin_specs_fingerprint(flow_plugin_specs if flow_plugin_specs is not None else [
+                item.desired_spec for item in plugin_states if item.desired_spec is not None
             ])
             self._runtime_states[id(session)] = _EdictumRuntimeState(
                 type_definition=type_definition,
                 config_name=name,
                 plugins=plugin_states,
                 desired_fingerprint=fingerprint,
-                applied_fingerprint="",
+                applied_fingerprint=fingerprint if flow_plugin_specs is not None else "",
                 instance_overrides=instance_overrides,
                 applied_config=runtime_config,
                 desired_config=runtime_config,
@@ -312,6 +335,7 @@ class EdictumProvider:
                 last_restarted_at=time.time(),
                 config_applied_at=time.time() if type_definition.plugin_installer is None else None,
                 applied_revision=runtime_config_fingerprint if type_definition.plugin_installer is None else None,
+                flow_plugin_specs=flow_plugin_specs,
             )
         return session
 
@@ -346,6 +370,10 @@ class EdictumProvider:
         - apply_snapshot: 可选完整应用目标, 默认保持正常会话准备流程
         """
         state = self._get_runtime_state(session)
+        if state is not None and state.type_definition.name == "flow":
+            if getattr(session, "_satrap_group_plugins", None) is not None:
+                raise ValueError("流程会话不支持群级插件")
+            return
         if state is None or state.type_definition.plugin_installer is None:
             return
         if apply_snapshot is not None:
@@ -400,6 +428,10 @@ class EdictumProvider:
         - apply_snapshot: 可选完整应用目标, 默认保持正常会话准备流程
         """
         state = self._get_runtime_state(session)
+        if state is not None and state.type_definition.name == "flow":
+            if getattr(session, "_satrap_group_plugins", None) is not None:
+                raise ValueError("流程会话不支持群级插件")
+            return
         if state is None or state.type_definition.plugin_installer is None:
             return
         if apply_snapshot is not None:
@@ -440,6 +472,18 @@ class EdictumProvider:
         - session: 待释放的 Edictum 会话
         """
         state = self._pop_runtime_state(session)
+        # 流程会话的插件节点实例在池子里; 同步路径只能尽力调度, 完整关闭走异步释放
+        close_nodes = getattr(session, "close_flow_nodes", None)
+        if callable(close_nodes):
+            try:
+                result = close_nodes()
+                if inspect.isawaitable(result):
+                    close = getattr(result, "close", None)
+                    if callable(close):
+                        close()
+                    logger.warning("[EdictumProvider] 同步释放路径无法等待流程节点关闭")
+            except Exception as error:
+                logger.warning(f"[EdictumProvider] 流程节点实例关闭失败: {error}")
         if state is None or state.type_definition.plugin_uninstaller is None:
             return
         for plugin_state in reversed(state.plugins):
@@ -465,6 +509,18 @@ class EdictumProvider:
         - session: 待释放的 Edictum 会话
         """
         state = self._pop_runtime_state(session)
+        # 流程会话的插件节点实例在池子里, 不走 plugin_uninstaller; 先统一 close
+        close_nodes = getattr(session, "close_flow_nodes", None)
+        if callable(close_nodes):
+            try:
+                result = close_nodes()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as error:
+                logger.warning(f"[EdictumProvider] 流程节点实例关闭失败: {error}")
+        if state is not None and state.type_definition.name == "flow":
+            from satrap.edictum.simple_session.async_plugins import close_workflow_plugin_hosts
+            await close_workflow_plugin_hosts(session)
         if state is None or state.type_definition.plugin_uninstaller is None:
             return
         for plugin_state in reversed(state.plugins):
@@ -586,6 +642,8 @@ class EdictumProvider:
                 item = dict(cast(dict[str, Any], raw_item))
                 if item.get("action") not in {"noop", None}:
                     plugin_changes.append(item)
+        if state.flow_plugin_specs is not None and plugin_changes:
+            changed_fields.append("plugins")
         if not state.desired_config.get("enabled", True):
             action = "unload"
         elif changed_fields or name != state.config_name:
@@ -666,8 +724,14 @@ class EdictumProvider:
         - apply_snapshot: 可选本次共享来源, 默认保持单会话实时解析
 
         返回:
-        - dict[str, Any]: 生命周期协调结果
+        - dict[str, Any]: 生命周期协调结果, 流程会话返回由 SessionManager 执行的重建计划
         """
+        state = self._get_runtime_state(session)
+        if state is not None and state.flow_plugin_specs is not None:
+            desired_config = None
+            if desired_plugins is not None and apply_snapshot is None:
+                desired_config = {**(self.config_manager.get_config(state.config_name) or {}), "plugins": desired_plugins}
+            return self.preview_session_runtime(session, desired_config=desired_config, apply_snapshot=apply_snapshot)
         with self._application_models(session, apply_snapshot):
             return await self._reconcile_session_plugins_from_sources_async(session, desired_plugins=desired_plugins, apply_snapshot=apply_snapshot)
 
@@ -792,7 +856,9 @@ class EdictumProvider:
         state = self._get_runtime_state(session)
         if state is None:
             return False
-        if any(item.name == plugin_name for item in state.plugins):
+        if any(item.name == plugin_name for item in state.plugins) or any(
+            spec.name == plugin_name for spec in state.flow_plugin_specs or []
+        ):
             return True
         if desired_plugins is None:
             config = self.config_manager.get_config(state.config_name)
@@ -840,13 +906,15 @@ class EdictumProvider:
         if desired_plugins is None:
             config = self.config_manager.get_config(state.config_name)
             desired_plugins = config.get("plugins", []) if config is not None else []
+        raw_specs = (apply_snapshot.specs_for(target_config_name or state.config_name) if apply_snapshot is not None
+                     else parse_plugin_specs(desired_plugins, self.plugin_catalog, require_available=False))
+        if state.flow_plugin_specs is not None:
+            return self._preview_flow_plugins(session, state, raw_specs, apply_snapshot)
         if apply_snapshot is not None:
             with self._application_models(session, apply_snapshot):
-                desired_specs = resolve_runtime_specs(session, apply_snapshot.specs_for(target_config_name or state.config_name),
-                                                      apply_snapshot.sources.catalog, snapshot=apply_snapshot.sources)
+                desired_specs = resolve_runtime_specs(session, raw_specs, apply_snapshot.sources.catalog, snapshot=apply_snapshot.sources)
         else:
-            desired_specs = parse_plugin_specs(desired_plugins, self.plugin_catalog, require_available=False)
-            desired_specs = resolve_runtime_specs(session, desired_specs, self.plugin_catalog)
+            desired_specs = resolve_runtime_specs(session, raw_specs, self.plugin_catalog)
         return {
             "ok": True,
             "config_name": state.config_name,
@@ -854,6 +922,49 @@ class EdictumProvider:
             "applied_fingerprint": state.applied_fingerprint,
             "desired_fingerprint": plugin_specs_fingerprint(desired_specs),
             "plugins": preview_plugin_reconciliation(state.plugins, desired_specs, session=session),
+        }
+
+    def _preview_flow_plugins(
+        self, session: Session | AsyncSession, state: _EdictumRuntimeState, raw_specs: list[PluginSpec],
+        apply_snapshot: EdictumPluginApplySnapshot | None,
+    ) -> dict[str, Any]:
+        """
+        比较流程的命名规格和各 WF 共用的有效规格
+
+        参数:
+        - session: 当前流程实例, 初始化后提供实际安装时的有效规格
+        - state: 保存初始命名规格的 Provider 状态
+        - raw_specs: 本次目标配置解析出的命名规格
+        - apply_snapshot: 可选固定来源, None 时读取实时全局参数
+
+        返回:
+        - 需要通过会话重建应用的插件差量
+        """
+        applied_raw = {spec.name: plugin_specs_fingerprint([spec]) for spec in state.flow_plugin_specs or []}
+        desired_raw = {spec.name: plugin_specs_fingerprint([spec]) for spec in raw_specs}
+        applied_specs: list[PluginSpec] | None = getattr(session, "applied_workflow_plugin_specs", None)
+        desired_specs = raw_specs
+        applied_effective: dict[str, str] = {}
+        desired_effective: dict[str, str] = {}
+        if applied_specs is not None:
+            applied_effective = {spec.name: plugin_specs_fingerprint([spec]) for spec in applied_specs}
+            selected_specs = [spec for spec in raw_specs if spec.name in applied_effective]
+            sources = apply_snapshot.sources if apply_snapshot is not None else None
+            with self._application_models(session, apply_snapshot):
+                desired_specs = resolve_runtime_specs(session, selected_specs, sources.catalog if sources else self.plugin_catalog, snapshot=sources)
+            desired_effective = {spec.name: plugin_specs_fingerprint([spec]) for spec in desired_specs if spec.name in applied_effective}
+        affected = [
+            {"plugin": name, "action": "restart"}
+            for name in sorted(applied_raw.keys() | desired_raw.keys() | applied_effective.keys() | desired_effective.keys())
+            if applied_raw.get(name) != desired_raw.get(name) or applied_effective.get(name) != desired_effective.get(name)
+        ]
+        return {
+            "ok": True,
+            "config_name": state.config_name,
+            "revision": state.revision,
+            "applied_fingerprint": plugin_specs_fingerprint(applied_specs) if applied_specs is not None else state.applied_fingerprint,
+            "desired_fingerprint": plugin_specs_fingerprint(desired_specs),
+            "plugins": affected,
         }
 
     @staticmethod

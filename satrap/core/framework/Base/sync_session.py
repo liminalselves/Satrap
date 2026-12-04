@@ -16,7 +16,9 @@ from satrap.core.utils.context import ContextManager, _messages_domain
 from satrap.core.storage.context_catalog import bind_context
 from satrap.core.utils.paths import get_db_path
 from satrap.core.state import StateStore
-from satrap.core.type import LLMConfig, StateCheckpoint
+from satrap.core.type.model_config import LLMConfig
+from satrap.core.type.state import StateCheckpoint
+
 from satrap.core.log import logger
 
 if TYPE_CHECKING:
@@ -36,6 +38,7 @@ class Session(_SessionCore[ContextManager, CommandHandler]):
     plugin_model_manager: "ModelConfigReader | None" = None
     storage_layout: "StorageLayout | None" = None
     storage_platform_id: str | None = None
+    model_config: str = ""
 
     def __init__(
         self,

@@ -34,6 +34,14 @@ const reasonLabels: Record<string, string> = {
 // 统一时间格式; due_at_utc 为 ISO 字符串, 其余为 epoch 秒
 const formatDate = (value: string | number) => formatTime(typeof value === 'number' ? value : Math.floor(new Date(value).getTime() / 1000));
 type Draft = { text: string; mode: 'relative' | 'absolute'; delay: string; unit: string; due: string; mentions: string; key: string };
+const reminderDraftSnapshot = (draft: Draft) => JSON.stringify({
+  text: draft.text,
+  mode: draft.mode,
+  delay: draft.delay,
+  unit: draft.unit,
+  due: draft.due,
+  mentions: draft.mentions,
+});
 
 export function GroupReminders({ record, refresh, onDirty }: { record: PlatformArchiveRecord; refresh: number; onDirty: (dirty: boolean) => void }) {
   const [state, setState] = useState<ReminderState | ''>('');
@@ -48,6 +56,7 @@ export function GroupReminders({ record, refresh, onDirty }: { record: PlatformA
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [draft, setDraft] = useState<Draft>();
+  const [draftBaseline, setDraftBaseline] = useState('');
   const [draftError, setDraftError] = useState('');
   const [action, setAction] = useState<{ reminder: GroupReminder; kind: 'cancel' | 'resume' }>();
   const [selected, setSelected] = useState<GroupReminder>();
@@ -57,8 +66,8 @@ export function GroupReminders({ record, refresh, onDirty }: { record: PlatformA
   const sourceSequence = useRef(0);
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const hasDraft = !!draft;
-  useEffect(() => { onDirty(hasDraft); if (hasDraft) return () => onDirty(false); }, [hasDraft, onDirty]);
+  const draftDirty = !!draft && reminderDraftSnapshot(draft) !== draftBaseline;
+  useEffect(() => { onDirty(draftDirty); if (draftDirty) return () => onDirty(false); }, [draftDirty, onDirty]);
   useEffect(() => {
     let live = true;
     setLoading(true); setError(''); setPage(undefined);
@@ -114,7 +123,12 @@ export function GroupReminders({ record, refresh, onDirty }: { record: PlatformA
 
   return <Card className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">一次性提醒</h2>
-      <div className="flex gap-2"><Button disabled={busy} onClick={() => { setDraftError(''); setDraft({ text: '', mode: 'relative', delay: '30', unit: '60', due: '', mentions: '', key: createUuid() }); }}>创建提醒</Button>
+      <div className="flex gap-2"><Button disabled={busy} onClick={() => {
+        setDraftError('');
+        const next: Draft = { text: '', mode: 'relative', delay: '30', unit: '60', due: '', mentions: '', key: createUuid() };
+        setDraft(next);
+        setDraftBaseline(reminderDraftSnapshot(next));
+      }}>创建提醒</Button>
         <Button disabled={busy || loading} onClick={() => { setCursors([]); setVersion((value) => value + 1); }}>刷新提醒</Button></div></div>
     <p className="text-sm text-text-secondary">到期发送固定文字，可提及已确认的群成员。创建和恢复需要平台在线并开启提醒；停用后不会自动恢复暂停任务。</p>
     <label className="block text-sm">任务状态<KitSelect className="field mt-1 w-full" aria-label="提醒状态" value={state} onChange={(value) => { setState(value as ReminderState | ''); setCursors([]); }}>
@@ -132,7 +146,7 @@ export function GroupReminders({ record, refresh, onDirty }: { record: PlatformA
       </div>)}</div>}
     <div className="flex gap-2"><Button disabled={loading || !cursors.length} onClick={() => setCursors((old) => old.slice(0, -1))}>上一页提醒</Button>
       <Button disabled={loading || !page?.has_more || !page.next_cursor} onClick={() => setCursors((old) => [...old, page!.next_cursor!])}>下一页提醒</Button></div>
-    <Modal open={!!draft} onClose={() => { if (!busy && confirmDiscard()) setDraft(undefined); }} title="创建一次性提醒">
+    <Modal open={!!draft} onClose={() => { if (busy) return; if (draftDirty && !confirmDiscard()) return; setDraft(undefined); setDraftError(''); }} title="创建一次性提醒">
       {draft && <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void create(); }}>
         <label className="block text-sm">提醒正文<textarea aria-label="提醒正文" className="glass-input mt-1 min-h-28 w-full" maxLength={2000} value={draft.text} onChange={(event) => changeDraft('text', event.target.value)} /></label>
         <label className="block text-sm">执行时间<KitSelect aria-label="提醒时间方式" className="field mt-1 w-full" value={draft.mode} onChange={(value) => changeDraft('mode', value)}><option value="relative">多久后</option><option value="absolute">指定日期时间</option></KitSelect></label>

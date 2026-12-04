@@ -12,6 +12,7 @@ import { errorText } from '@/utils/errorText';
 import { VersionedConfigRead } from '@/api/configVersions';
 import { startVisiblePoll } from '@/utils/visiblePoll';
 import { getApiBaseUrl, getControlApiUrl } from '@/utils/constants';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { Avatar, CopyValue, Note, ProgressBar, hueFor } from './shared';
 
 const sections = [
@@ -73,18 +74,21 @@ export function GroupLayout() {
   const currentRead = useRef(configRead);
   currentRead.current = configRead;
   const historical = !!config && account !== config.current_account;
+  const configMatches = Boolean(config && config.account === account && config.group.group_id === groupId);
   const listPath = `/platforms/${encodeURIComponent(adapterId)}/groups?account=${encodeURIComponent(account)}`;
 
-  const reload = useCallback(async (signal?: AbortSignal) => {
-    if (!account || configRead !== currentRead.current) return;
+  const reload = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    if (!account || configRead !== currentRead.current) return false;
     const current = ++request.current;
     try {
       const result = await configRead.read({ signal });
-      if (current !== request.current || signal?.aborted) return;
+      if (current !== request.current || signal?.aborted) return false;
       setConfig(result);
       setError('');
+      return true;
     } catch (caught) {
       if (current === request.current && !signal?.aborted) { setError(errorText(caught)); throw caught; }
+      return false;
     } finally {
       if (current === request.current) setLoading(false);
     }
@@ -95,10 +99,12 @@ export function GroupLayout() {
     request.current++; configRead.invalidate();
     setConfig(value); setLoading(false);
   }, [configRead]);
-  const reloadConfig = useCallback(() => reload().catch(() => undefined), [reload]);
+  const reloadConfig = useCallback(() => reload().then(() => undefined, () => undefined), [reload]);
 
   useEffect(() => {
     const controller = new AbortController();
+    setConfig((current) => (current && current.account === account && current.group.group_id === groupId ? current : null));
+    setError('');
     if (account) { setLoading(true); void reload(controller.signal).catch(() => undefined); }
     else {
       groupApi.accounts(adapterId, isRunning, controller.signal).then((result) => {
@@ -114,7 +120,7 @@ export function GroupLayout() {
       }).catch((caught) => { if (!controller.signal.aborted) { setError(errorText(caught)); setLoading(false); } });
     }
     return () => { request.current += 1; controller.abort(); };
-  }, [account, adapterId, isRunning, reload, setParams]);
+  }, [account, adapterId, groupId, isRunning, reload, setParams]);
   useEffect(() => {
     if (!account || !isRunning) return;
     const poll = startVisiblePoll(reload, { interval: 5000, immediate: false });
@@ -124,8 +130,8 @@ export function GroupLayout() {
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await reload();
-      toast.success('群配置已刷新', '已重新读取有效策略与会话路由');
+      const ok = await reload();
+      if (ok) toast.success('群配置已刷新', '已重新读取有效策略与会话路由');
     } catch { /* 错误已写入页面状态 */ }
     finally { setRefreshing(false); }
   }, [reload]);
@@ -141,9 +147,12 @@ export function GroupLayout() {
     finally { setApplying(false); }
   }, [config, isRunning, historical, applying, adapterId, groupId, account]);
 
+  const tabNavRef = useRef<HTMLElement>(null);
+  useScrollEdges(tabNavRef, [account, adapterId, groupId]);
+
   if (!account && !loading) return <Card>等待机器人确认账号。<Link className="text-accent" to={listPath}>返回群列表</Link></Card>;
-  if (loading && !config) return <Card className="min-h-52 animate-pulse" aria-label="群详情加载中" />;
-  if (!config || config.account !== account || config.group.group_id !== groupId) {
+  if (loading && !configMatches) return <Card className="min-h-52 animate-pulse" aria-label="群详情加载中" />;
+  if (!config || !configMatches) {
     return <Card role="alert">{error || '群记录不存在'}。<Link className="text-accent" to={listPath}>返回群列表</Link></Card>;
   }
 
@@ -234,7 +243,7 @@ export function GroupLayout() {
             : '后端离线。可保存冷配置, 网络动作暂不可执行。'}</Note></div>
         )}
         <div className="relative -mx-1 overflow-x-auto border-t border-line px-4 py-2.5">
-          <nav className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
+          <nav ref={tabNavRef} className="fade-edges-x fade-edges-sm flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
             {sections.map(([key, label]) => {
               const active = (validSection ? section : 'overview') === key;
               return (

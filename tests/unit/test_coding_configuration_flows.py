@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from satrap.core.plugin_interop.environment import bind_environment, environment_snapshot
-from satrap.core.approval.contracts import ApprovalRequest, ApprovalResult
+from satrap.core.type.approval import ApprovalRequest, ApprovalResult
 
 import inspect
 from pathlib import Path
@@ -27,10 +27,16 @@ from satrap.expend.plugins.base_take.core.docread import extract_text
 
 _coding_configuration_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "satrap/expend/plugins/satrap_coding"
 
-async def _execute(tool: Any, *args: Any, **kwargs: Any) -> str:
+async def _execute(tool: Any, *args: Any, **kwargs: Any) -> Any:
     """执行同步或异步测试工具"""
     result = tool.execute(*args, **kwargs)
     return await result if inspect.isawaitable(result) else result
+
+async def _read_version(tool: Any, path: str) -> str:
+    """通过实际读取取得文件版本"""
+    output = await _execute(tool, path)
+    return output.splitlines()[0].split("read_version=", 1)[1].removesuffix(")")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -70,15 +76,22 @@ async def test_factory_configuration_isolated_without_host_paths(
         expected_required = {
             "ask_user": ["question"], "shell": ["command"], "subagent": ["task"],
             "read_file": ["path"], "write_file": ["path", "content"],
-            "edit_file": ["path", "old", "new"], "search_replace": ["path", "replacements"],
+            "edit_file": ["path", "read_version", "new"], "search_replace": ["path", "read_version", "replacements"],
+            "apply_patch": ["files"],
             "todo_write": ["operation"], "list_dir": [], "glob_files": ["pattern"],
             "grep_files": ["pattern"],
+            "workspace_diff": [],
         }
+        if asynchronous:
+            expected_required["subagent_control"] = ["operation", "job_id"]
+            expected_required["shell_control"] = ["operation", "job_id"]
         assert {name: tool.get_tool_defined()["function"]["parameters"]["required"]
                 for name, tool in maps[0].items()} == expected_required
         replacements = maps[0]["search_replace"].get_tool_defined()["function"]["parameters"]["properties"]["replacements"]
-        assert replacements["items"]["required"] == ["old", "new"]
-        assert replacements["items"]["additionalProperties"] is False
+        text_mode, lines_mode = replacements["items"]["oneOf"]
+        assert text_mode["required"] == ["old", "new"] and text_mode["additionalProperties"] is False
+        assert lines_mode["required"] == ["mode", "start_line", "end_line", "new"]
+        assert lines_mode["additionalProperties"] is False
         first_config = configs[0]
         assert first_config is not None
         first_config["workspace_root"] = str(tmp_path / "b")
@@ -105,7 +118,9 @@ async def test_factory_configuration_isolated_without_host_paths(
             (root / "source.txt").write_text(root.name, encoding="utf-8")
             assert root.name in await _execute(maps[index]["read_file"], "source.txt")
             sessions[index].approval_provider = None
-            assert "已写入" in await _execute(maps[index]["write_file"], "private/result.txt", root.name)
+            path = "private/result.txt"
+            version = await _read_version(maps[index]["read_file"], path) if (root / path).exists() else None
+            assert (await _execute(maps[index]["write_file"], path, root.name, read_version=version))["ok"]
             assert "approval_required" in await _execute(maps[index]["write_file"], "outside.txt", "blocked")
             assert not (root / "outside.txt").exists()
             assert (root / "private/result.txt").read_text(encoding="utf-8") == root.name
@@ -122,7 +137,7 @@ async def test_real_install_state_roots_commands_plan_and_reinstall(
 ) -> None:
     """真实安装保持状态根, 命令和处理器一致, 卸载后可切换数据目录"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
+    from satrap.edictum.plugin.config import PluginConfigManager
 
     monkeypatch.setattr(ss_mod, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "config"))
     base, llm_type = (AsyncSimpleSession, AsyncLLM) if asynchronous else (SimpleSession, LLM)
@@ -169,10 +184,10 @@ async def test_real_install_state_roots_commands_plan_and_reinstall(
         assert "已切换" in await command("/approve mode full-access")
         assert state["engine"].rules_file.is_file()
         assert "计划模式" in await command("/plan on")
-        assert "计划模式" in await _execute(tool, "private/new.txt", "blocked")
+        assert "计划模式" in (await _execute(tool, "private/new.txt", "blocked"))["error"]
         assert not (workspace / "private/new.txt").exists()
         assert "退出" in await command("/plan off")
-        assert "已写入" in await _execute(tool, "outside.txt", "approved")
+        assert (await _execute(tool, "outside.txt", "approved"))["ok"]
         assert state["engine"].log_file.is_file()
         await uninstall()
         await install({**config, "data_root": str(tmp_path / "new-state")})
@@ -218,7 +233,7 @@ async def test_factory_order_and_host_path_priority(
             expected_workspace.mkdir()
             bind_environment(session, replace(environment_snapshot(session), sandbox_root=Path(str(expected_workspace))))
             write_tool = next(tool for tool in results["tools"] if tool.tool_name == "write_file")
-            assert "已写入" in await _execute(write_tool, "host.txt", "host")
+            assert (await _execute(write_tool, "host.txt", "host"))["ok"]
             assert (expected_workspace / "host.txt").read_text(encoding="utf-8") == "host"
         sync_commands, async_commands = results["commands"]
         if asynchronous:
@@ -239,7 +254,7 @@ async def test_failed_install_clears_state_and_duplicate_install_preserves_it(
 ) -> None:
     """失败安装释放状态, 重复安装不破坏已加载插件"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
+    from satrap.edictum.plugin.config import PluginConfigManager
 
     monkeypatch.setattr(ss_mod, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "config"))
     base, llm_type = (AsyncSimpleSession, AsyncLLM) if asynchronous else (SimpleSession, LLM)
@@ -276,7 +291,7 @@ async def test_failed_install_clears_state_and_duplicate_install_preserves_it(
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tool_name,args", [
     ("write_file", ("file.txt", "changed")),
-    ("edit_file", ("file.txt", "original", "changed")),
+    ("edit_file", ("file.txt", "changed")),
     ("search_replace", ("file.txt", [{"old": "original", "new": "changed"}])),
 ])
 @pytest.mark.parametrize("change", ["workspace", "plan"])
@@ -304,7 +319,10 @@ async def test_file_approval_rechecks_execution_context(
 
     session.approval_provider = approve
     try:
-        assert "执行已取消" in await _execute(tools[tool_name], *args)
+        version = await _read_version(tools["read_file"], "file.txt")
+        extra = {"old": "original"} if tool_name == "edit_file" else {}
+        result = await _execute(tools[tool_name], *args, read_version=version, **extra)
+        assert "执行已取消" in str(result) or "计划模式" in str(result), result
         assert target.read_text(encoding="utf-8") == "original"
     finally:
         reset_plugin_state(session)
@@ -313,7 +331,7 @@ async def test_file_approval_rechecks_execution_context(
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tool_name,args", [
     ("write_file", ("file.txt", "changed")),
-    ("edit_file", ("file.txt", "original", "changed")),
+    ("edit_file", ("file.txt", "changed")),
     ("search_replace", ("file.txt", [{"old": "original", "new": "changed"}])),
     ("shell", ("echo x > f2.txt",)),
 ])
@@ -331,7 +349,8 @@ async def test_plan_mode_blocks_all_sandbox_file_writes(
     tools = {tool.tool_name: tool for tool in coding.get_tools(session, config)}
     get_plugin_state(session)["engine"].set_plan_mode(True)
     try:
-        assert "计划模式" in await _execute(tools[tool_name], *args)
+        extra = {"read_version": "unused"} if tool_name in {"edit_file", "search_replace"} else {}
+        assert "计划模式" in str(await _execute(tools[tool_name], *args, **extra))
         if tool_name != "shell":
             assert target.read_text(encoding="utf-8") == "original"
     finally:
@@ -355,18 +374,20 @@ async def test_host_sandbox_inside_system_data_remains_usable_and_scoped(
     bind_environment(session, replace(environment_snapshot(session), sandbox_root=Path(str(sandbox))))
     tools = {tool.tool_name: tool for tool in coding.get_tools(session)}
     try:
-        assert "已写入" in await _execute(tools["write_file"], "normal.txt", "original")
-        assert "original" in await _execute(tools["read_file"], "normal.txt")
-        assert "已编辑" in await _execute(tools["edit_file"], "normal.txt", "original", "changed")
-        assert "已批量替换" in await _execute(tools["search_replace"], "normal.txt", [{"old": "changed", "new": "updated"}])
+        assert (await _execute(tools["write_file"], "normal.txt", "original"))["ok"]
+        version = await _read_version(tools["read_file"], "normal.txt")
+        assert (await _execute(tools["edit_file"], "normal.txt", "changed", version, old="original"))["ok"]
+        version = await _read_version(tools["read_file"], "normal.txt")
+        replacements = [{"old": "changed", "new": "updated"}]
+        assert (await _execute(tools["search_replace"], "normal.txt", replacements, version))["ok"]
         assert "normal.txt" in await _execute(tools["glob_files"], "*.txt")
         assert "updated" in await _execute(tools["grep_files"], "updated")
         for protected in (".env", ".satrap/private.txt", ".git/private.txt", "node_modules/private.txt"):
-            assert "拒绝" in await _execute(tools["write_file"], protected, "blocked")
+            assert "拒绝" in (await _execute(tools["write_file"], protected, "blocked"))["error"]
         other = system_root / "data/platforms/p/sessions/other/sandbox/private.txt"
-        assert "越出工作区" in await _execute(tools["write_file"], str(other), "blocked")
+        assert "越出工作区" in (await _execute(tools["write_file"], str(other), "blocked"))["error"]
         bind_environment(session, replace(environment_snapshot(session), workspace_root=Path(str(system_root))))
-        assert "拒绝" in await _execute(tools["write_file"], "credentials.txt", "blocked")
+        assert "拒绝" in (await _execute(tools["write_file"], "credentials.txt", "blocked"))["error"]
         assert not (system_root / "credentials.txt").exists()
         bind_environment(session, replace(environment_snapshot(session), workspace_root=Path(str(sandbox))))
         bind_environment(session, replace(environment_snapshot(session), sandbox_root=None))
@@ -414,10 +435,12 @@ async def test_effective_sandbox_protection_matches_file_approval(
     target = target_dir / "normal.txt"
     relative = str(target.relative_to(workspace))
     try:
-        assert "已写入" in await _execute(tools["write_file"], relative, "original")
-        assert "original" in await _execute(tools["read_file"], relative)
-        assert "已编辑" in await _execute(tools["edit_file"], relative, "original", "changed")
-        assert "已批量替换" in await _execute(tools["search_replace"], relative, [{"old": "changed", "new": "updated"}])
+        assert (await _execute(tools["write_file"], relative, "original"))["ok"]
+        version = await _read_version(tools["read_file"], relative)
+        assert (await _execute(tools["edit_file"], relative, "changed", version, old="original"))["ok"]
+        version = await _read_version(tools["read_file"], relative)
+        replacements = [{"old": "changed", "new": "updated"}]
+        assert (await _execute(tools["search_replace"], relative, replacements, version))["ok"]
         assert "normal.txt" in await _execute(tools["glob_files"], str(target_dir.relative_to(workspace) / "*.txt"))
         assert "updated" in await _execute(tools["grep_files"], "updated", str(target_dir.relative_to(workspace)))
         for protected in (".env", ".satrap/secret.txt", ".git/secret.txt", "node_modules/secret.txt", "private/secret.txt"):
@@ -425,13 +448,13 @@ async def test_effective_sandbox_protection_matches_file_approval(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("protected-marker", encoding="utf-8")
             name = str(path.relative_to(workspace))
-            assert "拒绝" in await _execute(tools["write_file"], name, "blocked")
+            assert "拒绝" in (await _execute(tools["write_file"], name, "blocked"))["error"]
             assert "拒绝" in await _execute(tools["read_file"], name)
             assert path.read_text(encoding="utf-8") == "protected-marker"
         assert "protected-marker" not in await _execute(tools["grep_files"], "protected-marker")
         assert "secret.txt" not in await _execute(tools["glob_files"], "**/*.txt")
         get_plugin_state(session)["engine"].set_plan_mode(True)
-        assert "计划模式" in await _execute(tools["write_file"], relative, "blocked")
+        assert "计划模式" in (await _execute(tools["write_file"], relative, "blocked"))["error"]
         assert target.read_text(encoding="utf-8") == "updated"
         bind_environment(session, replace(environment_snapshot(session), workspace_root=Path(str(project))))
         for sibling in (system / "credentials.txt", system / "data/sessions/other/sandbox/secret.txt", configured / "unused.txt" if source == "host" else system / "unused/secret.txt"):
@@ -439,7 +462,7 @@ async def test_effective_sandbox_protection_matches_file_approval(
             sibling.write_text("outside-marker", encoding="utf-8")
             name = str(sibling.relative_to(project))
             assert "拒绝" in await _execute(tools["read_file"], name)
-            assert "拒绝" in await _execute(tools["write_file"], name, "blocked")
+            assert "拒绝" in (await _execute(tools["write_file"], name, "blocked"))["error"]
             assert sibling.read_text(encoding="utf-8") == "outside-marker"
         assert "outside-marker" not in await _execute(tools["grep_files"], "outside-marker")
         for ancestor in (".git", "node_modules", "private"):
@@ -461,6 +484,17 @@ def test_factory_rejects_invalid_default_timeout(tmp_path: Path, value: object) 
             coding.get_tools(session, {"shell_timeout": value})
     finally:
         reset_plugin_state(session)
+
+@pytest.mark.parametrize("value", [0, 33, 1.5, True])
+def test_factory_rejects_invalid_subagent_concurrency(tmp_path: Path, value: object) -> None:
+    """非法并发配置在工具初始化前返回对应配置键"""
+    session = SimpleSession("invalid-concurrency", MagicMock(spec=LLM), db_path=str(tmp_path / "chat.db"))
+    try:
+        with pytest.raises(ValueError, match="subagent_max_concurrency"):
+            coding.get_tools(session, {"subagent_max_concurrency": value})
+    finally:
+        reset_plugin_state(session)
+
 
 _satrap_coding_plugin_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
 
@@ -494,7 +528,7 @@ class _satrap_coding_plugin_FakeLLM(LLM):
 def _satrap_coding_plugin_session(tmp_path: Any, monkeypatch: Any) -> SimpleSession:
     """隔离插件数据目录的会话 + 安装 satrap_coding 插件 (经 config 指定工作区/数据目录)"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
+    from satrap.edictum.plugin.config import PluginConfigManager
     monkeypatch.setattr(ss_mod, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "cfg"))
     (tmp_path / "workspace").mkdir()
     s = SimpleSession(
@@ -516,7 +550,9 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     """安装: 工具/命令/技能/处理器与能力描述一致 (search/memory 已移交 base_take)"""
     plugin = _satrap_coding_plugin_session.list_plugins()[0]
     assert plugin.name == "satrap_coding"
-    assert len(plugin.tools) == 11
+    assert len(plugin.tools) == 13
+    assert plugin.tools["apply_patch"] is True
+    assert plugin.tools["workspace_diff"] is True
     assert set(plugin.commands) == {"goal", "plan"}
     assert set(plugin.skills) == {"goal", "plan"}
     assert set(plugin.handlers) == {"satrap_coding.inject"}
@@ -530,6 +566,10 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     assert desc["tools"]["read_file"] and desc["tools"]["shell"]
     assert desc["skills"]["goal"] and desc["handlers"]["satrap_coding.inject"]
     assert desc["commands"]["plan"]
+    result = _satrap_coding_plugin_session.tools_manager.execute_tool(
+        "subagent", {"task": "只读检查", "role": "explore", "tools": ["read_file"]},
+    )
+    assert result == "回复"
     assert desc.get("mcp", {}) == {}
 
     # list_capabilities 每项带 name / enabled / description
@@ -615,7 +655,7 @@ def test_approve_command(_satrap_coding_plugin_session: SimpleSession):
 
     result, _ = _satrap_coding_plugin_session.cmd_handler.process_message("/approve mode full-access")
     assert "已切换: full" in str(result)
-    assert "已写入" in write_tool.execute(str(target), "hi")
+    assert write_tool.execute(str(target), "hi")["ok"]
 
     result, _ = _satrap_coding_plugin_session.cmd_handler.process_message("/approve rule file_write 1")
     assert "已移除" in str(result)
@@ -694,7 +734,7 @@ class _base_take_plugin_FakeLLM(LLM):
 def _base_take_plugin_session(tmp_path: Any, monkeypatch: Any) -> SimpleSession:
     """隔离数据目录的会话 + 安装 base_take 插件"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
+    from satrap.edictum.plugin.config import PluginConfigManager
 
     monkeypatch.setattr(ss_mod, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "cfg"))
     # 隔离: 插件配置目录 + 记忆 db + 沙箱根
@@ -871,7 +911,7 @@ def test_read_document_tool(_base_take_plugin_session: SimpleSession, tmp_path: 
 async def test_approval_mode_requires_native_host_administrator(tmp_path, monkeypatch, asynchronous):
     """原生模式命令区分宿主管理员, 群管理员和模型执行者"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
+    from satrap.edictum.plugin.config import PluginConfigManager
     from satrap.core.call_context import CallOrigin, bind_call_origin, bind_tool_workflow
     from satrap.core.config.administrator_groups import AdministratorService
     from satrap.core.platform import current_adapter_manager, set_current_adapter_manager

@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight, BookOpen, Check, Copy, Cpu, HardDrive, Info, RefreshCw, ScrollText, Server, Sparkles, Terminal,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, StatusDot, toast, type Tone } from '@/components/kit';
 import { Logo } from '@/components/common/Logo';
 import type { Service } from '@/api/contracts';
@@ -56,11 +57,23 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
     }])),
   }), [configPath, revision, backendRunning, controlOnline, services]);
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
   const copyDiagnostics = () => {
-    void navigator.clipboard?.writeText(JSON.stringify(diagnostics, null, 2));
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-    toast.success('诊断信息已复制', '可以粘贴到问题反馈中');
+    void copyTextToClipboard(JSON.stringify(diagnostics, null, 2))
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1600);
+        toast.success('诊断信息已复制', '可以粘贴到问题反馈中');
+      })
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   const reload = () => {

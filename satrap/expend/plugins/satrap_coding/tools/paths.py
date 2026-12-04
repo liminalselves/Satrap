@@ -11,13 +11,15 @@ import time
 
 from satrap.core.plugin_interop.environment import EnvironmentSnapshot, environment_snapshot
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
-from satrap.core.plugin_authorization import PluginEntryBinding, require_plugin_entry_permission
+from satrap.core.type.plugin.authorization import PluginEntryBinding
+from satrap.core.plugin_authorization import require_plugin_entry_permission
 from satrap.core.file_access.reads import source_check as _source_check
 from satrap.core.file_access.paths import protection_reason
 from satrap.core.approval.policy import PermissionEngine
 from satrap.core.call_context import current_call_origin, current_tool_workflow
 from satrap.edictum import AsyncSimpleSession, SimpleSession, PluginHost, PluginInteractionError
 from .approval import _turn_identity
+from .subagent_context import background_exploration
 
 from satrap.core.log import logger
 
@@ -233,6 +235,8 @@ def _full_access(tool: _ToolBase) -> bool:
     返回:
     - 共享引擎明确为 full-access 时返回 True
     """
+    if background_exploration.get():
+        return False
     engine = getattr(tool, "engine", None)
     return isinstance(engine, PermissionEngine) and engine.mode == "full-access"
 
@@ -294,60 +298,3 @@ def _execution_guard(tool: _ToolBase, engine: PermissionEngine, path: Path) -> C
                 logger.warning(f"[satrap_coding] 执行取消: {reason}")
                 raise PermissionError(f"拒绝访问: {reason}")
     return check
-
-
-def _read_file_page(path: Path, start: int, page_size: int) -> str:
-    """流式统计总行数, 仅保留目标页; 单行与总输出均限制 UTF-8 字节数"""
-    from . import _FILE_LINE_BREAK
-
-    line_number = 0
-    line_bytes = 0
-    output_bytes = 0
-    has_tail = False
-    truncated = False
-    pieces: list[str] = []
-    lines: list[str] = []
-
-    def retain(piece: str) -> None:
-        nonlocal line_bytes, output_bytes, truncated
-        if not start <= line_number < start + page_size:
-            return
-        budget = min(16 * 1024 - line_bytes, 1024 * 1024 - output_bytes)
-        raw = piece.encode("utf-8")
-        if len(raw) > budget:
-            raw = raw[:budget]
-            truncated = True
-        text = raw.decode("utf-8", errors="ignore")  # 截断时保留完整多字节字符
-        if text:
-            pieces.append(text)
-        line_bytes += len(raw)
-        output_bytes += len(raw)
-
-    def finish_line() -> None:
-        nonlocal line_number, line_bytes
-        if start <= line_number < start + page_size:
-            lines.append("".join(pieces))
-        pieces.clear()
-        line_bytes = 0
-        line_number += 1
-
-    try:
-        with path.open("r", encoding="utf-8", errors="replace", newline=None) as stream:
-            while chunk := stream.read(64 * 1024):
-                position = 0
-                for match in _FILE_LINE_BREAK.finditer(chunk):
-                    retain(chunk[position : match.start()])
-                    finish_line()
-                    position = match.end()
-                    has_tail = False
-                if position < len(chunk):
-                    retain(chunk[position:])
-                    has_tail = True
-            if has_tail:
-                finish_line()
-    except OSError as error:
-        return f"错误: 读取失败: {error}"
-    end = min(line_number, start + page_size)
-    body = "\n".join(lines)
-    notice = "\n[输出已截断: 单行上限 16 KiB, 总内容上限 1 MiB]" if truncated else ""
-    return f"{path} 行 {start}-{end}/{line_number}:\n{body}{notice}"

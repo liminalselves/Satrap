@@ -13,6 +13,13 @@ import { Select as KitSelect } from '@/components/kit/Select';
 
 const proposalStates: Record<string, string> = { pending: '待审批', approved: '已批准', rejected: '已拒绝', expired: '已过期', conflicted: '内容已变化，审批冲突' };
 type Draft = { memory?: ScopedMemory; kind: MemoryKind; owner: string; key: string; title: string; content: string; operationKey: string };
+const memoryDraftSnapshot = (draft: Draft) => JSON.stringify({
+  kind: draft.kind,
+  owner: draft.owner,
+  key: draft.key,
+  title: draft.title,
+  content: draft.content,
+});
 
 export function GroupMemories({ record, refresh, onDirty }: { record: PlatformArchiveRecord; refresh: number; onDirty: (dirty: boolean) => void }) {
   const [tab, setTab] = useState<MemoryKind | 'proposals'>('group_rule');
@@ -30,6 +37,7 @@ export function GroupMemories({ record, refresh, onDirty }: { record: PlatformAr
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [draft, setDraft] = useState<Draft>();
+  const [draftBaseline, setDraftBaseline] = useState('');
   const [draftError, setDraftError] = useState('');
   const [pendingDelete, setPendingDelete] = useState<{ memory: ScopedMemory; key: string }>();
   const [pendingDecision, setPendingDecision] = useState<MemoryProposal>();
@@ -38,9 +46,9 @@ export function GroupMemories({ record, refresh, onDirty }: { record: PlatformAr
   const [sourceError, setSourceError] = useState('');
   const sourceSequence = useRef(0);
 
-  // 只在草稿真值变化时同步父级脏状态, 避免每次草稿字段变化都先复位再置位
-  const hasDraft = !!draft;
-  useEffect(() => { onDirty(hasDraft); if (hasDraft) return () => onDirty(false); }, [hasDraft, onDirty]);
+  // 只在表单内容相对打开时确实变化时上报脏状态, 避免打开后直接取消误弹确认
+  const draftDirty = !!draft && memoryDraftSnapshot(draft) !== draftBaseline;
+  useEffect(() => { onDirty(draftDirty); if (draftDirty) return () => onDirty(false); }, [draftDirty, onDirty]);
   useEffect(() => {
     let live = true;
     setLoading(true); setError('');
@@ -55,10 +63,17 @@ export function GroupMemories({ record, refresh, onDirty }: { record: PlatformAr
 
   const beginEdit = (memory?: ScopedMemory) => {
     setDraftError('');
-    setDraft({ memory, kind: memory?.kind || (tab === 'member_preference' ? tab : 'group_rule'), owner: memory?.owner_user_id || '',
-      key: memory?.key || '', title: memory?.title || '', content: memory?.content || '', operationKey: createUuid() });
+    const next: Draft = { memory, kind: memory?.kind || (tab === 'member_preference' ? tab : 'group_rule'), owner: memory?.owner_user_id || '',
+      key: memory?.key || '', title: memory?.title || '', content: memory?.content || '', operationKey: createUuid() };
+    setDraft(next);
+    setDraftBaseline(memoryDraftSnapshot(next));
   };
-  const closeDraft = () => { if (!busy && confirmDiscard()) { setDraft(undefined); setDraftError(''); } };
+  const closeDraft = () => {
+    if (busy) return;
+    if (draftDirty && !confirmDiscard()) return;
+    setDraft(undefined);
+    setDraftError('');
+  };
   const updateDraft = (field: keyof Pick<Draft, 'kind' | 'owner' | 'key' | 'title' | 'content'>, value: string) => {
     setDraft((old) => old ? { ...old, [field]: value, operationKey: createUuid() } : old);
   };

@@ -82,7 +82,7 @@ async def test_service_health_is_independent_authenticated_and_stable_without_ba
         assert status == 200 and body["health"] == {"running": False}
         assert body["running"] is False and body["probe"]["state"] == "offline"
         assert body["probe"]["latency_ms"] is None
-        from satrap.core.telemetry.contracts import MetricScope, ModelCall
+        from satrap.core.type.telemetry import MetricScope, ModelCall
         from satrap.core.telemetry.store import TelemetryStore
         from urllib.parse import urlencode
         from urllib.request import Request, urlopen
@@ -150,7 +150,7 @@ async def test_adapter_connection_health_counts_only_confirmed_reconnections_and
 def test_metric_storage_deduplicates_calls_corrects_message_direction_and_retains_rollups(tmp_path):
     """调用去重和方向纠正与汇总同事务, 明细过期不抹去历史计数, 配置采用 CAS"""
     from dataclasses import replace
-    from satrap.core.telemetry.contracts import MessageMetric, MetricScope, ModelCall, TelemetrySettings
+    from satrap.core.type.telemetry import MessageMetric, MetricScope, ModelCall, TelemetrySettings
     from satrap.core.telemetry.store import SettingsConflict, SettingsStore, TelemetryStore
 
     settings = SettingsStore(tmp_path / "config" / "telemetry.json")
@@ -190,7 +190,7 @@ def test_metric_windows_preserve_dst_boundaries_and_reject_unbounded_queries():
     """时区自然日允许 23/25 小时, 重复小时有独立 UTC 桶, 超长查询不分配大列表"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from satrap.core.telemetry.contracts import MetricWindow
+    from satrap.core.type.telemetry import MetricWindow
 
     zone = ZoneInfo("America/New_York")
     for start, end, hours in (("2026-03-08", "2026-03-09", 23), ("2026-11-01", "2026-11-02", 25)):
@@ -211,7 +211,7 @@ def test_metric_writer_keeps_a_bounded_queue_and_records_missing_coverage(tmp_pa
     import threading
     from dataclasses import replace
     from satrap.core.telemetry.capture import TelemetryWriter
-    from satrap.core.telemetry.contracts import MetricScope, ModelCall
+    from satrap.core.type.telemetry import MetricScope, ModelCall
     from satrap.core.telemetry.health import ServiceRuntime
     from satrap.core.telemetry.store import SettingsStore, TelemetryStore
 
@@ -251,7 +251,7 @@ async def test_model_metering_records_real_usage_and_cancellation_with_debug_dis
     from types import SimpleNamespace
     from satrap.core.telemetry import model
     from satrap.core.telemetry.capture import TelemetryWriter, bind_scope
-    from satrap.core.telemetry.contracts import MetricScope
+    from satrap.core.type.telemetry import MetricScope
     from satrap.core.telemetry.health import ServiceRuntime
     from satrap.core.telemetry.store import SettingsStore, TelemetryStore
 
@@ -329,7 +329,7 @@ async def test_aggregate_statistics_are_exact_at_edges_paginated_and_isolate_fai
     from satrap.core.storage import StorageLayout
     from satrap.core.telemetry import api
     from satrap.core.telemetry.api import SourceUnavailable, telemetry_response
-    from satrap.core.telemetry.contracts import MessageMetric, MetricScope, ModelCall
+    from satrap.core.type.telemetry import MessageMetric, MetricScope, ModelCall
     from satrap.core.telemetry.query import MetricQuery, local_metrics
     from satrap.core.telemetry.store import TelemetryStore
 
@@ -408,7 +408,7 @@ def test_activity_only_storage_budget_and_context_occupancy_survive_later_writes
     """仅有活动时仍执行空间预算, 后续心跳不抹去清理证据, 摘要不覆盖主对话占用"""
     from dataclasses import replace
     import time
-    from satrap.core.telemetry.contracts import ActivityEvent, MetricScope, ModelCall, TelemetrySettings
+    from satrap.core.type.telemetry import ActivityEvent, MetricScope, ModelCall, TelemetrySettings
     from satrap.core.telemetry.query import MetricQuery, local_metrics
     from satrap.core.telemetry.store import TelemetryStore
 
@@ -454,7 +454,7 @@ async def test_activity_aggregation_is_deduplicated_filtered_and_cursor_stable(t
     from urllib.parse import parse_qs, urlencode, urlsplit
     from satrap.core.storage import StorageLayout
     from satrap.core.telemetry.api import telemetry_response
-    from satrap.core.telemetry.contracts import ActivityEvent, MetricScope
+    from satrap.core.type.telemetry import ActivityEvent, MetricScope
     from satrap.core.telemetry.query import ActivityQuery, local_activity
     from satrap.core.telemetry.store import TelemetryStore
     import time
@@ -498,7 +498,7 @@ async def test_activity_records_committed_memory_plugin_and_coalesced_completion
     """Debug 关闭时仍记录已提交业务, 普通完成按对象合并计数, 事件不保存记忆正文或配置"""
     from satrap.core.telemetry import capture
     from satrap.core.telemetry.capture import TelemetryWriter, bind_scope, record_session_completed
-    from satrap.core.telemetry.contracts import MetricScope
+    from satrap.core.type.telemetry import MetricScope
     from satrap.core.telemetry.store import SettingsStore, TelemetryStore
     from satrap.core.telemetry.health import ServiceRuntime
     from satrap.core.config.platform_messages import PlatformMessageStore, MessageScope, ArchiveMessage
@@ -543,7 +543,7 @@ def test_telemetry_v1_upgrade_preserves_activity_without_initializing_readonly(t
     """旧遥测库只读时不迁移, 写宿主升级后保留原活动且支持合并计数"""
     import sqlite3
     import time
-    from satrap.core.telemetry.contracts import ActivityEvent, MetricScope
+    from satrap.core.type.telemetry import ActivityEvent, MetricScope
     from satrap.core.telemetry.store import TelemetryStore
     from satrap.core.telemetry.query import ActivityQuery, local_activity
     path = tmp_path / 'telemetry.sqlite'
@@ -624,7 +624,7 @@ async def test_incomplete_read_isolates_single_source_and_keeps_others(tmp_path)
     from urllib.parse import parse_qs, urlsplit
     from satrap.core.storage import StorageLayout
     from satrap.core.telemetry.api import _source
-    from satrap.core.telemetry.contracts import MetricScope, ModelCall
+    from satrap.core.type.telemetry import MetricScope, ModelCall
     from satrap.core.telemetry.query import MetricQuery, local_metrics
     from satrap.core.telemetry.store import TelemetryStore
 
@@ -666,3 +666,55 @@ def test_offline_source_logs_once_per_state_change(monkeypatch):
     api._note_source("chat", "source_invalid_response")
     assert [level for level, _ in records] == ["info", "info", "warning"]
     assert "未运行" in records[0][1] and "已恢复" in records[1][1] and "source_invalid_response" in records[2][1]
+
+
+def test_telemetry_records_cache_write_uncached_input_and_tracks_pending(tmp_path):
+    """遥测存储应持久化 cache_write 与 uncached_input, 并暴露队列内待写调用快照"""
+    import threading
+    import time
+    from satrap.core.telemetry.capture import TelemetryWriter, writer_for_service
+    from satrap.core.telemetry.health import ServiceRuntime
+    from satrap.core.telemetry.query import MetricQuery, local_metrics
+    from satrap.core.telemetry.store import SettingsStore, TelemetryStore
+    from satrap.core.type.telemetry import MetricScope, ModelCall
+
+    store = TelemetryStore(tmp_path / "telemetry" / "chat.sqlite", "chat")
+    entered, release = threading.Event(), threading.Event()
+    original_append = store.append
+
+    def slow_append(runtime_id, events, **kwargs):
+        if events:
+            entered.set()
+            assert release.wait(5)
+        return original_append(runtime_id, events, **kwargs)
+
+    store.append = slow_append
+    writer = TelemetryWriter(store, ServiceRuntime("chat"), settings_store=SettingsStore(tmp_path / "telemetry.json"))
+    now = time.time()
+    scope = MetricScope(platform_id="chat", session_id="s1", model_config="claude")
+    try:
+        assert writer.ready.wait(3)
+        c1 = ModelCall("c1", scope, "claude-sonnet", "api.example.com", now, now + 0.5, 500, "succeeded",
+                       input_tokens=100, output_tokens=20, cached_tokens=40, total_tokens=120,
+                       cache_write_tokens=30, uncached_input_tokens=30)
+        assert writer.submit(c1)
+        assert entered.wait(3)
+        c2 = ModelCall("c2", scope, "claude-sonnet", "api.example.com", now + 1, now + 1.5, 500, "succeeded",
+                       input_tokens=50, output_tokens=10, cached_tokens=10, total_tokens=60,
+                       cache_write_tokens=15, uncached_input_tokens=25)
+        assert writer.submit(c2)
+        pending_ids = {item.call_id for item in writer.pending_model_calls()}
+        assert "c2" in pending_ids
+        assert writer_for_service("other", tmp_path) is None
+    finally:
+        release.set()
+        writer.close()
+
+    assert writer.pending_model_calls() == ()
+    query = MetricQuery.parse({"from": str(now - 5), "to": str(now + 10), "tz": "UTC", "bucket": "minute"}, "models")
+    metrics = local_metrics(TelemetryStore(tmp_path / "telemetry" / "chat.sqlite", "chat"), query)
+    usage = metrics["usage"]
+    assert usage["cache_write_tokens"] == 45
+    assert usage["uncached_input_tokens"] == 55
+    assert usage["token_reported_calls"]["cache_write_tokens"] == 2
+    assert usage["token_reported_calls"]["uncached_input_tokens"] == 2

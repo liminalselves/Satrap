@@ -381,6 +381,9 @@ async function recovery_pagination(runtime) {
     page.on('pageerror', error => { errors.push(error.message); console.error(error.message); });
     let releaseLate;
     const row = id => ({ id, status: 'failed', error: id, created_at: 1, steps: [] });
+    await page.route('**/auth/session', route => route.fulfill({ json: { ok: true }, headers: {
+      'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
+    } }));
     await page.route('**/api/chat/runs?**', async route => {
       const query = new URL(route.request().url()).searchParams;
       const conversation = query.get('conversation');

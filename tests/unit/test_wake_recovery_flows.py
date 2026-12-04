@@ -1275,7 +1275,7 @@ async def test_recovery_endpoint_requires_management_authentication(tmp_path, mo
         port = server._server.sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
         body = b'{"store":"manual_wake"}'
-        writer.write(f'POST /api/platforms/recover-store HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+        writer.write(f'POST /api/platforms/recover-store HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
         await writer.drain()
         response = await asyncio.wait_for(reader.read(), 3)
         writer.close()
@@ -1283,7 +1283,7 @@ async def test_recovery_endpoint_requires_management_authentication(tmp_path, mo
         assert response.startswith(b'HTTP/1.1 401')
         recover.assert_not_awaited()
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
-        writer.write(f'POST /api/platforms/recover-store HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {server.auth.token}\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+        writer.write(f'POST /api/platforms/recover-store HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {server.auth.token}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
         await writer.drain()
         response = await asyncio.wait_for(reader.read(), 3)
         writer.close()

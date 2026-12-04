@@ -228,11 +228,18 @@ export function Usage() {
   const [sessions, setSessions] = useCachedState<SessionMetrics[] | null>(`${cacheKey}:sessions`, null);
   const [loaded, setLoaded] = useCachedState(`${cacheKey}:loaded`, false);
   const [refreshing, setRefreshing] = useState(false);
+  const [initialFailed, setInitialFailed] = useState(false);
   const [errorText, setErrorText] = useState('');
   const lastNotifyRef = useRef('');
   const pollRef = useRef<ReturnType<typeof startVisiblePoll> | null>(null);
-  // 该范围有缓存就直接显示, 后台轮询再更新; 从未加载过才显示骨架
-  const loading = !loaded;
+  // 该范围有缓存就直接显示, 后台轮询再更新; 从未加载过才显示骨架 (首屏失败则切到可重试空态, 不永久卡在骨架)
+  const loading = !loaded && !initialFailed;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
+
+  useEffect(() => {
+    setInitialFailed(false);
+  }, [range, purpose]);
 
   const applyResult = (result: UsageLoadResult, signal: AbortSignal) => {
     if (result.status === 'aborted' || signal.aborted) return;
@@ -241,14 +248,22 @@ export function Usage() {
     if (result.data.models) setModels(result.data.models);
     if (result.data.sessions) setSessions(result.data.sessions);
     if (result.status === 'failure') {
-      setErrorText(`用量数据读取失败, 正在显示缓存数据: ${result.errors.join('; ')}`);
+      setErrorText(loadedRef.current
+        ? `用量数据读取失败, 正在显示缓存数据: ${result.errors.join('; ')}`
+        : `用量数据读取失败: ${result.errors.join('; ')}`);
+      if (!loadedRef.current) setInitialFailed(true);
     } else if (result.status === 'partial') {
       setErrorText(`部分数据读取失败, 已保留上次成功数据: ${result.errors.join('; ')}`);
+      setInitialFailed(false);
     } else {
       setErrorText('');
+      setInitialFailed(false);
     }
     // 全部失败时不把 loaded 标成成功, 保留缓存并允许重试
-    if (result.status !== 'failure') setLoaded(true);
+    if (result.status !== 'failure') {
+      loadedRef.current = true;
+      setLoaded(true);
+    }
     const notify = nextUsageNotifySignature(lastNotifyRef.current, result);
     lastNotifyRef.current = notify.signature;
     if (notify.notify) {
@@ -331,7 +346,17 @@ export function Usage() {
         </div>
       )}
 
-      {loading ? <UsageSkeleton /> : (
+      {loading ? <UsageSkeleton /> : initialFailed && !loaded ? (
+        <Card padding="none">
+          <EmptyState
+            tint="orange"
+            icon={<BarChart3 className="h-6 w-6" />}
+            title="暂时无法加载用量统计"
+            description={errorText || '请检查后端或控制服务是否在线，然后重试。'}
+            actions={<Button variant="primary" icon={<RotateCw className="h-4 w-4" />} loading={refreshing} onClick={refresh}>重新加载</Button>}
+          />
+        </Card>
+      ) : (
         <>
           <div className="stagger grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <Card tint="accent" padding="md" style={{ '--i': 0 } as CSSProperties}>

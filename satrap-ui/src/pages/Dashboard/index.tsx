@@ -128,6 +128,11 @@ function useUptime(startedAt: number | null): string | null {
   return `${hh}:${mm}:${ss}`;
 }
 
+function UptimeText({ startedAt }: { startedAt: number }) {
+  const uptime = useUptime(startedAt);
+  return <span className="num font-mono text-fg-2">{uptime}</span>;
+}
+
 function CoverageChips({ meta, label }: { meta: AggregateMeta | null; label: string }) {
   if (!meta || meta.complete !== false) return null;
   const sources = Array.isArray(meta.sources)
@@ -161,7 +166,6 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
   const startedAt = startedSeconds !== null ? startedSeconds * 1000
     : uptimeSeconds !== null && sample.checked_at !== null ? sample.checked_at - uptimeSeconds * 1000
       : null;
-  const uptime = useUptime(isRunning ? startedAt : null);
   const busy = operation !== null;
   const unknown = !controlStatus && !isRunning;
   const tone: Tint | 'red' = isRunning ? 'green' : unknown || runState === 'unknown' ? 'orange' : busy ? 'accent' : 'red';
@@ -169,8 +173,8 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
     : busy ? { start: '正在启动…', stop: '正在停止…', restart: '正在重启…' }[operation]
       : isRunning ? '后端运行中' : '后端已停止';
   const hint = isRunning
-    ? uptime
-      ? <>已持续运行 <span className="num font-mono text-fg-2">{uptime}</span>{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
+    ? startedAt !== null
+      ? <>已持续运行 <UptimeText startedAt={startedAt} />{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
       : `${adapterCount} 个适配器在线 · 状态${statusConnected ? '实时推送' : '轮询更新'}`
     : unknown ? '控制服务没有响应, 请在顶栏状态中逐项重试'
       : busy ? '正在等待后端状态确认…'
@@ -414,20 +418,15 @@ export function Dashboard() {
   useEffect(() => {
     const poll = startVisiblePoll(async (signal) => {
       const now = Math.floor(Date.now() / 1000);
-      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels] = await Promise.all([
+      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels, configOverviewResult] = await Promise.all([
         statsApi.overview({}, signal).catch(() => null),
         statsApi.overview({ from: now - 14 * 60, to: now, bucket: 'minute' }, signal).catch(() => null),
         activityApi.list({ limit: 12 }, signal).catch(() => null),
         approvalsApi.summary({}, signal).catch(() => null),
         statsApi.models({ limit: 100 }, signal).catch(() => null),
+        controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal })
+          .then((res) => ({ ok: true as const, data: res.data }), () => ({ ok: false as const })),
       ]);
-      let nextCounts: { model: number | null; session: number | null } | null = null;
-      try {
-        const { data } = await controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal });
-        nextCounts = { model: countModelConfigs(data?.model_counts), session: finite(data?.session_count) };
-      } catch {
-        if (!signal.aborted) setConfigError(true);
-      }
       if (signal.aborted) return;
       if (nextOverview) setOverview(nextOverview);
       if (nextMinute) setMinuteOverview(nextMinute);
@@ -437,7 +436,15 @@ export function Dashboard() {
       }
       if (nextSummary) setPendingApprovals(finite(nextSummary.pending_count));
       if (nextModels) setModels(Array.isArray(nextModels.models) ? nextModels.models : []);
-      if (nextCounts) { setCounts(nextCounts); setConfigError(false); }
+      if (configOverviewResult.ok) {
+        setCounts({
+          model: countModelConfigs(configOverviewResult.data?.model_counts),
+          session: finite(configOverviewResult.data?.session_count),
+        });
+        setConfigError(false);
+      } else {
+        setConfigError(true);
+      }
     }, { interval: 30000 });
     return () => poll.stop();
   }, [setOverview, setMinuteOverview, setActivities, setActivityMeta, setPendingApprovals, setModels, setCounts]);

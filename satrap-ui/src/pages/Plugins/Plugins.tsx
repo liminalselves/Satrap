@@ -267,7 +267,15 @@ export function Plugins() {
         )}
       </div>
 
-      {error ? (
+      {error && plugins.length > 0 && (
+        <div role="alert" className="tint-orange flex flex-wrap items-center gap-2 rounded-xl border border-[rgb(var(--tint)/0.25)] bg-[rgb(var(--tint)/0.08)] px-3.5 py-2.5 text-[12.5px] text-fg-2">
+          <ShieldAlert className="h-4 w-4 flex-none text-orange" />
+          <span className="min-w-0 flex-1">后台刷新插件目录失败（已保留上次读取结果）：{error}</span>
+          <Button size="sm" variant="ghost" onClick={refresh} icon={<RefreshCw className="h-3.5 w-3.5" />}>重试</Button>
+        </div>
+      )}
+
+      {error && plugins.length === 0 ? (
         <Card padding="none" className="animate-rise">
           <EmptyState
             tint="orange"
@@ -292,7 +300,7 @@ export function Plugins() {
         </div>
       ) : filtered.length ? (
         view === 'grid' ? (
-          <div key={`${filter}-${query}-${source}-${platform}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div key={`${filter}-${source}-${platform}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {filtered.map((plugin, index) => <PluginCard key={plugin.name} plugin={plugin} index={index} />)}
             <button
               type="button"

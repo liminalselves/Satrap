@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { cn } from '@/utils/cn';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 
 export interface TabItem<T extends string> {
   value: T;
@@ -14,6 +15,7 @@ export function Tabs<T extends string>({ items, value, onChange, size = 'md', cl
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
+  useScrollEdges(listRef, [items.length]);
 
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -45,7 +47,7 @@ export function Tabs<T extends string>({ items, value, onChange, size = 'md', cl
       role="tablist"
       aria-label={label}
       onKeyDown={onKeyDown}
-      className={cn('relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden', className)}
+      className={cn('fade-edges-x fade-edges-sm relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden', className)}
     >
       {indicator && (
         <span

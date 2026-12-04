@@ -15,7 +15,8 @@ from typing import Any, Callable, Dict, Literal, TypeVar, cast
 import json
 import os
 
-from satrap.core.type import ASRConfig, EmbeddingConfig, ImgConfig, LLMConfig, ReRankConfig
+from satrap.core.type.model_config import ASRConfig, EmbeddingConfig, ImgConfig, LLMConfig, ReRankConfig
+
 
 from satrap.core.log import logger
 
@@ -217,6 +218,14 @@ class ModelConfigManager:
         cfg["api_key"] = self._safe_key(cfg.get("api_key"))
         return cfg
 
+    def _dump_target_locked(self, target: ConfigTarget, *, mask_api_key: bool = False) -> Dict[str, Dict[str, Any]]:
+        """仅序列化单类模型配置, 避免读取单类时全量导出全部五类"""
+        output: Dict[str, Dict[str, Any]] = {}
+        for name, cfg in self._target_store(target).items():
+            payload = asdict(cfg)
+            output[name] = self._mask_payload(payload) if mask_api_key else payload
+        return output
+
     def _to_payload_locked(self, mask_api_key: bool = False) -> Dict[str, Dict[str, Dict[str, Any]]]:
         """
         序列化配置
@@ -227,19 +236,9 @@ class ModelConfigManager:
         返回:
         - Dict[str, Dict[str, Dict[str, Any]]]: 序列化配置
         """
-        def dump_named(source: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-            output: Dict[str, Dict[str, Any]] = {}
-            for name, cfg in source.items():
-                payload = asdict(cfg)
-                output[name] = self._mask_payload(payload) if mask_api_key else payload
-            return output
-
         return {
-            "llm": dump_named(self._llm_configs),
-            "embedding": dump_named(self._embedding_configs),
-            "rerank": dump_named(self._rerank_configs),
-            "asr": dump_named(self._asr_configs),
-            "img": dump_named(self._img_configs),
+            target: self._dump_target_locked(target, mask_api_key=mask_api_key)
+            for target in ("llm", "embedding", "rerank", "asr", "img")
         }
 
     @contextmanager
@@ -365,7 +364,7 @@ class ModelConfigManager:
         - Dict[str, Dict[str, Any]]: 列出所有 LLM 配置
         """
         with self._synchronized():
-            return self._to_payload_locked(mask_api_key=mask_api_key)["llm"]
+            return self._dump_target_locked("llm", mask_api_key=mask_api_key)
 
     def set_llm_config(self, config: LLMConfig, name: str | None = None):
         """
@@ -501,7 +500,7 @@ class ModelConfigManager:
         - Dict[str, Dict[str, Any]]: 列出所有 Embedding 配置
         """
         with self._synchronized():
-            return self._to_payload_locked(mask_api_key=mask_api_key)["embedding"]
+            return self._dump_target_locked("embedding", mask_api_key=mask_api_key)
 
     def set_embedding_config(self, config: EmbeddingConfig, name: str | None = None):
         """
@@ -584,7 +583,7 @@ class ModelConfigManager:
         - Dict[str, Dict[str, Any]]: 列出所有 ReRank 配置
         """
         with self._synchronized():
-            return self._to_payload_locked(mask_api_key=mask_api_key)["rerank"]
+            return self._dump_target_locked("rerank", mask_api_key=mask_api_key)
 
     def set_rerank_config(self, config: ReRankConfig, name: str | None = None):
         """
@@ -667,7 +666,7 @@ class ModelConfigManager:
         - Dict[str, Dict[str, Any]]: 列出所有 ASR 配置
         """
         with self._synchronized():
-            return self._to_payload_locked(mask_api_key=mask_api_key)["asr"]
+            return self._dump_target_locked("asr", mask_api_key=mask_api_key)
 
     def set_asr_config(self, config: ASRConfig, name: str | None = None) -> None:
         """
@@ -733,7 +732,7 @@ class ModelConfigManager:
     def list_img_configs(self, mask_api_key: bool = False) -> Dict[str, Dict[str, Any]]:
         """读取图片模型集合, 可沿用统一密钥脱敏"""
         with self._synchronized():
-            return self._to_payload_locked(mask_api_key=mask_api_key)["img"]
+            return self._dump_target_locked("img", mask_api_key=mask_api_key)
 
     def set_img_config(self, config: ImgConfig, name: str | None = None) -> None:
         """原子保存图片配置, 不覆盖其他进程刚保存的模型集合"""

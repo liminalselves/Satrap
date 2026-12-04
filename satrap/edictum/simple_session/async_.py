@@ -6,8 +6,11 @@
 """
 
 from __future__ import annotations
+
+from satrap.core.type.plugin.background import BackgroundJobNotice
 from contextlib import nullcontext
-from satrap.core.type import RequestContextBlock
+from satrap.core.type.model import RequestContextBlock
+
 from satrap.core.utils.context.request import freeze_request_blocks
 import asyncio
 from typing import Any, Callable, Iterable
@@ -19,7 +22,8 @@ from satrap.core.framework.Base import AsyncModelWorkflowFramework, AsyncSession
 from satrap.core.utils.skills import SkillsManager
 from satrap.core.utils.paths import get_db_path
 from satrap.edictum.plugin import Plugin
-from satrap.core.type import CommandAction
+from satrap.core.type.platform import CommandAction
+
 from satrap.core.log import logger
 from .utils import (
     AsyncUserInputProvider,
@@ -31,7 +35,7 @@ from .utils import (
     HANDLER_TIMEOUT,
     SessionHandler,
 )
-from satrap.edictum.plugin_compatibility import PluginEnvironment
+from satrap.core.type.plugin.compatibility import PluginEnvironment
 from .base import _SessionFeatures
 from . import recovery
 from satrap.edictum.settings import normalize_session_settings
@@ -79,7 +83,7 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         - thinking: 默认思考强度, 默认 default 不发送思考参数; run 可逐次覆盖
         - command_history_enabled: 是否记录命令及回复到模型上下文, 默认 False
         - model_params: temperature/top_p/max_tokens 的会话覆盖, 默认 None 继承模型配置
-        - max_iterations: 默认最大工具迭代次数, 默认 10; run 可逐次覆盖
+        - max_iterations: 默认最大工具迭代次数, 默认 10, 0 表示不限轮数; run 可逐次覆盖
         - tools: 初始工具列表, 默认 None 表示不预注册工具
         - content_callback: 内容回调, 用于模型与命令输出, 默认 None 表示不回调
         - db_path: 上下文, 检查点与执行记录数据库路径, 默认使用 get_db_path() 返回的路径
@@ -101,6 +105,10 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         self.default_agent_prompt_enabled = default_agent_prompt_enabled
         self.recoverable = recoverable
         self.plugin_environment = plugin_environment or PluginEnvironment()
+        self.subagent_job_notifier: Callable[[str, str], None] | None = None
+        """宿主可接收后台子代理整批终态, 参数依次为任务标识和状态"""
+        self.background_job_notifier: Callable[[BackgroundJobNotice], None] | None = None
+        """当前宿主接收后台工具结果, 决定是否送入主工作流"""
         super().__init__(
             session_id,
             content_callback,
@@ -256,7 +264,7 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         - user_input: 用户输入
         - img_urls: 图片 URL 列表 (多模态)
         - thinking: 模型思考强度, 默认 None 使用会话配置, 流式和非流式均支持
-        - max_iterations: 最大工具调用迭代次数, 默认 None 使用会话配置
+        - max_iterations: 最大工具调用迭代次数, 0 表示不限轮数, 默认 None 使用会话配置
         - video_urls: 视频来源列表, 默认 None
 
         处理器语义 (与同步版一致): 短路/改写/隔离/超时/finally, 见 SimpleSession.run
@@ -296,6 +304,10 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
                 self._active_runs += 1
                 handlers = self._enabled_handlers()
             try:
+                from satrap.core.telemetry.capture import current_scope
+
+                model_config = getattr(self, "model_config", "") or getattr(self.llm, "model_config_name", "") or current_scope().model_config
+                model_id = str(getattr(self.llm, "model", "") or "")
                 ctx = HandlerContext(
                     config=HandlerConfig(
                         original_input=user_input,
@@ -303,6 +315,8 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
                         thinking=thinking,
                         max_iterations=max_iterations, video_urls=video_urls,
                         call_id=uuid4().hex,
+                        model_config=str(model_config or ""),
+                        model_id=model_id,
                     ),
                     text=user_input,
                     request_blocks=list(freeze_request_blocks(request_blocks)),

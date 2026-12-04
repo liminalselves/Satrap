@@ -11,6 +11,10 @@ import type {
   EdictumSessionConfig,
   EdictumAvailablePlugin,
   EdictumTypeDefinition,
+  FlowDefinitionJSON,
+  FlowRuntimeStatus,
+  FlowValidateResult,
+  PluginFlowNodeDefaults,
   ModelConfig,
   ModelType,
   PlatformConfig,
@@ -120,6 +124,12 @@ export interface BackendStatus {
     sessions?: number;
     users?: number;
   };
+  probe?: {
+    target_service?: 'backend';
+    measured_at?: number;
+    latency_ms?: number | null;
+    state?: string;
+  };
 }
 
 export interface ControlResult {
@@ -180,6 +190,23 @@ export interface EdictumConfigPayload {
 export interface EdictumConfigResult extends ControlResult {
   name?: string;
   config?: EdictumSessionConfig;
+  /** 保存后的配置修订, 下次更新作为 expected_revision */
+  revision?: string;
+}
+
+/** 命名配置或插件节点默认已被别处修改; revision 为后端当前修订, 用于"覆盖"重试 */
+export class RevisionConflictError extends Error {
+  constructor(message: string, public revision: string | null) {
+    super(message);
+    this.name = 'RevisionConflictError';
+  }
+}
+
+function revisionConflict(error: unknown): RevisionConflictError | null {
+  if (!axios.isAxiosError(error) || error.response?.status !== 409) return null;
+  const body = error.response.data as { error?: unknown; revision?: unknown } | undefined;
+  const message = typeof body?.error === 'string' && body.error ? body.error : '配置已被其他操作修改';
+  return new RevisionConflictError(message, typeof body?.revision === 'string' ? body.revision : null);
 }
 
 export function parseModelConfigs(data: unknown): Record<string, ModelConfig> {
@@ -279,7 +306,7 @@ export const controlApi = {
   platformArchiveData: async (record: PlatformArchiveIdentity, query: Record<string, unknown> = {}): Promise<PlatformArchiveSnapshot> => (await controlClient.post<PlatformArchiveSnapshot>('/config/conversations/archive/data', { platform_id: record.platform_id, self_id: record.self_id, conversation_kind: record.conversation_kind, chat_id: record.chat_id, action: 'read', ...query }, { timeout: 20000 })).data,
   platformArchiveMessage: async (record: PlatformArchiveIdentity, messageId: string): Promise<{ ok: boolean; item: PlatformArchiveMessage }> => (await controlClient.post<{ ok: boolean; item: PlatformArchiveMessage }>('/config/conversations/archive/data', { platform_id: record.platform_id, self_id: record.self_id, conversation_kind: record.conversation_kind, chat_id: record.chat_id, action: 'message', message_id: messageId }, { timeout: 20000 })).data,
   mutatePlatformArchive: async (record: PlatformArchiveIdentity, action: 'delete' | 'clear' | 'restore', revision: number, options: { message_ids?: string[]; backup_id?: string; delete_memories?: boolean; cancel_reminders?: boolean } = {}): Promise<PlatformArchiveMutation> => (await controlClient.post<PlatformArchiveMutation>('/config/conversations/archive/data', { platform_id: record.platform_id, self_id: record.self_id, conversation_kind: record.conversation_kind, chat_id: record.chat_id, action, expected_revision: revision, ...options }, { timeout: 20000 })).data,
-  listConversationRecords: async (platformId: string, query = '', offset = 0, options: { type?: string; filters?: Record<string, string>; conversation?: string } = {}): Promise<ConversationCatalog> => (await controlClient.get<ConversationCatalog>('/config/conversations', { params: { platform_id: platformId || undefined, scope: platformId ? undefined : 'all', platform_type: options.type || undefined, conversation_id: options.conversation, q: query, offset, limit: 40, ...Object.fromEntries(Object.entries(options.filters || {}).map(([key, value]) => [`filter.${key}`, value])) } })).data,
+  listConversationRecords: async (platformId: string, query = '', offset = 0, options: { type?: string; filters?: Record<string, string>; conversation?: string; include?: string } = {}): Promise<ConversationCatalog> => (await controlClient.get<ConversationCatalog>('/config/conversations', { params: { platform_id: platformId || undefined, scope: platformId ? undefined : 'all', platform_type: options.type || undefined, conversation_id: options.conversation, include: options.include || undefined, q: query, offset, limit: 40, ...Object.fromEntries(Object.entries(options.filters || {}).map(([key, value]) => [`filter.${key}`, value])) } })).data,
   conversationData: async (platformId: string, conversationId: string, layer: 'context' | 'history', data: Record<string, unknown> = {}): Promise<ConversationDataSnapshot> => (await controlClient.post<ConversationDataSnapshot>('/config/conversations/data', { platform_id: platformId, conversation_id: conversationId, layer, ...data }, { timeout: 20000 })).data,
   refreshChatHistoryStorage: async () => (await controlClient.post<{ storage_size_bytes: number | null; storage_size_updated_at: number | null }>('/chat/history/storage', {}, { timeout: 300000 })).data,
   ragList: async (platformId: string, sessionId: string, kbId: string, signal?: AbortSignal) => (await controlClient.get<RagResult>('/config/rag', { params: { platform_id: platformId, session_id: sessionId, kb_id: kbId }, signal })).data,
@@ -613,12 +640,59 @@ export const controlApi = {
   updateEdictumSession: async (
     name: string,
     config: Partial<EdictumConfigPayload>,
+    expectedRevision?: string,
   ): Promise<EdictumConfigResult> => {
-    const response = await controlClient.patch<EdictumConfigResult>(
-      `/config/edictum/sessions/${encodeURIComponent(name)}`,
-      config,
-    );
+    try {
+      const response = await controlClient.patch<EdictumConfigResult>(
+        `/config/edictum/sessions/${encodeURIComponent(name)}`,
+        expectedRevision === undefined ? config : { ...config, expected_revision: expectedRevision },
+      );
+      return response.data;
+    } catch (error) {
+      throw revisionConflict(error) ?? error;
+    }
+  },
+
+  validateFlow: async (data: {
+    flow: FlowDefinitionJSON;
+    conversation_kinds?: Array<'group' | 'private'>;
+    platform_id?: string;
+    /** 会话级插件配置; 提供时检查 WF 只用了已启用的插件, 省略则跳过这项检查 */
+    plugins?: EdictumSessionConfig['plugins'];
+  }, signal?: AbortSignal): Promise<FlowValidateResult> => {
+    const response = await controlClient.post<FlowValidateResult>('/config/edictum/flow/validate', data, { signal });
     return response.data;
+  },
+
+  getFlowRuntime: async (platformId: string, sessionId: string, signal?: AbortSignal): Promise<FlowRuntimeStatus> => {
+    const response = await controlClient.get<FlowRuntimeStatus>('/config/edictum/flow/runtime', {
+      params: { platform_id: platformId, session_id: sessionId },
+      signal,
+    });
+    return response.data;
+  },
+
+  getPluginFlowNodeDefaults: async (plugin: string, signal?: AbortSignal): Promise<PluginFlowNodeDefaults> => {
+    const response = await controlClient.get<PluginFlowNodeDefaults>(
+      `/config/plugins/${encodeURIComponent(plugin)}/flow-nodes`, { signal });
+    return response.data;
+  },
+
+  // 整张表替换: config 必须包含该插件全部要保存的节点; 冲突抛 RevisionConflictError
+  savePluginFlowNodeDefaults: async (
+    plugin: string,
+    config: Record<string, { version?: number; config: Record<string, unknown> }>,
+    expectedRevision: string,
+  ): Promise<PluginFlowNodeDefaults> => {
+    try {
+      const response = await controlClient.put<PluginFlowNodeDefaults>(
+        `/config/plugins/${encodeURIComponent(plugin)}/flow-nodes`,
+        { config, expected_revision: expectedRevision },
+      );
+      return response.data;
+    } catch (error) {
+      throw revisionConflict(error) ?? error;
+    }
   },
 
   setEdictumSessionEnabled: async (

@@ -14,6 +14,16 @@ import { Select as KitSelect } from '@/components/kit/Select';
 
 type Draft = SkillDraft & { original?: ManagedSkill; mode: 'text' | 'url' };
 const sessionTypes = [['chat', 'Chat'], ['platform', '平台会话'], ['embedded', '嵌入会话']] as const;
+const skillDraftSnapshot = (draft: Draft) => JSON.stringify({
+  mode: draft.mode,
+  name: draft.name ?? '',
+  description: draft.description ?? '',
+  markdown: draft.markdown ?? '',
+  filename: draft.filename ?? '',
+  url: draft.url ?? '',
+  enabled: draft.enabled ?? true,
+  scopes: [...(draft.scopes ?? [])].sort(),
+});
 
 function ScopeChips({ scopes }: { scopes: string[] }) {
   return (
@@ -93,6 +103,7 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState<Draft>();
+  const [draftBaseline, setDraftBaseline] = useState('');
   const [formError, setFormError] = useState('');
   const [source, setSource] = useState<'managed' | 'plugins'>('managed');
   const [query, setQuery] = useState('');
@@ -103,7 +114,9 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
   const [pluginError, setPluginError] = useState('');
   const [pluginLoading, setPluginLoading] = useState(false);
   const [preview, setPreview] = useState<PluginSkill>();
-  useEffect(() => { onDirty(!!draft); return () => onDirty(false); }, [draft, onDirty]);
+  const draftDirty = !!draft && skillDraftSnapshot(draft) !== draftBaseline;
+  const openDraft = (next: Draft) => { setFormError(''); setDraft(next); setDraftBaseline(skillDraftSnapshot(next)); };
+  useEffect(() => { onDirty(draftDirty); return () => onDirty(false); }, [draftDirty, onDirty]);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError('');
@@ -113,7 +126,7 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
     return () => controller.abort();
   }, [revision]);
   useEffect(() => {
-    if (source !== 'plugins') return;
+    if (source !== 'plugins') { setPluginLoading(false); return; }
     const controller = new AbortController();
     setPluginLoading(true); setPluginError('');
     skillsApi.pluginCatalog(controller.signal).then((data) => {
@@ -122,7 +135,12 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
       .finally(() => { if (!controller.signal.aborted) setPluginLoading(false); });
     return () => controller.abort();
   }, [revision, source]);
-  const close = () => { if (!busy && confirmDiscard()) { setDraft(undefined); setFormError(''); } };
+  const close = () => {
+    if (busy) return;
+    if (draftDirty && !confirmDiscard()) return;
+    setDraft(undefined);
+    setFormError('');
+  };
   const save = async () => {
     if (!draft || busy) return;
     setBusy(true); setFormError('');
@@ -173,7 +191,7 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
           description="导入 Markdown 技能后，在插件的使用位置启用 skills 能力。Agent 会按任务读取说明，也可以用 /skill use 强制加载。"
           actions={<>
             <Button size="sm" icon={<RefreshCw className={cn('h-3.5 w-3.5', (loading || pluginLoading) && 'animate-spin-slow')} />} disabled={busy || loading || pluginLoading} onClick={() => setRevision((value) => value + 1)}>刷新技能</Button>
-            <TealPrimary size="sm" icon={<Plus className="h-3.5 w-3.5" />} disabled={busy} onClick={() => { setFormError(''); setDraft({ mode: 'text', name: '', description: '', markdown: '', enabled: true, scopes: sessionTypes.map(([value]) => value) }); }}>导入技能</TealPrimary>
+            <TealPrimary size="sm" icon={<Plus className="h-3.5 w-3.5" />} disabled={busy} onClick={() => openDraft({ mode: 'text', name: '', description: '', markdown: '', enabled: true, scopes: sessionTypes.map(([value]) => value) })}>导入技能</TealPrimary>
           </>}
         />
         <div className="flex flex-wrap items-center gap-2.5">
@@ -229,7 +247,7 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
               {filtered.map((item, index) => (
                 <div key={item.name} style={{ ['--i' as string]: index }}>
                   <ManagedSkillCard item={item} busy={busy}
-                    onEdit={() => { setFormError(''); setDraft({ ...item, original: item, mode: 'text' }); }}
+                    onEdit={() => openDraft({ ...item, original: item, mode: 'text' })}
                     onDelete={() => void remove(item)} />
                 </div>
               ))}
@@ -243,7 +261,7 @@ export function SkillLibrary({ onDirty }: { onDirty: (dirty: boolean) => void })
                 description={items.length ? '尝试更换关键字、会话范围或启用状态筛选' : '导入 Markdown 技能后，Agent 可以按任务读取更专业的操作说明'}
                 actions={items.length
                   ? <Button onClick={() => { setQuery(''); setScope('all'); setStatus('all'); }}>清除筛选</Button>
-                  : <TealPrimary icon={<Plus className="h-4 w-4" />} onClick={() => { setFormError(''); setDraft({ mode: 'text', name: '', description: '', markdown: '', enabled: true, scopes: sessionTypes.map(([value]) => value) }); }}>导入第一个技能</TealPrimary>}
+                  : <TealPrimary icon={<Plus className="h-4 w-4" />} onClick={() => openDraft({ mode: 'text', name: '', description: '', markdown: '', enabled: true, scopes: sessionTypes.map(([value]) => value) })}>导入第一个技能</TealPrimary>}
               />
             </Card>
           )}

@@ -281,11 +281,64 @@ export const activityApi = {
     control<ActivityResponse>('/api/activity', { query: { ...query }, signal, background: true }),
 };
 
+interface ApprovalSummaryFlight {
+  controller: AbortController;
+  promise: Promise<ApprovalCatalog>;
+  users: number;
+  settled: boolean;
+}
+const summaryFlights = new Map<string, ApprovalSummaryFlight>();
+
 export const approvalsApi = {
   list: (query: ApprovalQuery = {}, signal?: AbortSignal) =>
     control<ApprovalCatalog>('/api/platform-actions', { query: { ...query }, signal }),
-  summary: (query: Pick<ApprovalQuery, 'platform_id' | 'account' | 'from' | 'to' | 'tz'> = {}, signal?: AbortSignal) =>
-    control<ApprovalCatalog>('/api/platform-actions/summary', { query: { ...query }, signal, background: true }),
+  summary: (query: Pick<ApprovalQuery, 'platform_id' | 'account' | 'from' | 'to' | 'tz'> = {}, signal?: AbortSignal): Promise<ApprovalCatalog> => {
+    if (signal?.aborted) return Promise.reject(new DOMException('读取已取消', 'AbortError'));
+    const key = JSON.stringify([getControlApiUrl(), query]);
+    let flight = summaryFlights.get(key);
+    if (!flight || flight.controller.signal.aborted) {
+      const controller = new AbortController();
+      const created: ApprovalSummaryFlight = {
+        controller,
+        users: 0,
+        settled: false,
+        promise: Promise.resolve(undefined as unknown as ApprovalCatalog),
+      };
+      created.promise = control<ApprovalCatalog>('/api/platform-actions/summary', {
+        query: { ...query },
+        signal: controller.signal,
+        background: true,
+      }).finally(() => {
+        created.settled = true;
+        if (summaryFlights.get(key) === created) summaryFlights.delete(key);
+      });
+      flight = created;
+      summaryFlights.set(key, flight);
+    }
+    const current = flight;
+    current.users += 1;
+    return new Promise<ApprovalCatalog>((resolve, reject) => {
+      let done = false;
+      const release = () => {
+        if (done) return false;
+        done = true;
+        signal?.removeEventListener('abort', abort);
+        if (--current.users === 0 && !current.settled) {
+          if (summaryFlights.get(key) === current) summaryFlights.delete(key);
+          current.controller.abort();
+        }
+        return true;
+      };
+      const abort = () => {
+        if (release()) reject(new DOMException('读取已取消', 'AbortError'));
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      current.promise.then(
+        (data) => { if (release()) resolve(data); },
+        (error: unknown) => { if (release()) reject(error); },
+      );
+    });
+  },
   decide: (items: DecisionInput[]) => {
     if (items.length < 1 || items.length > 20) throw new Error('每批需提交 1 至 20 项审批');
     return control<{ items: DecisionOutput[] }>('/api/platform-actions/decisions', { method: 'POST', body: { items } });

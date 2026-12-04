@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle, ArrowLeft, BookOpen, Boxes, ChevronRight, Clock, MessageSquare, RefreshCw, RotateCcw,
@@ -33,6 +33,19 @@ import { ManualWakeModal } from './ManualWakeModal';
 type Filter = 'all' | 'active' | 'persisted' | 'issues';
 
 const PLATFORM_SESSION_EXCLUDED_IDS = new Set(['chat']);
+const DESKTOP_MEDIA = '(min-width: 1024px)';
+
+function useIsDesktop(): boolean {
+  const [desktop, setDesktop] = useState(() => (typeof window !== 'undefined' ? window.matchMedia(DESKTOP_MEDIA).matches : true));
+  useEffect(() => {
+    const media = window.matchMedia(DESKTOP_MEDIA);
+    const sync = () => setDesktop(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
+  return desktop;
+}
 
 const providerIcon = (session: SessionView) => (
   session.provider === 'edictum' ? <Sparkles className="h-3 w-3" /> : <Boxes className="h-3 w-3" />
@@ -61,6 +74,7 @@ function SessionTitle({ session }: { session: SessionView }) {
 }
 
 export function InstancesPanel() {
+  const isDesktop = useIsDesktop();
   const confirm = useConfirm('instances');
   const [params] = useSearchParams();
   const groupAdapter = params.get('groupAdapter') ?? '';
@@ -89,21 +103,32 @@ export function InstancesPanel() {
 
   const metrics = useSessionMetrics(true);
   const views = useMemo(() => sessions.map(normalizeSession), [sessions]);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const fetchSessions = useCallback(async () => {
+  const fetchSessions = useCallback(async (): Promise<{ ok: true } | { ok: false; error: string }> => {
     try {
       const result = await sessionApi.listRuntime(sessionRunning);
       const next = (result.sessions || []).filter((session) => !PLATFORM_SESSION_EXCLUDED_IDS.has(session.platform_id));
+      if (!mountedRef.current) return { ok: false, error: '页面已关闭' };
       setSessions(next);
       setLoadError('');
       const available = new Set(next.map(runtimeKey));
       setSelected((current) => new Set(Array.from(current).filter((key) => available.has(key))));
       setInspectorKey((current) => (current && available.has(current) ? current : null));
+      return { ok: true };
     } catch (error) {
-      setSessions([]);
-      setLoadError(errorMessage(error));
+      const message = errorMessage(error);
+      if (mountedRef.current) {
+        setSessions([]);
+        setLoadError(message);
+      }
+      return { ok: false, error: message };
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [sessionRunning]);
 
@@ -166,11 +191,18 @@ export function InstancesPanel() {
   const totalTokens = knownTotals.length > 0 ? knownTotals.reduce((sum, value) => sum + value, 0) : null;
 
   const refresh = () => {
+    if (refreshing) return;
     setRefreshing(true);
-    void fetchSessions().then(() => {
-      setRefreshing(false);
-      setLastRefresh(new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
-      toast.success('会话实例已刷新', '运行时快照与消息计数已同步');
+    void fetchSessions().then((result) => {
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        setLastRefresh(new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
+        toast.success('会话实例已刷新', '运行时快照与消息计数已同步');
+      } else {
+        toast.error('刷新会话实例失败', result.error);
+      }
+    }).finally(() => {
+      if (mountedRef.current) setRefreshing(false);
     });
   };
 
@@ -264,6 +296,10 @@ export function InstancesPanel() {
 
   const hasFilter = query.trim().length > 0 || filter !== 'all';
   const coverage = metrics.sources.length > 0 || metrics.warnings.length > 0;
+  const visibleSelectedCount = useMemo(
+    () => visible.filter((session) => selected.has(session.key)).length,
+    [visible, selected],
+  );
 
   return (
     <div className="space-y-5 pb-6">
@@ -352,8 +388,8 @@ export function InstancesPanel() {
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <Button size="sm" variant="ghost" disabled={deleting || groupFilter} onClick={() => void requestBulk('empty')} className="text-red hover:text-red">删除无消息</Button>
             <Button size="sm" variant="ghost" disabled={deleting || groupFilter} onClick={() => void requestBulk('single')} className="text-red hover:text-red">删除仅 1 条</Button>
-            <Button size="sm" variant="danger" disabled={deleting || selected.size === 0} onClick={() => void requestBulk('selected')}>
-              删除所选{selected.size > 0 ? ` (${selected.size})` : ''}
+            <Button size="sm" variant="danger" disabled={deleting || visibleSelectedCount === 0} onClick={() => void requestBulk('selected')}>
+              删除所选{visibleSelectedCount > 0 ? ` (${visibleSelectedCount})` : ''}
             </Button>
           </div>
         </div>
@@ -390,161 +426,162 @@ export function InstancesPanel() {
           />
         ) : (
           <>
-            {/* 桌面表格 */}
-            <div className="scroll hidden max-h-[calc(100vh-350px)] overflow-auto lg:block">
-              <table className="w-full min-w-[980px] text-sm">
-                <thead className="sticky top-0 z-[2] bg-[var(--glass-bg-strong)] backdrop-blur-xl">
-                  <tr className="whitespace-nowrap border-b border-line text-left text-[10.5px] uppercase tracking-wider text-fg-4">
-                    <th className="w-10 px-3 py-2.5">
-                      <input type="checkbox" aria-label="选择全部会话实例" checked={allSelected} onChange={(event) => toggleAll(event.target.checked)} className="h-3.5 w-3.5 accent-[rgb(var(--rgb-green))]" />
-                    </th>
-                    <th className="px-2 py-2.5 font-medium">会话</th>
-                    <th className="px-2 py-2.5 font-medium">Agent</th>
-                    <th className="px-2 py-2.5 font-medium">状态</th>
-                    <th className="px-2 py-2.5 font-medium">配置</th>
-                    <th className="px-2 py-2.5 font-medium">插件</th>
-                    <th className="px-2 py-2.5 text-right font-medium">消息</th>
-                    <th className="px-2 py-2.5 font-medium">最近使用</th>
-                    <th className="px-2 py-2.5 font-medium">Token (14日)</th>
-                    <th className="px-3 py-2.5 text-right font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visible.map((session) => {
-                    const config = configState(session);
-                    const plugins = pluginState(session);
-                    const usage = usageFor(metrics, session);
-                    const canRetry = canRetryRuntime(session, sessionRunning);
-                    return (
-                      <tr
-                        key={session.key}
-                        tabIndex={0}
-                        onClick={() => setInspectorKey(session.key)}
-                        onKeyDown={(event) => { if (event.key === 'Enter') setInspectorKey(session.key); }}
-                        className="cursor-pointer whitespace-nowrap border-b border-line transition-colors last:border-0 hover:bg-glass-hover focus-visible:bg-glass-hover"
-                      >
-                        <td className="px-3 py-2.5" onClick={(event) => event.stopPropagation()}>
-                          <input
-                            type="checkbox"
-                            aria-label={`选择会话实例 ${session.sessionId}`}
-                            checked={selected.has(session.key)}
-                            onChange={(event) => toggleSelected(session.key, event.target.checked)}
-                            className="h-3.5 w-3.5 accent-[rgb(var(--rgb-green))]"
-                          />
-                        </td>
-                        <td className="px-2 py-2.5">
-                          <div className="flex items-center gap-2">
-                            <span className={cn('grid h-7 w-7 flex-none place-items-center rounded-lg', session.active ? 'bg-[rgb(var(--rgb-green)/0.14)] text-green' : 'bg-glass-hover text-fg-3')}>
-                              <Boxes className="h-3.5 w-3.5" />
-                            </span>
-                            <div className="min-w-0 max-w-[360px]" title={session.sessionId}>
-                              <SessionTitle session={session} />
-                              <div className="truncate font-mono text-[10.5px] text-fg-4">{session.platformId}</div>
+            {isDesktop ? (
+              <div className="scroll max-h-[calc(100vh-350px)] overflow-auto">
+                <table className="w-full min-w-[980px] text-sm">
+                  <thead className="sticky top-0 z-[2] bg-[var(--glass-bg-strong)] backdrop-blur-xl">
+                    <tr className="whitespace-nowrap border-b border-line text-left text-[10.5px] uppercase tracking-wider text-fg-4">
+                      <th className="w-10 px-3 py-2.5">
+                        <input type="checkbox" aria-label="选择全部会话实例" checked={allSelected} onChange={(event) => toggleAll(event.target.checked)} className="h-3.5 w-3.5 accent-[rgb(var(--rgb-green))]" />
+                      </th>
+                      <th className="px-2 py-2.5 font-medium">会话</th>
+                      <th className="px-2 py-2.5 font-medium">Agent</th>
+                      <th className="px-2 py-2.5 font-medium">状态</th>
+                      <th className="px-2 py-2.5 font-medium">配置</th>
+                      <th className="px-2 py-2.5 font-medium">插件</th>
+                      <th className="px-2 py-2.5 text-right font-medium">消息</th>
+                      <th className="px-2 py-2.5 font-medium">最近使用</th>
+                      <th className="px-2 py-2.5 font-medium">Token (14日)</th>
+                      <th className="px-3 py-2.5 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visible.map((session) => {
+                      const config = configState(session);
+                      const plugins = pluginState(session);
+                      const usage = usageFor(metrics, session);
+                      const canRetry = canRetryRuntime(session, sessionRunning);
+                      return (
+                        <tr
+                          key={session.key}
+                          tabIndex={0}
+                          onClick={() => setInspectorKey(session.key)}
+                          onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') setInspectorKey(session.key); }}
+                          className="cursor-pointer whitespace-nowrap border-b border-line transition-colors last:border-0 hover:bg-glass-hover focus-visible:bg-glass-hover"
+                        >
+                          <td className="px-3 py-2.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              aria-label={`选择会话实例 ${session.sessionId}`}
+                              checked={selected.has(session.key)}
+                              onChange={(event) => toggleSelected(session.key, event.target.checked)}
+                              className="h-3.5 w-3.5 accent-[rgb(var(--rgb-green))]"
+                            />
+                          </td>
+                          <td className="px-2 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <span className={cn('grid h-7 w-7 flex-none place-items-center rounded-lg', session.active ? 'bg-[rgb(var(--rgb-green)/0.14)] text-green' : 'bg-glass-hover text-fg-3')}>
+                                <Boxes className="h-3.5 w-3.5" />
+                              </span>
+                              <div className="min-w-0 max-w-[360px]" title={session.sessionId}>
+                                <SessionTitle session={session} />
+                                <div className="truncate font-mono text-[10.5px] text-fg-4">{session.platformId}</div>
+                              </div>
                             </div>
-                          </div>
-                        </td>
-                        <td className="px-2 py-2.5">
-                          <div className="flex items-center gap-1.5">
-                            <span className={cn('flex items-center gap-1', session.provider === 'edictum' ? 'text-teal' : 'text-accent')}>{providerIcon(session)}</span>
-                            <div className="min-w-0">
-                              <div className="max-w-[150px] truncate text-[12px] text-fg-2">{session.sessionType}</div>
-                              <div className="text-[10px] text-fg-4">{session.provider === 'edictum' ? 'Edictum' : '会话类'}</div>
+                          </td>
+                          <td className="px-2 py-2.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className={cn('flex items-center gap-1', session.provider === 'edictum' ? 'text-teal' : 'text-accent')}>{providerIcon(session)}</span>
+                              <div className="min-w-0">
+                                <div className="max-w-[150px] truncate text-[12px] text-fg-2">{session.sessionType}</div>
+                                <div className="text-[10px] text-fg-4">{session.provider === 'edictum' ? 'Edictum' : '会话类'}</div>
+                              </div>
                             </div>
-                          </div>
-                        </td>
-                        <td className="px-2 py-2.5">
-                          <Badge tone={session.active ? 'green' : 'neutral'} dot live={session.active}>{session.active ? '活跃' : '已持久化'}</Badge>
-                        </td>
-                        <td className="px-2 py-2.5">
-                          {config ? <span title={config.title}><Badge tone={config.tone}>{config.label}</Badge></span> : <span className="text-xs text-fg-4">—</span>}
-                        </td>
-                        <td className="px-2 py-2.5">
-                          {plugins.tone === 'neutral'
-                            ? <span className="text-xs text-fg-4">{plugins.label}</span>
-                            : <span title={plugins.title}><Badge tone={plugins.tone}>{plugins.label}</Badge></span>}
-                        </td>
-                        <td className="num px-2 py-2.5 text-right font-mono text-xs text-fg-2">{session.messageCount.toLocaleString()}</td>
-                        <td className="px-2 py-2.5">
-                          <div className="text-[12px] text-fg-2">{relativeTime(session.lastUsedAt)}</div>
-                          <div className="num font-mono text-[10px] text-fg-4">{formatDateTime(session.lastUsedAt)}</div>
-                        </td>
-                        <td className="px-2 py-2.5"><TokenCell usage={usage} session={session} /></td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()}>
-                            <IconButton label={`知识库 ${session.sessionId}`} title="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
-                            <IconButton label={`会话插件参数 ${session.sessionId}`} title="会话插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
-                            {canRetry && (
-                              <IconButton label={`重试会话插件 ${session.sessionId}`} title="重试会话插件" size="sm" disabled={retryingKey !== null} onClick={() => void retryRuntime(session)}>
-                                <RotateCcw className={cn('h-3.5 w-3.5', retryingKey === session.key && 'animate-spin-slow')} />
-                              </IconButton>
-                            )}
-                            <IconButton label={`删除会话实例 ${session.sessionId}`} title="删除会话实例" size="sm" disabled={deleting} onClick={() => void requestDelete(session)} className="text-red hover:text-red"><Trash2 className="h-3.5 w-3.5" /></IconButton>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {/* 窄屏卡片 */}
-            <div className="space-y-2 p-3 lg:hidden">
-              {visible.map((session) => {
-                const config = configState(session);
-                const plugins = pluginState(session);
-                const usage = usageFor(metrics, session);
-                const canRetry = canRetryRuntime(session, sessionRunning);
-                return (
-                  <div
-                    key={session.key}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setInspectorKey(session.key)}
-                    onKeyDown={(event) => { if (event.key === 'Enter') setInspectorKey(session.key); }}
-                    className="rounded-xl border border-line bg-glass p-3 transition-colors hover:bg-glass-hover"
-                  >
-                    <div className="flex items-start gap-2">
-                      <input
-                        type="checkbox"
-                        aria-label={`选择会话实例 ${session.sessionId}`}
-                        checked={selected.has(session.key)}
-                        onClick={(event) => event.stopPropagation()}
-                        onChange={(event) => toggleSelected(session.key, event.target.checked)}
-                        className="mt-1 h-3.5 w-3.5 flex-none accent-[rgb(var(--rgb-green))]"
-                      />
-                      <div className="min-w-0 flex-1" title={session.sessionId}>
-                        <SessionTitle session={session} />
-                        <div className="mt-0.5 text-[10.5px] text-fg-4">{session.platformId} · {session.sessionType} · {session.provider === 'edictum' ? 'Edictum' : '会话类'}</div>
+                          </td>
+                          <td className="px-2 py-2.5">
+                            <Badge tone={session.active ? 'green' : 'neutral'} dot live={session.active}>{session.active ? '活跃' : '已持久化'}</Badge>
+                          </td>
+                          <td className="px-2 py-2.5">
+                            {config ? <span title={config.title}><Badge tone={config.tone}>{config.label}</Badge></span> : <span className="text-xs text-fg-4">—</span>}
+                          </td>
+                          <td className="px-2 py-2.5">
+                            {plugins.tone === 'neutral'
+                              ? <span className="text-xs text-fg-4">{plugins.label}</span>
+                              : <span title={plugins.title}><Badge tone={plugins.tone}>{plugins.label}</Badge></span>}
+                          </td>
+                          <td className="num px-2 py-2.5 text-right font-mono text-xs text-fg-2">{session.messageCount.toLocaleString()}</td>
+                          <td className="px-2 py-2.5">
+                            <div className="text-[12px] text-fg-2">{relativeTime(session.lastUsedAt)}</div>
+                            <div className="num font-mono text-[10px] text-fg-4">{formatDateTime(session.lastUsedAt)}</div>
+                          </td>
+                          <td className="px-2 py-2.5"><TokenCell usage={usage} session={session} /></td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex items-center justify-end gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+                              <IconButton label={`知识库 ${session.sessionId}`} title="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
+                              <IconButton label={`会话插件参数 ${session.sessionId}`} title="会话插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
+                              {canRetry && (
+                                <IconButton label={`重试会话插件 ${session.sessionId}`} title="重试会话插件" size="sm" disabled={retryingKey !== null} onClick={() => void retryRuntime(session)}>
+                                  <RotateCcw className={cn('h-3.5 w-3.5', retryingKey === session.key && 'animate-spin-slow')} />
+                                </IconButton>
+                              )}
+                              <IconButton label={`删除会话实例 ${session.sessionId}`} title="删除会话实例" size="sm" disabled={deleting} onClick={() => void requestDelete(session)} className="text-red hover:text-red"><Trash2 className="h-3.5 w-3.5" /></IconButton>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="space-y-2 p-3">
+                {visible.map((session) => {
+                  const config = configState(session);
+                  const plugins = pluginState(session);
+                  const usage = usageFor(metrics, session);
+                  const canRetry = canRetryRuntime(session, sessionRunning);
+                  return (
+                    <div
+                      key={session.key}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setInspectorKey(session.key)}
+                      onKeyDown={(event) => { if (event.target === event.currentTarget && event.key === 'Enter') setInspectorKey(session.key); }}
+                      className="rounded-xl border border-line bg-glass p-3 transition-colors hover:bg-glass-hover"
+                    >
+                      <div className="flex items-start gap-2">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择会话实例 ${session.sessionId}`}
+                          checked={selected.has(session.key)}
+                          onClick={(event) => event.stopPropagation()}
+                          onKeyDown={(event) => event.stopPropagation()}
+                          onChange={(event) => toggleSelected(session.key, event.target.checked)}
+                          className="mt-1 h-3.5 w-3.5 flex-none accent-[rgb(var(--rgb-green))]"
+                        />
+                        <div className="min-w-0 flex-1" title={session.sessionId}>
+                          <SessionTitle session={session} />
+                          <div className="mt-0.5 text-[10.5px] text-fg-4">{session.platformId} · {session.sessionType} · {session.provider === 'edictum' ? 'Edictum' : '会话类'}</div>
+                        </div>
+                        <Badge tone={session.active ? 'green' : 'neutral'} dot live={session.active}>{session.active ? '活跃' : '持久化'}</Badge>
                       </div>
-                      <Badge tone={session.active ? 'green' : 'neutral'} dot live={session.active}>{session.active ? '活跃' : '持久化'}</Badge>
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {config && <span title={config.title}><Badge tone={config.tone}>{config.label}</Badge></span>}
-                      {plugins.tone !== 'neutral' && <span title={plugins.title}><Badge tone={plugins.tone}>{plugins.label}</Badge></span>}
-                      <Badge><MessageSquare className="h-3 w-3" />{session.messageCount} 条</Badge>
-                      <Badge><Clock className="h-3 w-3" />{relativeTime(session.lastUsedAt)}</Badge>
-                    </div>
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <div className="tint-green flex min-w-0 flex-1 items-center gap-2">
-                        {usage.trend.length > 1 && <Sparkline data={usage.trend} className="h-6 w-20" fill={false} />}
-                        <span className="num font-mono text-[10px] text-fg-4">{usage.total !== null ? `${formatCompact(usage.total)} tok` : '暂无 token'}</span>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {config && <span title={config.title}><Badge tone={config.tone}>{config.label}</Badge></span>}
+                        {plugins.tone !== 'neutral' && <span title={plugins.title}><Badge tone={plugins.tone}>{plugins.label}</Badge></span>}
+                        <Badge><MessageSquare className="h-3 w-3" />{session.messageCount} 条</Badge>
+                        <Badge><Clock className="h-3 w-3" />{relativeTime(session.lastUsedAt)}</Badge>
                       </div>
-                      <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
-                        <IconButton label="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
-                        <IconButton label="插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
-                        {canRetry && <IconButton label="重试同步" size="sm" disabled={retryingKey !== null} onClick={() => void retryRuntime(session)}><RotateCcw className={cn('h-3.5 w-3.5', retryingKey === session.key && 'animate-spin-slow')} /></IconButton>}
-                        <IconButton label="删除" size="sm" onClick={() => void requestDelete(session)} className="text-red hover:text-red"><Trash2 className="h-3.5 w-3.5" /></IconButton>
-                        <ChevronRight className="h-4 w-4 text-fg-4" />
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <div className="tint-green flex min-w-0 flex-1 items-center gap-2">
+                          {usage.trend.length > 1 && <Sparkline data={usage.trend} className="h-6 w-20" fill={false} />}
+                          <span className="num font-mono text-[10px] text-fg-4">{usage.total !== null ? `${formatCompact(usage.total)} tok` : '暂无 token'}</span>
+                        </div>
+                        <div className="flex items-center gap-0.5" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+                          <IconButton label="知识库" size="sm" onClick={() => setRagSession(session)}><BookOpen className="h-3.5 w-3.5" /></IconButton>
+                          <IconButton label="插件参数" size="sm" onClick={() => setPluginSession(session)}><Settings2 className="h-3.5 w-3.5" /></IconButton>
+                          {canRetry && <IconButton label="重试同步" size="sm" disabled={retryingKey !== null} onClick={() => void retryRuntime(session)}><RotateCcw className={cn('h-3.5 w-3.5', retryingKey === session.key && 'animate-spin-slow')} /></IconButton>}
+                          <IconButton label="删除" size="sm" onClick={() => void requestDelete(session)} className="text-red hover:text-red"><Trash2 className="h-3.5 w-3.5" /></IconButton>
+                          <ChevronRight className="h-4 w-4 text-fg-4" />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2 text-[10.5px] text-fg-4">
-              <span>共 {visible.length} 个实例 · 已选 {selected.size} 个</span>
+              <span>共 {visible.length} 个实例 · 已选 {visibleSelectedCount} 个{selected.size > visibleSelectedCount ? `（另有 ${selected.size - visibleSelectedCount} 个未在当前筛选显示）` : ''}</span>
               <span>{sessionRunning ? '热管理: 创建、删除与重试均直接作用于运行时' : '冷管理: 操作写入持久化配置, 后端启动后生效'}</span>
             </div>
           </>

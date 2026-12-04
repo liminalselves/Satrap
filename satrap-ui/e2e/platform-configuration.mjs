@@ -527,6 +527,7 @@ async function platform_policy(runtime) {
     assert.deepEqual(writes.at(-1).settings.wake_time_rules, [{ start: '23:00', end: '07:00', settings: { wake_talk_value: 0 } }]);
 
     // ── 批次8 (B10): 平台页请求阶段诊断 (普通事件与手动请求共用) ──
+    await page.getByRole('tab', { name: '请求诊断', exact: true }).click();
     const diagnostics = page.getByTestId('request-diagnostics-panel');
     await diagnostics.waitFor();
     const manualRow = diagnostics.getByTestId('diagnostics-row').filter({ hasText: 'manual-1' });
@@ -606,6 +607,7 @@ async function platform_policy(runtime) {
     await page.setViewportSize({ width: 1280, height: 900 });
 
     // ── 批次8 (B9): 数据路由下的统一离开拦截 ──
+    await page.getByRole('tab', { name: /^适配器/ }).click();
     await legacyRow.getByTitle('编辑', { exact: true }).click();
     const platformWakeWords = dialog.getByRole('textbox', { name: '唤醒词（留空不启用词语触发）' });
     await platformWakeWords.fill('后退草稿');
@@ -651,9 +653,11 @@ async function platform_policy(runtime) {
     assert.equal(await page.getByRole('link', { name: 'Agent 配置' }).count(), 0);
     await page.goto(`${origin}/platforms`);
     await page.getByRole('link', { name: 'Agent 配置' }).waitFor();
+    await page.getByRole('tab', { name: '请求诊断', exact: true }).click();
     await page.getByRole('heading', { name: '请求阶段诊断' }).waitFor();
 
     // 全触发由用户明确选择, 平台/群/时段选项中文展示且保存后往返一致
+    await page.getByRole('tab', { name: /^适配器/ }).click();
     await legacyRow.getByTitle('编辑', { exact: true }).click();
     await dialog.getByLabel('自动参与模式', { exact: true }).selectOption('all');
     await dialog.getByText(/无需 @ 或唤醒词/).waitFor();

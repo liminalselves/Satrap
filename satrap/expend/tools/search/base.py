@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 import traceback
-from typing import Any, TypedDict
+from typing import Any
 import math
 import json
 
@@ -22,14 +22,8 @@ from .extraction import ExtractedPage, HtmlNode, html_page
 from .snapshots import SNAPSHOTS
 
 from satrap.core.log import logger
-
-
-class SearchResult(TypedDict):
-    """保留搜索工具原有的成功结果字段"""
-
-    title: str
-    url: str
-    snippet: str
+from satrap.core.type.search import SearchResult
+from satrap.core.utils.TCBuilder import ToolFailureText
 
 
 def _failure(url: str, error: Exception) -> str:
@@ -64,7 +58,7 @@ def _failure(url: str, error: Exception) -> str:
         result["status_code"] = failure.status
     if failure.retry_after is not None:
         result["retry_after"] = math.ceil(failure.retry_after)
-    return json.dumps(result, ensure_ascii=False)
+    return ToolFailureText(json.dumps(result, ensure_ascii=False), result)
 
 
 class _WebCore(_ToolBase):

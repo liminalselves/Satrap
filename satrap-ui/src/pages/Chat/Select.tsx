@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isTriggerClippedByScrollParent, registerEscapeLayer } from '@/utils/overlayStack';
 
 export interface SelectOption {
   value: string;
@@ -83,7 +84,14 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
 
   useEffect(() => {
     if (!open) return;
-    const onScroll = () => updatePosition();
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && listRef.current?.contains(event.target)) return;
+      if (triggerRef.current && isTriggerClippedByScrollParent(triggerRef.current)) {
+        close();
+        return;
+      }
+      updatePosition();
+    };
     const onResize = () => updatePosition();
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
@@ -91,7 +99,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [open, updatePosition]);
+  }, [open, updatePosition, close]);
 
   useEffect(() => {
     if (!open) return;
@@ -101,14 +109,14 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
       if (listRef.current?.contains(target)) return;
       close();
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
+    const unregisterEscape = registerEscapeLayer(() => {
+      close();
+      triggerRef.current?.focus();
+    });
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
     return () => {
+      unregisterEscape();
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
     };
   }, [open, close]);
 
@@ -129,7 +137,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
       }}
       className="surface surface-strong z-[150] !rounded-xl p-1 !shadow-[var(--shadow-3)] animate-pop"
     >
-      <div className="scroll max-h-60 space-y-0.5">
+      <div className="scroll fade-edges fade-edges-sm max-h-60 space-y-0.5 py-1">
         {options.length === 0 ? (
           <div className="px-3 py-2 text-center text-sm text-fg-4">暂无选项</div>
         ) : (
@@ -139,6 +147,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
               <button
                 key={option.value}
                 type="button"
+                title={option.label}
                 onClick={() => handleSelect(option.value)}
                 className={cn(
                   'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors duration-100',
@@ -163,6 +172,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        title={selected ? selected.label : placeholder}
         onClick={() => setOpen((current) => !current)}
         className={cn(
           'field flex w-full items-center justify-between gap-2 pr-9',

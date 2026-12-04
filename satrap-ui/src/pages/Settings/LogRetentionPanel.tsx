@@ -44,8 +44,8 @@ export function LogRetentionPanel({ i, active, onDirty, register }: Props) {
     dirtyRef.current = false;
   }, []);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    if (busyRef.current || !active) return true;
+  const load = useCallback(async (signal?: AbortSignal, force = false) => {
+    if (busyRef.current || (!force && !active)) return true;
     const id = ++requestId.current;
     setLoading(true);
     try {
@@ -72,14 +72,17 @@ export function LogRetentionPanel({ i, active, onDirty, register }: Props) {
 
   // 滚动经过分节会反复激活; 刚读取过就不立即重读, 由轮询按间隔刷新
   const loadedAt = useRef(0);
+  const invalidateRequest = useCallback(() => {
+    requestId.current += 1;
+  }, []);
   useEffect(() => {
     if (!active) { setLoading(false); return; }
     const poll = startVisiblePoll(async (signal) => {
       if (!await load(signal)) throw new Error('日志状态读取失败');
       loadedAt.current = Date.now();
     }, { interval: 10000, immediate: Date.now() - loadedAt.current > ACTIVATION_REFRESH_MS });
-    return () => { requestId.current++; poll.stop(); };
-  }, [active, load]);
+    return () => { invalidateRequest(); poll.stop(); };
+  }, [active, load, invalidateRequest]);
 
   useEffect(() => () => { requestId.current++; }, []);
 
@@ -144,9 +147,9 @@ export function LogRetentionPanel({ i, active, onDirty, register }: Props) {
       <SectionCard id="logs" i={i} tint="orange" icon={<ScrollText className="h-4 w-4" />}
         title="日志保留" description="按日期保留文件日志, 启动时检查并每小时清理一次。实时日志展示不受影响"
         actions={<>
-          <Badge tone="green" dot live>每 10 秒自动刷新</Badge>
+          <Badge tone={active ? 'green' : 'neutral'} dot live={active}>{active ? '每 10 秒自动刷新' : '离开视图已暂停'}</Badge>
           <Button variant="ghost" size="sm" icon={<RefreshCw className={cn('h-4 w-4', loading && 'animate-spin-slow')} />}
-            onClick={() => void load()} disabled={busy}>刷新日志状态</Button>
+            onClick={() => void load(undefined, true)} disabled={busy}>刷新日志状态</Button>
         </>}>
 
         {loading && !snapshot ? (

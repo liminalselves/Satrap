@@ -277,3 +277,32 @@ async def test_dns_deadline_discards_late_results(monkeypatch, redirect):
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.to_thread(worker.close)
+
+
+@pytest.mark.asyncio
+async def test_hot_reload_updates_spec_without_uninstalling_plugin():
+    """reload_mode=hot 且仅配置变化时原地更新应用规格, 不卸载重装插件"""
+    from satrap.core.type.plugin.spec import PluginSpec
+    from satrap.edictum.plugin.runtime import PluginRuntimeState, preview_plugin_reconciliation, reconcile_plugin_states_async
+
+    events: list[str] = []
+    initial = PluginSpec(name="chat_quota", enabled=True, config={"limit": 10}, path="/p", version="1.0", reload_mode="hot")
+    updated = PluginSpec(name="chat_quota", enabled=True, config={"limit": 20}, path="/p", version="1.0", reload_mode="hot")
+    states = [PluginRuntimeState(applied_spec=initial, desired_spec=initial, handle=object(), status="loaded")]
+
+    preview = preview_plugin_reconciliation(states, [updated])
+    assert preview[0]["action"] == "hot_reload"
+
+    async def installer(path, cfg):
+        events.append("install")
+        return object()
+
+    async def uninstaller(name):
+        events.append("uninstall")
+        return True
+
+    report = await reconcile_plugin_states_async(states, [updated], installer, uninstaller)
+    assert report["ok"] is True
+    assert events == []
+    assert states[0].applied_spec == updated
+    assert report["plugins"][0]["action"] == "hot_reload"

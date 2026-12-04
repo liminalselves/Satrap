@@ -1122,13 +1122,16 @@ class DisplayRecorder:
             conn.execute("DELETE FROM conversation_meta WHERE conversation_id = ?", (self.conversation_id,))
             conn.commit()
 
-    def copy_turns_to(self, target: DisplayRecorder, up_to_index: int) -> int:
+    def copy_turns_to(
+        self, target: DisplayRecorder, up_to_index: int, *, turn_copies: dict[tuple[int, int], int] | None = None,
+    ) -> int:
         """
         把 turn_index < up_to_index 的轮次复制到 target recorder, 返回复制条数
 
         参数:
         - target: 目标
         - up_to_index: upto索引
+        - turn_copies: 可选的源轮次和选中版本到新轮次的映射, 供复制补充输入
 
         返回:
         - int: 复制条数
@@ -1176,6 +1179,8 @@ class DisplayRecorder:
                     ),
                 )
                 new_turn_id = int(cur.lastrowid or 0)
+                if turn_copies is not None:
+                    turn_copies[(int(row[0]), int(row[9] or 0))] = new_turn_id
                 tconn.execute(
                     "INSERT INTO display_turn_variants"
                     " (turn_id, variant_index, thinking, answer, segments, context_messages, context_stats, created_at, output_files, response_metadata)"

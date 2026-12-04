@@ -2,7 +2,7 @@ import { forwardRef, useEffect, useRef, useState, useCallback, useLayoutEffect, 
 import { createPortal } from 'react-dom';
 import { ChevronDown, Check } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { useGlassReflect } from '@/hooks/useGlassReflect';
+import { isTriggerClippedByScrollParent, registerEscapeLayer } from '@/utils/overlayStack';
 
 export interface SelectOption {
   value: string;
@@ -40,13 +40,6 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
     const rootRef = useRef<HTMLDivElement | null>(null);
     const triggerRef = useRef<HTMLButtonElement | null>(null);
     const listElementRef = useRef<HTMLDivElement | null>(null);
-    const listReflectRef = useGlassReflect<HTMLDivElement>({
-      reflectRange: 100,
-    });
-    const setListRef = useCallback((element: HTMLDivElement | null) => {
-      listElementRef.current = element;
-      listReflectRef(element);
-    }, [listReflectRef]);
 
     // 合并根 ref
     const setRootRef = useCallback((el: HTMLDivElement | null) => {
@@ -83,18 +76,26 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
       if (open) updatePos();
     }, [open, updatePos]);
 
-    // 滚动 / 缩放时重定位
+    // 滚动 / 缩放时重定位; 触发器滑出滚动祖先或视口时自动收起
     useEffect(() => {
       if (!open) return;
-      window.addEventListener('scroll', updatePos, true);
+      const onScroll = (event: Event) => {
+        if (event.target instanceof Node && listElementRef.current?.contains(event.target)) return;
+        if (triggerRef.current && isTriggerClippedByScrollParent(triggerRef.current)) {
+          close();
+          return;
+        }
+        updatePos();
+      };
+      window.addEventListener('scroll', onScroll, true);
       window.addEventListener('resize', updatePos);
       return () => {
-        window.removeEventListener('scroll', updatePos, true);
+        window.removeEventListener('scroll', onScroll, true);
         window.removeEventListener('resize', updatePos);
       };
-    }, [open, updatePos]);
+    }, [open, updatePos, close]);
 
-    // 点击外部 / Escape 关闭
+    // 点击外部 / Escape 关闭 (经全局 Escape 栈处理, 不串关外层弹窗)
     useEffect(() => {
       if (!open) return;
       const onDocClick = (e: MouseEvent) => {
@@ -103,14 +104,14 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
         if (listElementRef.current?.contains(target)) return;
         close();
       };
-      const onEsc = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') close();
-      };
+      const unregisterEscape = registerEscapeLayer(() => {
+        close();
+        triggerRef.current?.focus();
+      });
       document.addEventListener('mousedown', onDocClick);
-      document.addEventListener('keydown', onEsc);
       return () => {
+        unregisterEscape();
         document.removeEventListener('mousedown', onDocClick);
-        document.removeEventListener('keydown', onEsc);
       };
     }, [open, close]);
 
@@ -124,7 +125,7 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
 
     const dropdown = open && pos ? (
       <div
-        ref={setListRef}
+        ref={listElementRef}
         style={{
           position: 'fixed',
           left: pos.left,
@@ -133,7 +134,7 @@ const Select = forwardRef<HTMLDivElement, SelectProps>(
         }}
         className="surface surface-strong z-[150] !rounded-xl p-1 !shadow-[var(--shadow-3)] animate-pop"
       >
-        <div className="max-h-60 overflow-y-auto custom-scrollbar space-y-0.5">
+        <div className="max-h-60 overflow-y-auto custom-scrollbar fade-edges fade-edges-sm space-y-0.5 py-1">
           {options.length === 0 ? (
             <div className="px-3 py-2 text-sm text-text-tertiary text-center">暂无选项</div>
           ) : (

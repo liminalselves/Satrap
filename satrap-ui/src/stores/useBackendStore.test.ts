@@ -11,7 +11,7 @@ vi.mock('@/api/control', () => ({ controlApi: { status: vi.fn(), start: vi.fn(),
 
 beforeEach(() => {
   vi.resetAllMocks();
-  useBackendStore.setState({ health: null, healthAvailable: false, controlStatus: null,
+  useBackendStore.setState({ health: null, healthAvailable: false, controlStatus: null, controlStatusAt: null,
     isRunning: false, runState: 'unknown', operation: null, loading: false, lastError: null });
 });
 afterEach(() => vi.useRealTimers());

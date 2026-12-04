@@ -296,22 +296,16 @@
     z-index: -1;
     overflow: hidden;
     pointer-events: none;
+    contain: strict;
   }
 
-  /* 流体球体 - 更平滑的动画 */
+  /* 流体球体 - 依赖径向渐变自身衰减至透明, 不叠加 blur(80px) 重采样 */
   .fluid-blob {
     position: absolute;
     border-radius: 50%;
-    filter: blur(80px);
     opacity: 0.6;
-    animation: fluidMove 30s ease-in-out infinite;
-  }
-
-  .fluid-blob-1,
-  .fluid-blob-2,
-  .fluid-blob-3,
-  .fluid-blob-4 {
     will-change: transform;
+    animation: fluidMove 30s ease-in-out infinite;
   }
 
   .background-animation-paused .fluid-blob {
@@ -319,8 +313,7 @@
   }
 
   [data-theme="light"] .fluid-blob {
-    filter: blur(80px) saturate(120%);
-    opacity: 0.7;
+    opacity: 0.72;
   }
 
   .fluid-blob-1 {
@@ -481,7 +474,7 @@
     left: 0;
     width: 100%;
     height: 100%;
-    background: radial-gradient(circle var(--reflect-size, 150px) at var(--mouse-x, -1000px) var(--mouse-y, -1000px), var(--reflect-color) 0%, transparent 100%);
+    background: radial-gradient(circle var(--reflect-size, 150px) at var(--mx, var(--mouse-x, -1000px)) var(--my, var(--mouse-y, -1000px)), var(--reflect-color) 0%, transparent 100%);
     opacity: 0;
     transition: opacity 200ms ease;
     pointer-events: none;
@@ -501,10 +494,12 @@
   }
 
   /* 附近状态: 淡反光和轻微阴影 */
+  .glass-card[data-near='1']::after,
   .glass-card.glass-nearby::after {
     opacity: 0.5;
   }
 
+  .glass-card[data-near='1'],
   .glass-card.glass-nearby {
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
     transform: translateY(-1px);
@@ -514,6 +509,7 @@
   .glass-card.glass-card-static,
   .glass-card.glass-card-static:hover,
   .glass-card.glass-card-static.glass-hovering,
+  .glass-card.glass-card-static[data-near='1'],
   .glass-card.glass-card-static.glass-nearby {
     background: var(--glass-bg);
     box-shadow: var(--shadow-glass);

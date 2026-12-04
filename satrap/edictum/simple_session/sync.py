@@ -7,7 +7,8 @@
 
 from __future__ import annotations
 from contextlib import nullcontext
-from satrap.core.type import RequestContextBlock
+from satrap.core.type.model import RequestContextBlock
+
 from satrap.core.utils.context.request import freeze_request_blocks
 import threading
 from typing import Any, Callable, Iterable
@@ -19,7 +20,8 @@ from satrap.core.framework.Base import ModelWorkflowFramework, Session
 from satrap.core.utils.skills import SkillsManager
 from satrap.core.utils.paths import get_db_path
 from satrap.edictum.plugin import Plugin
-from satrap.core.type import CommandAction
+from satrap.core.type.platform import CommandAction
+
 from satrap.core.log import logger
 from .utils import (
     SyncUserInputProvider,
@@ -30,7 +32,7 @@ from .utils import (
     HandlerContext,
     SessionHandler,
 )
-from satrap.edictum.plugin_compatibility import PluginEnvironment
+from satrap.core.type.plugin.compatibility import PluginEnvironment
 from .base import _SessionFeatures
 from . import recovery
 from satrap.edictum.settings import normalize_session_settings
@@ -81,7 +83,7 @@ class SimpleSession(Session, _SessionFeatures):
         - thinking: 默认思考强度, 默认 default 不发送思考参数; run 可逐次覆盖
         - command_history_enabled: 是否记录命令及回复到模型上下文, 默认 False
         - model_params: temperature/top_p/max_tokens 的会话覆盖, 默认 None 继承模型配置
-        - max_iterations: 默认最大工具迭代次数, 默认 10; run 可逐次覆盖
+        - max_iterations: 默认最大工具迭代次数, 默认 10, 0 表示不限轮数; run 可逐次覆盖
         - tools: 初始工具列表, 默认 None 表示不预注册工具
         - content_callback: 内容回调, 用于模型与命令输出, 默认 None 表示不回调
         - db_path: 上下文, 检查点与执行记录数据库路径, 默认使用 get_db_path() 返回的路径
@@ -217,7 +219,7 @@ class SimpleSession(Session, _SessionFeatures):
         - user_input: 用户输入
         - img_urls: 附加图片 URL 列表, 默认 None
         - thinking: 模型思考强度, 默认 None 使用会话配置, 流式和非流式均支持
-        - max_iterations: 最大工具迭代次数, 默认 None 使用会话配置
+        - max_iterations: 最大工具迭代次数, 0 表示不限轮数, 默认 None 使用会话配置
         - video_urls: 视频来源列表, 默认 None
 
         返回:
@@ -249,7 +251,7 @@ class SimpleSession(Session, _SessionFeatures):
         - user_input: 用户输入
         - img_urls: 图片 URL 列表 (多模态)
         - thinking: 模型思考强度, 默认 default 不发送思考参数, 流式和非流式均支持
-        - max_iterations: 最大工具调用迭代次数
+        - max_iterations: 最大工具调用迭代次数, 0 表示不限轮数
         - video_urls: 视频来源列表, 默认 None
 
         处理器语义:
@@ -289,7 +291,11 @@ class SimpleSession(Session, _SessionFeatures):
             self._active_runs += 1
             handlers = self._enabled_handlers()
         try:
+            from satrap.core.telemetry.capture import current_scope
+
             call_id = uuid4().hex
+            model_config = getattr(self, "model_config", "") or getattr(self.llm, "model_config_name", "") or current_scope().model_config
+            model_id = str(getattr(self.llm, "model", "") or "")
             ctx = HandlerContext(
                 config=HandlerConfig(
                     original_input=user_input,
@@ -297,6 +303,8 @@ class SimpleSession(Session, _SessionFeatures):
                     thinking=thinking,
                     max_iterations=max_iterations, video_urls=video_urls,
                     call_id=call_id,
+                    model_config=str(model_config or ""),
+                    model_id=model_id,
                 ),
                 text=user_input,
                 request_blocks=list(freeze_request_blocks(request_blocks)),

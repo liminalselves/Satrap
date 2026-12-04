@@ -1,8 +1,9 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { router } from '@/router';
 import { passwordLogin, requiredApiServices } from '@/api/auth';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { useApiSessionStore } from '@/stores/useApiSessionStore';
+import { setPasswordGateLocked } from '@/utils/overlayStack';
 
 export function PasswordGate() {
   const pathname = useSyncExternalStore((changed) => router.subscribe(() => changed()), () => router.state.location.pathname);
@@ -15,8 +16,15 @@ export function PasswordGate() {
   const currentService = activeServices[0];
   const required = activeServices.filter((url) => sessions[url]?.state === 'password_required');
   const unsettled = Boolean(currentService && (sessions[currentService]?.state === 'checking' || !sessions[currentService]));
+  const locked = required.length > 0 || unsettled;
+
+  useEffect(() => {
+    setPasswordGateLocked(locked);
+    return () => setPasswordGateLocked(false);
+  }, [locked]);
+
   // 当前页面所需服务未完成认证时盖住页面, 其它离线服务不延迟进入
-  if (!required.length && !unsettled) return null;
+  if (!locked) return null;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -31,7 +39,7 @@ export function PasswordGate() {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-bg-base">
+    <div className="fixed inset-0 z-[220] flex items-center justify-center bg-bg-base">
       {required.length > 0 ? (
         <form onSubmit={(e) => void submit(e)} className="glass-card w-full max-w-sm space-y-4 rounded-lg p-6">
           <div>

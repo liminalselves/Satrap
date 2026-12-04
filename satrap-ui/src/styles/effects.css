@@ -18,6 +18,14 @@
   --glass-bg: rgba(255, 255, 255, 0.82);
   --glass-bg-hover: rgba(255, 255, 255, 0.92);
 }
+[data-glass='off'] .chat-float-tile,
+[data-glass='off'] .chat-float-composer {
+  background: rgba(22, 24, 32, 0.94);
+}
+[data-glass='off'][data-theme='light'] .chat-float-tile,
+[data-glass='off'][data-theme='light'] .chat-float-composer {
+  background: rgba(255, 255, 255, 0.94);
+}
 
 /* 静态背景: 用流体球的前两种颜色铺两块柔光, 没有滤镜和动画 */
 [data-ambient='off'] .animated-bg {
@@ -27,8 +35,7 @@
   opacity: 0.55;
 }
 
-/* 移动端即使开启动态背景也减半球体并缩小模糊半径 */
+/* 移动端即使开启动态背景也减半球体以降低合成层内存占用 */
 @media (max-width: 767px) {
   .animated-bg > .fluid-blob:nth-child(n + 5) { display: none; }
-  [data-theme] .animated-bg > .fluid-blob { filter: blur(48px); }
 }

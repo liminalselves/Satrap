@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ImgConfig } from '@/api/types';
 import { FormModal, type FormField } from '@/components/common/FormModal';
+import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { normalizeImgConfig, readImgParams, writeImgParams } from './imgModel';
 import { ImgParamsFields } from './ImgParamsFields';
 
@@ -21,6 +22,14 @@ export function ImgConfigModal({ name, initialConfig, onClose, onSave }: Props) 
   const [params, setParams] = useState(() => readImgParams(initialConfig?.default_params));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const initialSnapshotRef = useRef<string | null>(null);
+  if (initialSnapshotRef.current === null) initialSnapshotRef.current = JSON.stringify({ draft, params });
+  const dirty = JSON.stringify({ draft, params }) !== initialSnapshotRef.current;
+  const guardedClose = () => {
+    if (saving) return;
+    if (dirty && !confirmDiscard()) return;
+    onClose();
+  };
   const fields: FormField[] = [
     { key: 'name', label: '配置名称', required: true },
     { key: 'model', label: '模型 ID', required: true },
@@ -54,8 +63,8 @@ export function ImgConfigModal({ name, initialConfig, onClose, onSave }: Props) 
     }
   };
 
-  return <FormModal open title={isNew ? '新增图片模型' : `编辑图片模型: ${name}`} size="xl"
-    onClose={onClose} fields={fields} values={{ ...draft }}
+  return <FormModal open noValidate title={isNew ? '新增图片模型' : `编辑图片模型: ${name}`} size="xl"
+    onClose={guardedClose} fields={fields} values={{ ...draft }}
     onChange={(key, value) => {
       setError('');
       setDraft((previous) => ({ ...previous, [key]: value }));

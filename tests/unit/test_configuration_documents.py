@@ -484,3 +484,40 @@ def test_unreadable_and_unknown_resource(setup, monkeypatch):
     assert 'private-path' not in json.dumps(result)
     with pytest.raises(ValueError):
         service.get(['unknown'])
+
+
+def test_load_config_document_caches_by_fingerprint_and_invalidates_on_save(tmp_path: Path, monkeypatch):
+    """load_config_document 按文件指纹缓存解析结果, 返回深拷贝隔离外部修改, 并在保存后失效"""
+    from satrap.core.config import document
+
+    path = tmp_path / "config.yaml"
+    save_config_document(path, {"platforms": [{"id": "bot-1", "type": "qq"}], "api": {"port": 8080}})
+
+    parse_calls = 0
+    original_yaml_load = document.safe_yaml_load
+
+    def counting_yaml_load(text: str):
+        nonlocal parse_calls
+        parse_calls += 1
+        return original_yaml_load(text)
+
+    monkeypatch.setattr(document, "safe_yaml_load", counting_yaml_load)
+    document._invalidate_document_cache(path)
+
+    first = load_config_document(path)
+    second = load_config_document(path)
+    assert parse_calls == 1
+    assert first == second
+
+    # 外部修改返回对象不能污染缓存内容
+    first["platforms"][0]["id"] = "mutated-outside"
+    third = load_config_document(path)
+    assert parse_calls == 1
+    assert third["platforms"][0]["id"] == "bot-1"
+
+    # 保存后指纹/缓存失效, 下次读取重新解析最新文档
+    revision = config_document_revision(third)
+    save_config_document(path, {"platforms": [{"id": "bot-2", "type": "qq"}], "api": {"port": 9090}}, expected_revision=revision)
+    fourth = load_config_document(path)
+    assert parse_calls == 2
+    assert fourth["platforms"][0]["id"] == "bot-2"

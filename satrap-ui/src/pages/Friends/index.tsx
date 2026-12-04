@@ -8,7 +8,8 @@ import {
   Search, Shield, ShieldCheck, Trash2, UserCheck, UserMinus, UserPlus,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Textarea } from '@/components/kit';
+import { copyTextToClipboard } from '@/utils/clipboard';
+import { Badge, Button, Card, EmptyState, Field, Input, Modal, NumericInput, PageHeader, Textarea } from '@/components/kit';
 import { toast } from '@/components/ui/Toast';
 import { friendApi, type Friend, type FriendRequest, type FriendAction, type FriendInfo, type RequestPolicy } from '@/api/friends';
 import { errorText } from '@/utils/errorText';
@@ -75,6 +76,8 @@ export function Friends() {
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const busyRef = useRef(false);
+  const protectedDirtyRef = useRef(false);
+  protectedDirtyRef.current = info !== null && protectedText !== info.protected_friend_ids.join('\n');
   const currentCursor = cursors[cursors.length - 1];
   const cap = (name: string) => info?.capabilities[name];
   const available = (name: string) => ['supported', 'unknown'].includes(cap(name)?.state || '');
@@ -93,9 +96,11 @@ export function Friends() {
   const refreshInfo = useCallback(async () => {
     const value = await friendApi.info(adapterId);
     if (scopeRef.current !== scope) return;
-    if (value.current_account !== account) { setSelected(null); setFriends([]); setRequests([]); setActions([]); setCursors([]); setPage(1);
+    const accountChanged = value.current_account !== account;
+    if (accountChanged) { setSelected(null); setFriends([]); setRequests([]); setActions([]); setCursors([]); setPage(1);
       setRequestCoverage(''); setRequestUnavailableReasons([]); setUnavailableCount(0); setFriendTotal(undefined); setFriendTotalLoaded(0); }
-    setInfo(value); setProtectedText(value.protected_friend_ids.join('\n'));
+    setInfo(value);
+    if (accountChanged || !protectedDirtyRef.current) setProtectedText(value.protected_friend_ids.join('\n'));
   }, [adapterId, account, scope]);
 
   useEffect(() => {
@@ -108,9 +113,9 @@ export function Friends() {
   }, [adapterId, account, tab, info?.capabilities.list_requests?.state]);
 
   useEffect(() => {
-    if (!account || tab === 'protection') return;
+    if (!account || tab === 'protection') { setLoading(false); return; }
     const capability = tab === 'friends' ? 'list_friends' : tab === 'requests' ? 'list_requests' : null;
-    if (capability && !['supported', 'unknown'].includes(info?.capabilities[capability]?.state || '')) return;
+    if (capability && !['supported', 'unknown'].includes(info?.capabilities[capability]?.state || '')) { setLoading(false); return; }
     let live = true;
     setLoading(true); setError('');
     if (tab === 'requests') { setRequestCoverage(''); setRequestUnavailableReasons([]); setUnavailableCount(0); }
@@ -156,7 +161,7 @@ export function Friends() {
   const saveProtection = async () => {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(true);
-    try { const value = await friendApi.policy(adapterId, account, protectedText.split(/\r?\n/).map((id) => id.trim()).filter(Boolean)); if (scopeRef.current === scope) { setInfo((old) => old ? { ...old, ...value } : old); toast('success', '保护名单已保存'); } }
+    try { const value = await friendApi.policy(adapterId, account, protectedText.split(/\r?\n/).map((id) => id.trim()).filter(Boolean)); if (scopeRef.current === scope) { setInfo((old) => old ? { ...old, ...value } : old); setProtectedText(value.protected_friend_ids.join('\n')); toast('success', '保护名单已保存'); } }
     catch (caught) { if (scopeRef.current === scope) setError(errorText(caught)); }
     finally { busyRef.current = false; if (scopeRef.current === scope) setBusy(false); }
   };
@@ -400,12 +405,12 @@ export function Friends() {
                 actions={<Button size="sm" variant="tinted" tint="pink" disabled={busy} onClick={saveRequestPolicy}>保存保留设置</Button>} />
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="未处理凭据保留天数" hint="1–3650 天">
-                  <Input type="number" min={1} max={3650} aria-label="申请凭据保留天数" value={requestPolicy.credential_days}
-                    onChange={(event) => setRequestPolicy({ ...requestPolicy, credential_days: Number(event.target.value) })} />
+                  <NumericInput min={1} max={3650} step={1} aria-label="申请凭据保留天数" value={requestPolicy.credential_days}
+                    onValueChange={(next) => { if (next !== undefined && next >= 1) setRequestPolicy({ ...requestPolicy, credential_days: Math.trunc(next) }); }} />
                 </Field>
                 <Field label="历史记录保留天数" hint={`不能短于 ${requestPolicy.credential_days} 天`}>
-                  <Input type="number" min={requestPolicy.credential_days} max={3650} aria-label="申请历史保留天数" value={requestPolicy.history_days}
-                    onChange={(event) => setRequestPolicy({ ...requestPolicy, history_days: Number(event.target.value) })} />
+                  <NumericInput min={requestPolicy.credential_days} max={3650} step={1} aria-label="申请历史保留天数" value={requestPolicy.history_days}
+                    onValueChange={(next) => { if (next !== undefined && next >= 1) setRequestPolicy({ ...requestPolicy, history_days: Math.trunc(next) }); }} />
                 </Field>
               </div>
               <p className="mt-3 text-[11.5px] text-fg-4">已处理的申请会立即清除凭据; 保留凭据的归档申请仍可确认尝试处理。</p>
@@ -603,7 +608,11 @@ export function Friends() {
               <p className="py-2 text-[13px]">昵称: {selected.friend.nickname || '未提供'}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="ghost" onClick={() => navigator.clipboard.writeText(selected.friend.user_id).then(() => toast('success', 'ID 已复制')).catch(() => toast('error', '复制失败'))}>复制 ID</Button>
+              <Button size="sm" variant="ghost" onClick={() => {
+                void copyTextToClipboard(selected.friend.user_id)
+                  .then(() => toast('success', 'ID 已复制'))
+                  .catch(() => toast('error', '复制失败: 浏览器未授予剪贴板权限'));
+              }}>复制 ID</Button>
               {protectedIds.includes(selected.friend.user_id) && <Badge tone="orange" dot>受保护, 不允许删除</Badge>}
             </div>
             <Note tone="orange" title="删除说明">删除只解除好友关系, 不拉黑, 不删除历史对话或模型上下文。结果未知时请先核查, 不要重复提交。</Note>

@@ -3,6 +3,8 @@ import {
   AlertCircle, AlertTriangle, Check, Copy, FileCode2, FileText, GitCompare, RefreshCw, Save, Undo2,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
+import { isImeComposing } from '@/utils/overlayStack';
 import { Badge, Button, IconButton, Modal, toast, type Tone } from '@/components/kit';
 import { settingsApi, type YamlIssue } from '@/api/contracts';
 import { errorText } from '@/utils/errorText';
@@ -66,12 +68,14 @@ function YamlEditor({ value, onChange, errorLines, warningLines, textareaRef, on
           if (gutterRef.current) gutterRef.current.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`;
         }}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return;
           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
             event.preventDefault();
             onSaveShortcut();
             return;
           }
-          if (event.key !== 'Tab') return;
+          // Shift+Tab 保持默认焦点后退, 避免键盘用户被困在编辑器内
+          if (event.key !== 'Tab' || event.shiftKey) return;
           event.preventDefault();
           const element = event.currentTarget;
           const start = element.selectionStart;
@@ -150,6 +154,7 @@ export function RawConfigSection({
 }: Props) {
   const [issues, setIssues] = useState<YamlIssue[]>([]);
   const [validated, setValidated] = useState(false);
+  const [validatedDraftText, setValidatedDraftText] = useState<string | null>(null);
   const [validating, setValidating] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -159,6 +164,7 @@ export function RawConfigSection({
   const [copied, setCopied] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const baseRevisionRef = useRef(revision);
+  const validationControllerRef = useRef<AbortController | null>(null);
 
   const dirty = draft !== saved;
   const conflict = dirty && revision !== baseRevisionRef.current;
@@ -182,35 +188,81 @@ export function RawConfigSection({
   /* 服务端实时校验: 只有 YAML 契约返回完整结构时才展示结果, 避免旧后端被误判为语法错误 */
   // 滚动经过分节会反复激活; 同一份草稿已有校验结果时不再重复请求
   const validatedDraft = useRef<string | null>(null);
+  const currentValidation = validated && validatedDraftText === draft;
+
+  const runValidation = useCallback(async (content: string, signal?: AbortSignal): Promise<
+    | { status: 'ok'; issues: YamlIssue[] }
+    | { status: 'unsupported' }
+    | { status: 'error'; message: string }
+    | { status: 'aborted' }
+  > => {
+    setValidating(true);
+    try {
+      const result = await settingsApi.validateYaml(content, signal);
+      if (signal?.aborted) return { status: 'aborted' };
+      if (typeof result?.valid !== 'boolean' || !Array.isArray(result.errors)) {
+        setValidated(false);
+        setValidatedDraftText(null);
+        setIssues([]);
+        setValidationError('');
+        return { status: 'unsupported' };
+      }
+      setValidated(true);
+      setValidatedDraftText(content);
+      setIssues(result.errors);
+      setValidationError('');
+      validatedDraft.current = content;
+      return { status: 'ok', issues: result.errors };
+    } catch (cause) {
+      if (signal?.aborted) return { status: 'aborted' };
+      const message = errorText(cause, '校验服务不可用');
+      setValidated(false);
+      setValidatedDraftText(null);
+      setIssues([]);
+      setValidationError(message);
+      return { status: 'error', message };
+    } finally {
+      if (!signal?.aborted) setValidating(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!active || validatedDraft.current === draft) return;
+    validationControllerRef.current?.abort();
     const controller = new AbortController();
+    validationControllerRef.current = controller;
     const timer = window.setTimeout(() => {
-      setValidating(true);
-      void settingsApi.validateYaml(draft, controller.signal)
-        .then((result) => {
-          if (controller.signal.aborted) return;
-          if (typeof result?.valid !== 'boolean' || !Array.isArray(result.errors)) {
-            setValidated(false);
-            setIssues([]);
-            setValidationError('');
-            return;
-          }
-          setValidated(true);
-          setIssues(result.errors);
-          setValidationError('');
-          validatedDraft.current = draft;
-        })
-        .catch((cause) => {
-          if (controller.signal.aborted) return;
-          setValidated(false);
-          setIssues([]);
-          setValidationError(errorText(cause, '校验服务不可用'));
-        })
-        .finally(() => { if (!controller.signal.aborted) setValidating(false); });
+      void runValidation(draft, controller.signal);
     }, 450);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [active, draft]);
+    return () => {
+      controller.abort();
+      if (validationControllerRef.current === controller) validationControllerRef.current = null;
+      window.clearTimeout(timer);
+    };
+  }, [active, draft, runValidation]);
+
+  useEffect(() => () => { validationControllerRef.current?.abort(); }, []);
+
+  const manualValidate = async () => {
+    if (!controlOnline) {
+      toast.error('控制服务未运行', '请先启动控制服务再校验');
+      return;
+    }
+    validationControllerRef.current?.abort();
+    const controller = new AbortController();
+    validationControllerRef.current = controller;
+    const outcome = await runValidation(draft, controller.signal);
+    if (outcome.status === 'aborted') return;
+    if (outcome.status === 'unsupported') {
+      toast.info('当前控制服务不支持 YAML 校验接口');
+    } else if (outcome.status === 'error') {
+      toast.error('校验失败', outcome.message);
+    } else if (outcome.issues.length > 0) {
+      toast.error(`校验未通过, ${outcome.issues.length} 个错误`, outcome.issues[0].message);
+    } else {
+      toast.success('校验通过', '配置语法与关键字段均有效');
+    }
+  };
 
   const jumpTo = useCallback((line: number) => {
     const element = textareaRef.current;
@@ -223,7 +275,7 @@ export function RawConfigSection({
 
   const performSave = useCallback(async (): Promise<boolean> => {
     if (!controlOnline) { toast.error('控制服务未运行或配置文件缺失'); return false; }
-    if (validated && issues.length > 0) {
+    if (currentValidation && issues.length > 0) {
       toast.error(`原始配置存在 ${issues.length} 个错误`, '修正后才能保存');
       const first = issues.find((issue) => issue.line !== null);
       if (first?.line) jumpTo(first.line);
@@ -246,7 +298,7 @@ export function RawConfigSection({
     } finally {
       setSaving(false);
     }
-  }, [controlOnline, validated, issues, dirty, hasConflict, jumpTo, onSave]);
+  }, [controlOnline, currentValidation, issues, dirty, hasConflict, jumpTo, onSave]);
 
   const undo = useCallback(() => {
     onChange(saved);
@@ -283,16 +335,28 @@ export function RawConfigSection({
     toast.success('已载入磁盘上的已保存版本');
   };
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
   const copy = () => {
-    void navigator.clipboard?.writeText(draft);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-    toast.success('配置内容已复制');
+    void copyTextToClipboard(draft)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1600);
+        toast.success('配置内容已复制');
+      })
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   const saveClick = () => {
     if (!dirty) { toast.info('没有需要保存的修改'); return; }
-    if (validated && issues.length > 0) {
+    if (currentValidation && issues.length > 0) {
       toast.error(`原始配置存在 ${issues.length} 个错误`, '修正后才能保存');
       const first = issues.find((issue) => issue.line !== null);
       if (first?.line) jumpTo(first.line);
@@ -306,9 +370,9 @@ export function RawConfigSection({
     setDiffOpen(true);
   };
 
-  const statusTone: Tone = !validated ? 'neutral' : issues.length > 0 ? 'red' : 'green';
-  const statusText = validating && !validated ? '校验中…'
-    : !validated ? '等待校验'
+  const statusTone: Tone = !currentValidation ? 'neutral' : issues.length > 0 ? 'red' : 'green';
+  const statusText = validating ? '校验中…'
+    : !currentValidation ? '等待校验'
       : issues.length > 0 ? `${issues.length} 个错误` : '校验通过';
 
   return (
@@ -319,12 +383,8 @@ export function RawConfigSection({
         <Badge tone={statusTone} dot live={validating}>{statusText}</Badge>
         <Button size="sm" variant="ghost" icon={<RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin-slow')} />}
           onClick={refresh} disabled={refreshing || saving}>重新读取</Button>
-        <Button size="sm" variant="ghost" icon={<Check className="h-4 w-4" />}
-          onClick={() => {
-            if (!validated) toast.info('尚未取得校验结果', '请稍候或检查控制服务');
-            else if (issues.length > 0) toast.error(`校验未通过, ${issues.length} 个错误`, issues[0].message);
-            else toast.success('校验通过', '配置语法与关键字段均有效');
-          }}>校验</Button>
+        <Button size="sm" variant="ghost" icon={<Check className="h-4 w-4" />} loading={validating}
+          disabled={saving || !controlOnline} onClick={() => void manualValidate()}>校验</Button>
       </>}>
 
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-line bg-glass px-3.5 py-2.5 text-[11.5px] text-fg-3">

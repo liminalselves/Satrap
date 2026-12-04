@@ -9,6 +9,7 @@ from __future__ import annotations
 from satrap.core.storage.context_catalog import BACKUP_INDEX
 
 from contextlib import closing
+from collections import OrderedDict
 from collections.abc import Mapping
 import base64
 from pathlib import Path
@@ -17,13 +18,76 @@ import sqlite3
 import hashlib
 import copy
 import json
+import threading
 import time
 import uuid
 
 from satrap.core.utils.context.utils import _load_message_content, _message_content_json, _protocol_payload_json, _ensure_protocol_column
 from satrap.core.config.conversation_catalog import MAX_CONVERSATION_ID_LENGTH, conversation_records, filter_records
+from satrap.core.platform import registry
 from satrap.core.storage.file_lock import database_session_lock
 from satrap.core.utils.vision import content_text_projection
+
+_CATALOG_CACHE_MAX = 16
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: OrderedDict[
+    tuple[str, str, str],
+    tuple[tuple[object, ...], tuple[object, ...], list[dict[str, Any]]],
+] = OrderedDict()
+
+
+def _sidecar_fingerprint(path: Path, *, header_bytes: int = 0, ignore_empty: bool = False) -> tuple[object, ...] | None:
+    """读取 SQLite 主库或附属文件的轻量指纹, 覆盖同秒同大小覆盖写"""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if ignore_empty and stat.st_size == 0:
+        return None
+    header = b""
+    if header_bytes > 0:
+        try:
+            with path.open("rb") as handle:
+                header = handle.read(header_bytes)
+        except OSError:
+            return None
+    return (stat.st_size, stat.st_mtime_ns, header)
+
+
+def _database_fingerprint(database: Path) -> tuple[object, ...] | None:
+    """组合主数据库与非空 WAL/Journal 指纹, 忽略只读连接也会建立的空 WAL 与 SHM"""
+    main = _sidecar_fingerprint(database, header_bytes=100)
+    if main is None:
+        return None
+    base = str(database)
+    return (
+        main,
+        _sidecar_fingerprint(Path(f"{base}-wal"), header_bytes=32, ignore_empty=True),
+        _sidecar_fingerprint(Path(f"{base}-journal"), ignore_empty=True),
+    )
+
+
+def _adapter_signature(platform_type: str) -> tuple[object, ...]:
+    """捕获当前注册适配器与元数据方法标识, 确保单测替换适配器时缓存失效"""
+    adapter = registry.get(platform_type)
+    return (
+        adapter,
+        getattr(adapter, "conversation_catalog_metadata", None),
+        getattr(adapter, "conversation_catalog_metadata_batch", None),
+        getattr(adapter, "conversation_catalog_fields", None),
+        getattr(adapter, "conversation_kinds", None),
+    )
+
+
+def invalidate_conversation_catalog_cache(database: str | Path | None = None) -> None:
+    """按数据库路径或全量失效对话目录内存缓存"""
+    with _CATALOG_CACHE_LOCK:
+        if database is None:
+            _CATALOG_CACHE.clear()
+            return
+        target = str(Path(database).resolve())
+        for key in [item for item in _CATALOG_CACHE if item[0] == target]:
+            _CATALOG_CACHE.pop(key, None)
 
 
 class ConversationDataConflict(ValueError):
@@ -133,8 +197,30 @@ class ConversationDataService:
         """
         if not self.database.is_file():
             return []
+        if requested:
+            with closing(self._connect()) as connection:
+                return conversation_records(connection, platform, requested)
+        platform_id = str((platform or {}).get("id", ""))
+        platform_type = str((platform or {}).get("type", ""))
+        cache_key = (str(self.database.resolve()), platform_id, platform_type)
+        fp = _database_fingerprint(self.database)
+        adapter_sig = _adapter_signature(platform_type)
+        if fp is not None:
+            with _CATALOG_CACHE_LOCK:
+                cached = _CATALOG_CACHE.get(cache_key)
+                if cached is not None and cached[0] == fp and cached[1] == adapter_sig:
+                    _CATALOG_CACHE.move_to_end(cache_key)
+                    return copy.deepcopy(cached[2])
         with closing(self._connect()) as connection:
-            return conversation_records(connection, platform, requested)
+            items = conversation_records(connection, platform, "")
+        fp_after = _database_fingerprint(self.database)
+        if fp is not None and fp_after is not None and fp_after == fp:
+            with _CATALOG_CACHE_LOCK:
+                _CATALOG_CACHE[cache_key] = (fp_after, adapter_sig, copy.deepcopy(items))
+                _CATALOG_CACHE.move_to_end(cache_key)
+                while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX:
+                    _CATALOG_CACHE.popitem(last=False)
+        return items
 
     def _context(self, connection: sqlite3.Connection, conversation: str) -> list[dict[str, Any]]:
         """
@@ -520,4 +606,5 @@ class ConversationDataService:
                 self._write_context(connection, conversation, updated)
             else:
                 self._write_history(connection, conversation, updated)
+        invalidate_conversation_catalog_cache(self.database)
         return {"ok": True, "saved": True, "backup_id": backup_id, "messages": updated if layer == "context" else None}

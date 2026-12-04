@@ -9,9 +9,11 @@ import { groupApi, type GroupAction } from '@/api/groups';
 import { Card } from '@/components/kit/Card';
 import { Badge } from '@/components/kit/Badge';
 import { Button } from '@/components/kit/Button';
+import { toast } from '@/components/kit/Toast';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { useGroupContext } from './GroupLayout';
 import { groupActionLabels } from './groupActionLabels';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { errorText } from '@/utils/errorText';
 import { FieldBlock, Note, SectionHead, capabilityLabels, approvalLabels } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -129,7 +131,11 @@ export function GroupManage() {
     {approvalError && <Note tone="red" title="无法保存审批设置">{approvalError}</Note>}
     {approvalConflict && <Note tone="orange" title="审批设置已变化, 草稿仍保留" action={<div className="flex flex-wrap gap-1.5">
       <Button size="sm" onClick={async () => { await reload(); setApprovalConflict(false); }}>查看服务器最新值</Button>
-      <Button size="sm" variant="ghost" onClick={() => { void navigator.clipboard?.writeText(JSON.stringify(approvalDraft, null, 2)); }}>复制我的草稿</Button>
+      <Button size="sm" variant="ghost" onClick={() => {
+        void copyTextToClipboard(JSON.stringify(approvalDraft, null, 2))
+          .then(() => toast.success('草稿已复制'))
+          .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
+      }}>复制我的草稿</Button>
       <Button size="sm" variant="ghost" onClick={async () => {
         const fresh = approvalFrom(config.explicit.approval);
         setApprovalDraft(fresh); setApprovalBaseline(JSON.stringify(fresh)); setApprovalConflict(false);
@@ -224,6 +230,8 @@ export function GroupManage() {
                 已提交, 前往审批中心
               </Link>
             )}
+            {result.state === 'executing' && <p className="mt-1 text-orange">动作仍在执行中, 可先按原 ID 查询最新状态; 若确认已结束或卡住, 可解锁后发起新操作。</p>}
+            {result.state === 'executing' && <Button size="sm" variant="ghost" className="mt-1" onClick={resetOperation}>我已核实状态, 解锁并创建新操作</Button>}
             {result.state === 'unknown' && <p className="mt-1 text-orange">结果未知, 请先核实平台状态。</p>}
             {result.state === 'unknown' && <Button size="sm" variant="ghost" className="mt-1" onClick={resetOperation}>我已核实平台状态, 可以创建新操作</Button>}
           </div>

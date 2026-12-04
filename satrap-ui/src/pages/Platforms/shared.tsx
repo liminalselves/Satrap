@@ -1,9 +1,10 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle, Boxes, Check, ChevronLeft, ChevronRight, Copy, Gamepad2, Globe, Info, MessageCircle,
   Network, Radio, Send,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, IconButton, type Tone, type Tint } from '@/components/kit';
 import { toast } from '@/components/ui/Toast';
 
@@ -150,11 +151,19 @@ export function Pager({ page, totalPages, onChange, disabled, label }: {
 
 export function CopyValue({ value, label = '复制', className }: { value: string; label?: string; className?: string }) {
   const [done, setDone] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
   const copy = () => {
-    void navigator.clipboard?.writeText(value).then(() => {
+    void copyTextToClipboard(value).then(() => {
       setDone(true);
       toast('success', `已复制到剪贴板: ${value}`);
-      window.setTimeout(() => setDone(false), 1600);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setDone(false);
+      }, 1600);
     }).catch(() => toast('error', '复制失败: 浏览器未授予剪贴板权限'));
   };
   return (

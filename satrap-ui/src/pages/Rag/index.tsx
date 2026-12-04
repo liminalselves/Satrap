@@ -51,7 +51,8 @@ export function Rag() {
   const [deleteTarget, setDeleteTarget] = useState<Kb | null>(null);
   const [docDelete, setDocDelete] = useState<{ kb: Kb; doc: Doc } | null>(null);
   const [rebuildTarget, setRebuildTarget] = useState<{ kb: Kb; config?: KBConfig } | null>(null);
-  const [working, setWorking] = useState(false);
+  const [rebuildingId, setRebuildingId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState('');
   const [docs, setDocs] = useState<Doc[]>([]);
   const [docsLoading, setDocsLoading] = useState(false);
@@ -131,11 +132,14 @@ export function Rag() {
 
   useEffect(() => {
     rebuildAbortRef.current?.abort();
-    setWorking(false);
+    setRebuildingId(null);
+    setDeleting(false);
     setDetailId(null);
     setImportTargetId(null);
     setConfigTarget(null);
     setDeleteTarget(null);
+    setDocDelete(null);
+    setRebuildTarget(null);
     setFilter('all');
     setQ('');
     setNotice('');
@@ -275,13 +279,13 @@ export function Rag() {
   const startRebuild = async () => {
     const target = rebuildTarget;
     if (!target) return;
-    if (target.kb.status === 'indexing') {
+    if (rebuildingId || target.kb.status === 'indexing') {
       setRebuildTarget(null);
       toast.info('索引正在构建中', '请等待当前任务完成后再重建');
       return;
     }
     setRebuildTarget(null);
-    setWorking(true);
+    setRebuildingId(target.kb.id);
     rebuildAbortRef.current?.abort();
     const controller = new AbortController();
     rebuildAbortRef.current = controller;
@@ -321,18 +325,22 @@ export function Rag() {
     } finally {
       if (rebuildAbortRef.current === controller) {
         rebuildAbortRef.current = null;
-        if (mountedRef.current) setWorking(false);
+        if (mountedRef.current) setRebuildingId(null);
       }
     }
   };
 
   const confirmDelete = async () => {
     const target = deleteTarget;
-    if (!target || working) return;
-    setWorking(true);
+    if (!target || deleting) return;
+    setDeleting(true);
     try {
       const result = await ragApi.action(context, { action: 'delete', kb_id: target.id });
       if (result.ok === false) throw new Error(String(result.error || '删除未完成'));
+      if (rebuildingId === target.id) {
+        rebuildAbortRef.current?.abort();
+        setRebuildingId(null);
+      }
       if (detailId === target.id) setDetailId(null);
       if (importTargetId === target.id) setImportTargetId(null);
       setDeleteTarget(null);
@@ -342,14 +350,14 @@ export function Rag() {
     } catch (reason) {
       toast.error('删除知识库失败', ragErrorMessage(reason));
     } finally {
-      setWorking(false);
+      if (mountedRef.current) setDeleting(false);
     }
   };
 
   const confirmDeleteDoc = async () => {
     const target = docDelete;
-    if (!target || working) return;
-    setWorking(true);
+    if (!target || deleting) return;
+    setDeleting(true);
     try {
       const result = await ragApi.action(context, { action: 'delete_document', kb_id: target.kb.id, source_id: target.doc.sourceId });
       if (result.ok === false) throw new Error(String(result.error || '删除未完成'));
@@ -360,7 +368,7 @@ export function Rag() {
     } catch (reason) {
       toast.error('删除文档失败', ragErrorMessage(reason));
     } finally {
-      setWorking(false);
+      if (mountedRef.current) setDeleting(false);
     }
   };
 
@@ -545,6 +553,8 @@ export function Rag() {
         <DetailDrawer
           kb={detailKb}
           docs={docs}
+          docsLoading={docsLoading}
+          docsError={docsError}
           context={context}
           capabilities={capabilities}
           modelOptions={modelOptions}
@@ -557,9 +567,6 @@ export function Rag() {
           onSearch={() => setNotice('')}
         />
       )}
-
-      {docsLoading && detailKb && <span className="sr-only" aria-live="polite">正在读取文档目录</span>}
-      {docsError && detailKb && <p role="alert" className="sr-only">{docsError}</p>}
 
       {configTarget && (
         <ConfigModal
@@ -592,15 +599,15 @@ export function Rag() {
       {deleteTarget && (
         <Modal
           open
-          onClose={() => { if (!working) setDeleteTarget(null); }}
+          onClose={() => { if (!deleting) setDeleteTarget(null); }}
           title="删除知识库"
           description="此操作不可撤销"
           icon={<Trash2 className="h-[18px] w-[18px]" />}
           size="sm"
           className="tint-red"
           footer={<>
-            <Button variant="ghost" disabled={working} onClick={() => setDeleteTarget(null)}>取消</Button>
-            <Button variant="danger" loading={working} onClick={() => void confirmDelete()}>删除</Button>
+            <Button variant="ghost" disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button variant="danger" loading={deleting} onClick={() => void confirmDelete()}>删除</Button>
           </>}
         >
           <p className="text-sm leading-6 text-fg-2">
@@ -618,15 +625,15 @@ export function Rag() {
       {docDelete && (
         <Modal
           open
-          onClose={() => { if (!working) setDocDelete(null); }}
+          onClose={() => { if (!deleting) setDocDelete(null); }}
           title="删除文档"
           description={`来自「${docDelete.kb.name}」`}
           icon={<Trash2 className="h-[18px] w-[18px]" />}
           size="sm"
           className="tint-red"
           footer={<>
-            <Button variant="ghost" disabled={working} onClick={() => setDocDelete(null)}>取消</Button>
-            <Button variant="danger" loading={working} onClick={() => void confirmDeleteDoc()}>删除文档</Button>
+            <Button variant="ghost" disabled={deleting} onClick={() => setDocDelete(null)}>取消</Button>
+            <Button variant="danger" loading={deleting} onClick={() => void confirmDeleteDoc()}>删除文档</Button>
           </>}
         >
           <p className="text-sm leading-6 text-fg-2">

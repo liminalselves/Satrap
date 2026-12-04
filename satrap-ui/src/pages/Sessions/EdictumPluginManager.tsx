@@ -243,7 +243,7 @@ export function EdictumPluginManager({
       </p>
       <div className="flex h-[60vh] min-h-[420px] gap-4">
         {/* 左侧插件导航: 已配置 / 可添加 / 已失效 */}
-        <nav className="w-44 shrink-0 overflow-y-auto custom-scrollbar">
+        <nav className="fade-edges fade-edges-sm custom-scrollbar w-44 shrink-0 overflow-y-auto py-1.5">
           {presentNames.length > 0 && (
             <>
               <p className="px-3 pb-1 text-xs text-text-tertiary">已配置</p>
@@ -268,7 +268,7 @@ export function EdictumPluginManager({
         </nav>
 
         {/* 右侧插件详情与配置 */}
-        <div className="min-w-0 flex-1 overflow-y-auto border-l border-glass-border pl-4 pr-1 custom-scrollbar">
+        <div className="fade-edges custom-scrollbar min-w-0 flex-1 overflow-y-auto border-l border-glass-border py-1.5 pl-4 pr-1">
           {!selected && <p className="text-sm text-text-tertiary">从左侧选择一个插件</p>}
 
           {selectedUnknown && (

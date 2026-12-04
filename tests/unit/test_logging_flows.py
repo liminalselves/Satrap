@@ -25,12 +25,31 @@ def store_for(tmp_path):
     return LoggingPolicyStore(tmp_path / "logging.json", tmp_path / "logs")
 
 
+def test_debug_context_uses_bound_object_and_trusted_origin():
+    """上下文解析优先可信来源，绑定与缺失身份的语义不变。"""
+    from types import SimpleNamespace
+    from satrap.core.call_context import CallOrigin, bind_call_origin
+    from satrap.core.log.debug.context import bind_debug_object, current_debug_object
+    from satrap.core.type.debug import DebugObject
+
+    session = SimpleNamespace()
+    with pytest.raises(ValueError):
+        current_debug_object(session)
+    bound = DebugObject("local", "bot", "chat", "chat-id")
+    bind_debug_object(session, bound)
+    assert current_debug_object(session) is bound
+    origin = CallOrigin("qq", "bot1", "GroupMessage", "group1", "member1", "msg1", "req1", conversation_kind="group")
+    with bind_call_origin(origin):
+        assert current_debug_object(session) == DebugObject("qq", "bot1", "group", "group1")
+    assert current_debug_object(session) is bound
+
+
 def test_advanced_debug_object_policy_survives_context_replacement_and_reload(tmp_path):
     """对象开关独立持久化, 新上下文与跨进程读取保留覆盖并核验修订和身份隔离"""
     from dataclasses import replace
     from satrap.core.call_context import CallOrigin
     from satrap.core.config.document import ConfigRevisionConflict
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.log.debug.policy import DebugPolicy, DebugPolicyStore
 
     origin = CallOrigin("qq", "bot1", "GroupMessage", "group1", "member1", "msg1", "req1", conversation_kind="group")
@@ -72,10 +91,40 @@ def test_advanced_debug_object_policy_survives_context_replacement_and_reload(tm
         second_process.read()
 
 
+def test_recent_flow_triggers_reads_persisted_summaries_only(tmp_path):
+    """跨存储实例读取并隔离流程和作用域, 限制条数及同刻排序。"""
+    from dataclasses import replace
+    from satrap.core.type.debug import DebugEvent, DebugObject
+    from satrap.core.log.debug.store import DebugStore
+
+    path = tmp_path / "debug" / "backend.sqlite"
+    store = DebugStore(path, "backend")
+    assert store.recent_flow_triggers("flow", "scope") == []
+    assert not path.exists()
+    event = DebugEvent("request", DebugObject("qq", "bot", "group", "room"), "context", "",
+                       "event-00", 0, "flow_trigger", "fire", "", "", 100.0, "",
+                       {"flow_name": "flow", "scope_key": "scope", "tile": "tile"},
+                       {"output": {"secret": "not in summary"}}, "revision")
+    events = [replace(event, event_id=f"event-{i:02}", sequence=i, recorded_at=float(i // 2)) for i in range(55)]
+    events += [replace(event, event_id="wrong-flow", sequence=55, recorded_at=1000,
+                       metadata={"flow_name": "other", "scope_key": "scope"}),
+               replace(event, event_id="wrong-scope", sequence=56, recorded_at=1000,
+                       metadata={"flow_name": "flow", "scope_key": "other"}),
+               replace(event, event_id="wrong-category", sequence=57, recorded_at=1000, category="flow_run")]
+    store.append(events)
+    result = DebugStore(path, "backend").recent_flow_triggers("flow", "scope")
+    assert len(result) == 50
+    assert [item["event_id"] for item in result] == [f"event-{i:02}" for i in range(54, 4, -1)]
+    assert result[0]["metadata"]["tile"] == "tile"
+    assert "secret" not in str(result) and "bodies" not in result[0]
+    with pytest.raises(ValueError):
+        store.recent_flow_triggers("", "scope")
+
+
 def test_advanced_debug_chain_store_preserves_shared_bodies_and_event_ownership(tmp_path):
     """诊断链路分页不解码正文, 多请求共享及清理保留活跃引用, 损坏内容明确拒绝"""
     from dataclasses import replace
-    from satrap.core.log.debug.contracts import DebugEvent, DebugObject
+    from satrap.core.type.debug import DebugEvent, DebugObject
     from satrap.core.log.debug.store import DebugStore
 
     store = DebugStore(tmp_path / "debug" / "backend.sqlite", "backend")
@@ -137,7 +186,7 @@ def test_advanced_debug_existing_store_maintenance_restarts_without_new_capture(
     from dataclasses import replace
     from unittest.mock import Mock
     from satrap.core.log.debug import capture
-    from satrap.core.log.debug.contracts import DebugEvent, DebugObject
+    from satrap.core.type.debug import DebugEvent, DebugObject
     from satrap.core.log.debug.store import DebugStore
     store = DebugStore(tmp_path / "backend.sqlite", "backend")
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
@@ -164,7 +213,7 @@ def test_advanced_debug_capture_freezes_policy_redacts_and_keeps_tools_across_ne
     """高级采集冻结设置, 脱敏正文, 保留工具和新上下文, 关闭后下一请求不再写入"""
     from dataclasses import replace
     from satrap.core.log.debug import capture
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.log.debug.policy import policy_store
     from satrap.core.log.debug.store import DebugStore
 
@@ -220,7 +269,7 @@ async def test_advanced_debug_observes_sdk_streams_without_changing_results(tmp_
     from openai.types.chat import ChatCompletion, ChatCompletionChunk
     from satrap.core.log.debug import capture
     from satrap.core.log.debug.model import complete_sync, complete_async
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
     from dataclasses import replace
@@ -285,7 +334,7 @@ def test_advanced_debug_cold_catalog_and_stable_tied_pagination(tmp_path):
     from satrap.core.framework.UserManager import UserInfoStore
     from satrap.core.conversation import ConversationRoute
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugObject, DebugEvent
+    from satrap.core.type.debug import DebugObject, DebugEvent
     from dataclasses import replace
     layout = StorageLayout(tmp_path / "data")
     layout.ensure_platform("qq", platform_type="onebot")
@@ -334,7 +383,7 @@ def test_advanced_debug_cold_catalog_and_stable_tied_pagination(tmp_path):
 def test_advanced_debug_model_input_view_shows_only_new_actions_and_preserves_full_snapshots(tmp_path):
     """同轮模型输入按变化浏览, 首次隐藏旧历史, 压缩与并行父步骤不混用, 原始导出可独立还原"""
     from dataclasses import replace
-    from satrap.core.log.debug.contracts import DebugEvent, DebugObject
+    from satrap.core.type.debug import DebugEvent, DebugObject
     from satrap.core.log.debug.store import DebugStore
 
     store = DebugStore(tmp_path / "debug.sqlite", "backend")
@@ -383,7 +432,7 @@ async def test_advanced_debug_http_auth_settings_export_and_source_isolation(tmp
     from satrap.core.utils.minihttp import MiniHTTPServer
     from satrap.core.log.debug.capture import debug_store
     from satrap.core.log.debug.policy import DebugPolicy
-    from satrap.core.log.debug.contracts import DebugObject, DebugEvent
+    from satrap.core.type.debug import DebugObject, DebugEvent
     from dataclasses import replace
     monkeypatch.setenv("SATRAP_LOG_ROOT", str(tmp_path / "logs"))
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
@@ -396,7 +445,7 @@ async def test_advanced_debug_http_auth_settings_export_and_source_isolation(tmp
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         raw_body = json.dumps(payload).encode() if payload is not None else b""
         try:
-            writer.write(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {len(raw_body)}\r\n\r\n".encode() + raw_body)
+            writer.write(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {len(raw_body)}\r\n\r\n".encode() + raw_body)
             await writer.drain()
             raw = await asyncio.wait_for(reader.read(), 10)
             head, body = raw.split(b"\r\n\r\n", 1)
@@ -457,7 +506,7 @@ async def test_advanced_debug_tool_outcomes_keep_warning_and_hard_error_after_re
     - asynchronous: 是否使用异步工具管理器
     """
     from satrap.core.log.debug import capture
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
     from satrap.core.utils.TCBuilder import Tool, AsyncTool, ToolsManager, AsyncToolsManager
@@ -575,7 +624,7 @@ def test_advanced_debug_v1_migration_keeps_legacy_unknown_without_reading_bodies
     """
     import sqlite3
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugEvent, DebugObject
+    from satrap.core.type.debug import DebugEvent, DebugObject
     from satrap.core.log.debug.codec import DebugBodyCodec
     obj = DebugObject("qq", "bot", "group", "room")
     path = tmp_path / "v1.sqlite"
@@ -618,12 +667,12 @@ async def test_advanced_debug_real_session_model_tool_approval_and_runtime_inter
     from satrap.core.approval.coordinator import approve_async
     from satrap.core.approval.policy import RiskLevel
     from satrap.core.approval.state import session_approval
-    from satrap.core.approval.contracts import ApprovalResult
+    from satrap.core.type.approval import ApprovalResult
     from satrap.core.plugin_interop.environment import bind_environment, environment_snapshot
     from satrap.core.log.debug import capture
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from dataclasses import replace
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
     capture.policy_store().save(DebugPolicy(default_enabled=True), DebugPolicy().revision)
@@ -692,7 +741,7 @@ def test_advanced_debug_concurrent_objects_and_capacity_pause_keep_business_runn
     from satrap.core.log.debug import capture
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
     capture.policy_store().save(DebugPolicy(default_enabled=True), DebugPolicy().revision)
     store = DebugStore(tmp_path / "backend.sqlite", "backend")
@@ -745,7 +794,7 @@ def test_advanced_debug_deferred_group_and_friend_decisions_link_to_original_obj
     from satrap.core.log.debug import capture
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.config.group_actions import GroupActionStore
     from satrap.core.friends.store import FriendStore
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
@@ -791,7 +840,7 @@ def test_advanced_debug_end_frame_cannot_overtake_queued_events(tmp_path, monkey
     from satrap.core.log.debug import capture
     from satrap.core.log.debug.policy import DebugPolicy
     from satrap.core.log.debug.store import DebugStore
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
     store = DebugStore(tmp_path / "backend.sqlite", "backend")
     entered, release = threading.Event(), threading.Event()
@@ -1040,7 +1089,7 @@ async def test_http_dispatch_keeps_logging_api_authenticated(tmp_path, monkeypat
         for authorized in (False, True):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             token = control._CONTROL_AUTH.token if authorized else "invalid"
-            writer.write(f"GET /config/logging HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n".encode("utf-8"))
+            writer.write(f"GET /config/logging HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("utf-8"))
             await writer.drain()
             response = await asyncio.wait_for(reader.read(), timeout=5)
             writer.close()
@@ -1075,7 +1124,7 @@ async def test_independent_log_http_sources_authentication_and_incremental_queri
         async def request(port, token, path="/api/logs"):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             try:
-                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n".encode("utf-8"))
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("utf-8"))
                 await writer.drain()
                 raw = await asyncio.wait_for(reader.read(), 5)
                 head, body = raw.split(b"\r\n\r\n", 1)
@@ -1566,3 +1615,126 @@ async def test_websocket_logs_use_standard_stream_without_log_file(
 
     assert sent[0]["data"] == {"content": history, "level": "INFO"}
     assert sent[1]["data"] == {"content": live, "level": "WARNING"}
+
+
+def test_advanced_debug_delta_tree_batch_sql_and_gc_isolation(tmp_path):
+    """增量树写入控制深度上限、O(1) 批量解码读、并允许过期前缀正常回收"""
+    from dataclasses import replace
+    from satrap.core.log.debug.codec import DebugBodyCodec, MAX_DELTA_DEPTH
+    from satrap.core.log.debug.store import DebugStore
+    from satrap.core.type.debug import DebugEvent, DebugObject
+
+    store = DebugStore(tmp_path / "tree.sqlite", "backend")
+    obj = DebugObject("qq", "bot", "group", "room")
+    now = time.time()
+    messages = [{"role": "system", "content": "稳定系统规范"}, *({"role": "user" if i % 2 == 0 else "assistant", "content": f"旧历史-{i}"} for i in range(98))]
+    expected_turns = []
+    # 25 次连续递增模型调用（跨越 MAX_DELTA_DEPTH=16 边界, 触发一次 keyframe 重置）
+    for step in range(25):
+        current_msgs = [*messages, *({"role": "assistant", "content": f"第{k}步"} for k in range(step + 1))]
+        payload = {"model": "m-tree", "messages": current_msgs}
+        expected_turns.append(payload)
+        ev = DebugEvent(
+            "req-tree", obj, "ctx-tree", "树测试", f"ev-{step}", step,
+            "model", "start", f"sp-{step}", "flow", now - (10 * 86400 if step == 0 else 0), "",
+            {}, {"input": payload}, "v1",
+        )
+        store.append([ev])
+
+    with store.connect() as db:
+        kinds = dict(db.execute("SELECT kind, count(*) FROM debug_bodies GROUP BY kind").fetchall())
+        assert kinds.get("seq_delta", 0) >= 20
+        assert kinds.get("sequence_leaf", 0) <= 20
+
+        # 统计 100+ 条消息还原与 read_delta 的 SQL 次数（消除 N+1）
+        last_key = db.execute("SELECT body_key FROM debug_event_bodies WHERE event_id='ev-24'").fetchone()[0]
+        prev_key = db.execute("SELECT body_key FROM debug_event_bodies WHERE event_id='ev-23'").fetchone()[0]
+        codec = DebugBodyCodec(db)
+        queries: list[str] = []
+        db.set_trace_callback(queries.append)
+        try:
+            restored = codec.read(last_key)
+            assert len(queries) <= 5
+            queries.clear()
+            delta = codec.read_delta(last_key, prev_key)
+            assert len(queries) <= 6
+        finally:
+            db.set_trace_callback(None)
+        assert restored == expected_turns[-1]
+        assert delta["basis"] == "previous_model_input"
+        assert delta["hidden_prefix_messages"] == len(expected_turns[-2]["messages"])
+        assert delta["messages"] == [expected_turns[-1]["messages"][-1]]
+
+    # 混合旧格式 sequence_leaf + 新格式 seq_delta 与 GC 隔离
+    old_req = DebugEvent("expired-req", obj, "ctx-tree", "旧树", "old-ev", 0, "model", "start", "s0", "flow",
+                         now - 10 * 86400, "", {}, {"input": {"model": "old", "messages": [{"role": "user", "content": "很早的孤立提问"}]}}, "v1")
+    store.append([old_req, replace(old_req, event_id="old-end", sequence=1, category="request", phase="end", status="success", bodies={})])
+    assert store.cleanup(retention_days=1, target_bytes=500_000_000)["deleted_requests"] == 1
+    assert store.body("req-tree", "ev-24", "input") == expected_turns[-1]
+
+
+@pytest.mark.asyncio
+async def test_advanced_debug_lineage_tree_backward_trace_and_http_endpoint(tmp_path, monkeypatch):
+    """GET /api/debug/lineage 一次查询返回向上溯源链与分支树, 不触发正文解码并受认证保护"""
+    from dataclasses import replace
+    from satrap.core.log.debug.capture import debug_store
+    from satrap.core.log.debug.codec import DebugBodyCodec
+    from satrap.core.server_auth import ServerAuth
+    from satrap.core.type.debug import DebugEvent, DebugObject
+    from satrap.core.utils.minihttp import MiniHTTPServer
+
+    monkeypatch.setenv("SATRAP_LOG_ROOT", str(tmp_path / "logs"))
+    store = debug_store("backend")
+    obj = DebugObject("qq", "bot", "group", "room")
+    t0 = time.time() - 100
+    events = [
+        DebugEvent("root-req", obj, "ctx-lin", "谱系", "r0", 0, "request", "end", "", "", t0, "success", {}, {}, "v1"),
+        DebugEvent("mid-req", obj, "ctx-lin", "谱系", "r1", 0, "request", "end", "", "", t0 + 1, "success", {}, {}, "v1", parent_request_id="root-req"),
+        DebugEvent("fork-a", obj, "ctx-lin", "谱系", "r2a", 0, "request", "end", "", "", t0 + 2, "failed", {}, {}, "v1", parent_request_id="mid-req"),
+        DebugEvent("fork-b", obj, "ctx-lin", "谱系", "r2b", 0, "request", "end", "", "", t0 + 3, "success", {}, {}, "v1", parent_request_id="mid-req"),
+        DebugEvent("leaf-req", obj, "ctx-lin", "谱系", "r3", 0, "request", "end", "", "", t0 + 4, "success", {}, {}, "v1", parent_request_id="fork-b"),
+    ]
+    store.append(events)
+
+    monkeypatch.setattr(DebugBodyCodec, "read", lambda *args, **kwargs: pytest.fail("谱系查询不得解码正文"))
+    lineage = store.lineage("leaf-req")
+    assert lineage["root_request_id"] == "root-req"
+    assert lineage["ancestor_chain"] == ["root-req", "mid-req", "fork-b", "leaf-req"]
+    assert lineage["missing_parent_id"] == ""
+    assert {node["request_id"] for node in lineage["nodes"]} == {"root-req", "mid-req", "fork-a", "fork-b", "leaf-req"}
+
+    listed = {item["request_id"]: item for item in store.requests()["requests"]}
+    assert listed["mid-req"]["child_count"] == 2
+    assert listed["leaf-req"]["child_count"] == 0
+
+    # 验证父请求被清理后仍保留断链溯源提示
+    old_leaf = replace(events[0], request_id="orphan-leaf", event_id="ro", parent_request_id="missing-ancestor", recorded_at=t0 + 5)
+    store.append([old_leaf])
+    orphan_lin = store.lineage("orphan-leaf")
+    assert orphan_lin["ancestor_chain"] == ["orphan-leaf"]
+    assert orphan_lin["missing_parent_id"] == "missing-ancestor"
+
+    token = "lineage-debug-token-at-least-32-chars"
+    http = MiniHTTPServer("127.0.0.1", 0, session_namespace="backend", auth=ServerAuth.create("127.0.0.1", 0, token=token))
+    server = await asyncio.start_server(http._handle_connection, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        async def get_raw(auth_token: str, path: str):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth_token}\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+                raw = await asyncio.wait_for(reader.read(), 10)
+                head, body = raw.split(b"\r\n\r\n", 1)
+                return int(head.split()[1]), json.loads(body)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        assert (await get_raw("bad-token", "/api/debug/lineage?request_id=leaf-req"))[0] == 401
+        st, payload = await get_raw(token, "/api/debug/lineage?request_id=leaf-req")
+        assert st == 200
+        assert payload["ancestor_chain"] == ["root-req", "mid-req", "fork-b", "leaf-req"]
+    finally:
+        server.close()
+        await server.wait_closed()

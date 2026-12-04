@@ -10,14 +10,14 @@ import textwrap
 
 import pytest
 
-from satrap.core.approval.contracts import ApprovalRequest, ApprovalResult
+from satrap.core.type.approval import ApprovalRequest, ApprovalResult
 from satrap.core.approval.migration import migrate_approval_admin_config
 from satrap.core.approval.state import approval_root, session_approval
 from satrap.core.call_context import bind_tool_workflow
 from satrap.core.plugin_interop.environment import bind_environment, environment_snapshot
 from satrap.edictum.approval_migration import migrate_approval_globals, migrate_approval_overrides, migrate_approval_specs
-from satrap.edictum.plugin_config import PluginConfigManager
-from satrap.edictum.plugin_catalog import PluginCatalog
+from satrap.edictum.plugin.config import PluginConfigManager
+from satrap.edictum.plugin.catalog import PluginCatalog
 from satrap.edictum import AsyncSimpleSession, SimpleSession
 from satrap import AsyncLLM, LLM
 
@@ -76,7 +76,7 @@ async def test_debug_command_group_grant_cannot_change_global_default_or_escape_
 async def test_debug_commands_share_persistent_object_policy_and_reject_model_forwarding(tmp_path, monkeypatch, asynchronous):
     """原生 Debug 命令共享宿主设置, 换上下文不丢覆盖, 模型转发与卸载旧入口均不能修改"""
     from satrap.edictum import simple_session as ss_mod
-    from satrap.core.log.debug.contracts import DebugObject
+    from satrap.core.type.debug import DebugObject
     from satrap.core.log.debug.policy import policy_store
 
     monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
@@ -155,9 +155,9 @@ async def test_permission_plugin_lifetime_and_real_coding_execution(tmp_path, mo
         assert "/approve: 切换执行审批" in help_text
         assert "None" not in help_text and "可信原生命令" not in help_text
         tool = session.tools_manager.tools["write_file"]
-        assert "已写入" in await _await(tool.execute("test.txt", "approved"))
+        assert (await _await(tool.execute("test.txt", "approved")))["ok"]
         assert "计划模式" in await command("/plan on")
-        assert "计划模式" in await _await(tool.execute("test.txt", "blocked"))
+        assert "计划模式" in (await _await(tool.execute("test.txt", "blocked")))["error"]
         await _await(session.uninstall_plugin("satrap_coding"))
         assert session_approval(session) is engine and engine.mode == "full-access" and not engine.plan_mode
         assert "已切换" in await command("/approve mode auto")
@@ -253,7 +253,7 @@ def test_old_config_switches_globals_and_overrides_migrate_once(tmp_path):
     """旧命令开关, 模型配置和实例覆盖迁移, 新插件显式值优先且不重复补回"""
     from satrap.core.config.session_overrides import SessionOverrideStore
     from satrap.display.plugins import ChatPluginRegistry
-    from satrap.edictum.plugin_spec import parse_plugin_specs
+    from satrap.edictum.plugin.spec import parse_plugin_specs
 
     catalog = PluginCatalog()
     old = [{"name": "satrap_coding", "config": {"approval_model": "old-model", "shell_timeout": 8},
@@ -271,7 +271,7 @@ def test_old_config_switches_globals_and_overrides_migrate_once(tmp_path):
     assert explicit[1]["capabilities"]["commands"]["approve"] is False
     specs = parse_plugin_specs(old, catalog, require_available=True)
     assert {spec.name for spec in specs} == {"permissions", "satrap_coding"}
-    from satrap.edictum.plugin_runtime import reconcile_plugin_states
+    from satrap.edictum.plugin.runtime import reconcile_plugin_states
 
     legacy_root = tmp_path / "legacy-state"
     legacy_root.mkdir()

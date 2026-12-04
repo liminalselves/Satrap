@@ -17,8 +17,9 @@ from satrap.core.APICall.LLMCall.responses import _extract_token_usage
 from satrap.core.log.debug.capture import current_trace
 from satrap.core.log.managed import report_failure
 from satrap.core.log.debug.model import ModelObservation
-from satrap.core.type import TokenUsage
-from .contracts import ModelCall
+from satrap.core.type.model import TokenUsage
+
+from satrap.core.type.telemetry import ModelCall
 from .capture import current_scope, current_writer
 
 
@@ -114,7 +115,8 @@ class _Observation:
             self.writer.submit(ModelCall(self.call_id, self.scope, self.model, self.provider, self.started_at, time.time(),
                                          (time.monotonic() - self.started) * 1000, status,
                                          usage.input_tokens if usage else None, usage.output_tokens if usage else None,
-                                         usage.cached_tokens if usage else None, usage.total_tokens if usage else None, self.context_window))
+                                         usage.cached_tokens if usage else None, usage.total_tokens if usage else None, self.context_window,
+                                         usage.cache_write_tokens if usage else None, usage.uncached_input_tokens if usage else None))
         except Exception:
             self.writer._gap("usage_observation_failed", count=1)
 

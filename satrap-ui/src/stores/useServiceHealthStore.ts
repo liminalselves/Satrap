@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { approvalsApi, healthApi, type Service, type ServiceHealth } from '@/api/contracts';
+import { useBackendStore } from '@/stores/useBackendStore';
 import { errorText } from '@/utils/errorText';
 
 export interface ServiceSample {
@@ -23,39 +24,64 @@ interface ServiceHealthState {
 const empty = (): ServiceSample => ({ health: null, rtt_ms: null, error: null, checked_at: null, checking: false });
 const ALL: Service[] = ['control', 'backend', 'chat'];
 
+let fullRefreshFlight: Promise<void> | null = null;
+let approvalFlight: Promise<void> | null = null;
+
 export const useServiceHealthStore = create<ServiceHealthState>((set, get) => ({
   services: { control: empty(), backend: empty(), chat: empty() },
   backendProbeMs: null,
   pendingApprovals: null,
-  refresh: async (only) => {
-    const targets = only ? [only] : ALL;
-    const patch = (service: Service, value: Partial<ServiceSample>) =>
-      set((state) => ({ services: { ...state.services, [service]: { ...state.services[service], ...value } } }));
-    targets.forEach((service) => patch(service, { checking: true }));
-    await Promise.all(targets.map(async (service) => {
-      try {
-        const sample = await healthApi.sample(service);
-        patch(service, { health: sample.health, rtt_ms: Math.round(sample.rtt_ms), error: null, checked_at: Date.now(), checking: false });
-      } catch (error) {
-        patch(service, { health: null, rtt_ms: null, error: errorText(error, '无法连接'), checked_at: Date.now(), checking: false });
+  refresh: (only) => {
+    const run = async () => {
+      const targets = only ? [only] : ALL;
+      const patch = (service: Service, value: Partial<ServiceSample>) =>
+        set((state) => ({ services: { ...state.services, [service]: { ...state.services[service], ...value } } }));
+      targets.forEach((service) => patch(service, { checking: true }));
+      await Promise.all(targets.map(async (service) => {
+        try {
+          const sample = await healthApi.sample(service);
+          patch(service, { health: sample.health, rtt_ms: Math.round(sample.rtt_ms), error: null, checked_at: Date.now(), checking: false });
+        } catch (error) {
+          patch(service, { health: null, rtt_ms: null, error: errorText(error, '无法连接'), checked_at: Date.now(), checking: false });
+        }
+      }));
+      if (targets.includes('backend') && get().services.control.health) {
+        const backendState = useBackendStore.getState();
+        const recentProbe = !only
+          && backendState.controlStatusAt !== null
+          && Date.now() - backendState.controlStatusAt < 5000
+          ? backendState.controlStatus?.probe
+          : undefined;
+        if (recentProbe) {
+          set({ backendProbeMs: recentProbe.latency_ms ?? null });
+        } else {
+          try {
+            const status = await healthApi.probe();
+            set({ backendProbeMs: status.probe?.latency_ms ?? null });
+          } catch {
+            set({ backendProbeMs: null });
+          }
+        }
       }
-    }));
-    if (targets.includes('backend') && get().services.control.health) {
-      try {
-        const status = await healthApi.probe();
-        set({ backendProbeMs: status.probe?.latency_ms ?? null });
-      } catch {
-        set({ backendProbeMs: null });
-      }
+    };
+    if (only) return run();
+    if (!fullRefreshFlight) {
+      fullRefreshFlight = run().finally(() => { fullRefreshFlight = null; });
     }
+    return fullRefreshFlight;
   },
-  refreshApprovals: async () => {
-    try {
-      const summary = await approvalsApi.summary();
-      set({ pendingApprovals: summary.pending_count });
-    } catch {
-      set({ pendingApprovals: null });
+  refreshApprovals: () => {
+    if (!approvalFlight) {
+      approvalFlight = (async () => {
+        try {
+          const summary = await approvalsApi.summary();
+          set({ pendingApprovals: summary.pending_count });
+        } catch {
+          set({ pendingApprovals: null });
+        }
+      })().finally(() => { approvalFlight = null; });
     }
+    return approvalFlight;
   },
 }));
 

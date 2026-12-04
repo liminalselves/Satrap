@@ -120,6 +120,8 @@ async function administrators(runtime) {
     await page.getByRole('button', { name: '管理员', exact: true }).click();
     const panel = page.locator('[aria-label="管理员设置"]');
     const save = panel.getByRole('button', { name: '保存并应用', exact: true });
+    // 运行状态确认可能很快结束, 在打开编辑器前等待其进入在途状态
+    await panel.getByText('正在确认管理员运行状态…', { exact: true }).waitFor();
     // 卡片网格只显示摘要 (含失效身份标记), 详情在弹窗中编辑
     const groupCard = panel.locator('[aria-label^="管理组卡片"]').first();
     const overrideCard = panel.locator('[aria-label^="成员例外卡片"]').first();
@@ -131,7 +133,6 @@ async function administrators(runtime) {
     const name = dialog.getByLabel('管理组名称');
     await name.waitFor();
     assert.equal(await name.inputValue(), '主要管理员');
-    await panel.getByText('正在确认管理员运行状态…', { exact: true }).waitFor();
     await name.fill('运行状态等待中的草稿');
     releaseRuntime();
     await panel.getByText('正在确认管理员运行状态…', { exact: true }).waitFor({ state: 'hidden' });

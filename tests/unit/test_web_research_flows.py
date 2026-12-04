@@ -13,6 +13,7 @@ from importlib.metadata import version, PackageNotFoundError
 import pytest
 
 from satrap.core.utils.outbound import resolve_outbound_http_url, OutboundResponseTooLargeError
+from satrap.core.utils.TCBuilder import AsyncToolsManager, ToolsManager
 from satrap.expend.tools.search import SearchTool, AsyncSearchTool, FetchPageTool, AsyncFetchPageTool
 from satrap.expend.tools.search import transport
 from satrap.expend.tools.search.transport import BrowserTransport, AsyncBrowserTransport
@@ -323,6 +324,24 @@ async def test_private_addresses_and_redirects_never_reach_server(web_server):
             assert json.loads(result)["code"] == "unsafe_url"
     assert len(web_server.calls) == 2
     assert all(urlsplit(call[0]).path == "/private" for call in web_server.calls)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_web_tools_report_unsafe_url_to_the_agent_and_observer(asynchronous):
+    """网络安全拦截同时回填结构化结果和失败状态"""
+    manager = AsyncToolsManager() if asynchronous else ToolsManager()
+    search = AsyncSearchTool() if asynchronous else SearchTool()
+    fetch = AsyncFetchPageTool() if asynchronous else FetchPageTool()
+    search.base_urls = ["http://127.0.0.1"]
+    manager.register_tool(search)
+    manager.register_tool(fetch)
+    events = []
+    manager.tool_call_end = events.append
+    for name, arguments in (("search", {"query": "probe"}), ("fetch_page", {"url": "http://127.0.0.1/"})):
+        pending = manager.execute_tool_call({"id": name, "name": name, "arguments": arguments})
+        _, result = await pending if asynchronous else pending
+        assert result["ok"] is False and result["code"] == "unsafe_url"
+        assert events[-1]["success"] is False
 
 
 @pytest.mark.asyncio

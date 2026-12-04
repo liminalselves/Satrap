@@ -1,30 +1,67 @@
 """同步模型调用入口"""
+from __future__ import annotations
 
-from openai import OpenAI, APIError
+from importlib import import_module
+import sys
 from typing import (
-    List,
-    Dict,
+    TYPE_CHECKING,
     Any,
+    Dict,
+    Iterator,
+    List,
+    Literal,
     Optional,
     Union,
-    Literal,
-    Iterator,
     cast,
 )
 
-from satrap.core.type import LLMCallResponse, LLMCallStreamEvent, safe_getattr_str
+if TYPE_CHECKING:
+    from openai import APIError, OpenAI
+
+from satrap.core.type.model import LLMCallResponse, LLMCallStreamEvent
+from satrap.core.utils.attributes import safe_getattr_str
+
+from .base import _LLMBase, _default_ssl_context
+from .errors import is_openai_api_error
 from .utils import (
     _stream_usage_option_unsupported,
     prepare_structured_messages,
 )
-from .base import _LLMBase
 
 from satrap.core.log import logger
 
+_OPENAI_EXPORTS = frozenset({"OpenAI", "APIError"})
 
-class LLM(_LLMBase[OpenAI]):
+
+def __getattr__(name: str) -> Any:
+    """按需导出 OpenAI SDK 同步类型, 兼容 monkeypatch 与延迟加载。"""
+    if name in _OPENAI_EXPORTS:
+        value = getattr(import_module("openai"), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """返回完整导出成员。"""
+    return sorted({*globals(), *_OPENAI_EXPORTS})
+
+
+class LLM(_LLMBase["OpenAI"]):
     def _create_client(self, api_key: str, timeout: float) -> OpenAI:
-        return OpenAI(api_key=api_key, base_url=self.base_url, timeout=timeout)
+        client_cls = globals().get("OpenAI") or __getattr__("OpenAI")
+        openai_mod = sys.modules.get("openai")
+        if openai_mod is not None and client_cls is openai_mod.OpenAI:
+            return cast(
+                "OpenAI",
+                client_cls(
+                    api_key=api_key,
+                    base_url=self.base_url,
+                    timeout=timeout,
+                    http_client=openai_mod.DefaultHttpxClient(verify=_default_ssl_context()),
+                ),
+            )
+        return cast("OpenAI", client_cls(api_key=api_key, base_url=self.base_url, timeout=timeout))
 
     def _complete(self, **request: Any) -> Any:
         """
@@ -80,10 +117,6 @@ class LLM(_LLMBase[OpenAI]):
             )  # 发起网络请求
 
             return self._parse_text_response(response, model)
-
-        except APIError as e:
-            self._report_error(e)
-            return False if self.return_false else ""
 
         except Exception as e:
             self._report_error(e)
@@ -145,10 +178,6 @@ class LLM(_LLMBase[OpenAI]):
                     if content:
                         yield content
 
-        except APIError as e:
-            self._report_error(e)
-            yield False if self.return_false else ""
-
         except Exception as e:
             self._report_error(e)
             yield False if self.return_false else ""
@@ -202,10 +231,6 @@ class LLM(_LLMBase[OpenAI]):
             )  # 使用注入了格式提示的消息列表发起请求
 
             return self._parse_text_response(response, model)
-
-        except APIError as e:
-            self._report_error(e)
-            return False if self.return_false else ""
 
         except Exception as e:
             self._report_error(e)
@@ -271,10 +296,6 @@ class LLM(_LLMBase[OpenAI]):
 
             parsed = self._parse_response(response, model)
             return False if parsed.error_info is not None and self.return_false else parsed
-
-        except APIError as e:
-            info = self._report_error(e)
-            return False if self.return_false else LLMCallResponse(type="error", content=info.text, error_info=info)
 
         except Exception as e:
             info = self._report_error(e)
@@ -361,11 +382,12 @@ class LLM(_LLMBase[OpenAI]):
                             except Exception as error:
                                 logger.warning(f"[LLM] 关闭响应流失败: {type(error).__name__}")
                     break
-                except APIError as error:
+                except Exception as error:
                     if (
-                        not received_chunk
+                        is_openai_api_error(error)
+                        and not received_chunk
                         and "stream_options" in request_params
-                        and _stream_usage_option_unsupported(error)
+                        and _stream_usage_option_unsupported(cast("APIError", error))
                     ):
                         request_params.pop("stream_options", None)
                         logger.warning(
@@ -384,12 +406,6 @@ class LLM(_LLMBase[OpenAI]):
                 response=response,
                 finish_reason=accumulator.finish_reason,
             )
-
-        except APIError as e:
-            info = self._report_error(e)
-            response = False if self.return_false else LLMCallResponse(type="error", content=info.text, error_info=info)
-            yield LLMCallStreamEvent(kind="error", error=info.text, error_info=info, response=response)
-            yield LLMCallStreamEvent(kind="done", response=response, finish_reason="error")
 
         except Exception as e:
             info = self._report_error(e)

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from satrap.core.storage.persist import atomic_write_text
+from satrap.core.utils.file_snapshot import FileFingerprint, file_fingerprint
 
+from collections import OrderedDict
+import copy
 import time
 import errno
 import hashlib
@@ -11,12 +14,13 @@ from typing import Any, TypedDict, cast
 import json
 import os
 import re
+import threading
 import uuid
 from satrap.core.config.platform_identity import platform_instance_id
 from satrap.core.approval.migration import migrate_approval_admin_config
 
 from satrap.core.config.platform_policy import validate_wake_policy, validate_context_scope, normalize_group_whitelist, normalize_wake_words, validate_event_limits
-from satrap.core.backend.BackendManager import BackendConfig
+from satrap.core.backend.config import BackendConfig
 from satrap.core.config.loader import ConfigLoader
 from satrap.core.config._yaml import YamlDiagnostic, parse_yaml_diagnostic, safe_yaml_dump, safe_yaml_load
 from satrap.core.storage.file_lock import FileLock
@@ -176,6 +180,61 @@ def config_exists(cwd: str | Path | None = None) -> bool:
     return any(path.exists() for path in ConfigLoader.candidate_paths(cwd))
 
 
+_DOCUMENT_CACHE: OrderedDict[str, tuple[FileFingerprint, dict[str, Any]]] = OrderedDict()
+_DOCUMENT_CACHE_LOCK = threading.RLock()
+_DOCUMENT_CACHE_MAX = 16
+
+
+def _cache_key(path: Path) -> str:
+    """规范化配置文件路径作为进程内只读缓存键"""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _invalidate_document_cache(path: Path) -> None:
+    """在写入或文件消失时立刻使同路径文档缓存失效"""
+    key = _cache_key(path)
+    with _DOCUMENT_CACHE_LOCK:
+        _DOCUMENT_CACHE.pop(key, None)
+
+
+def _load_document_cached(config_path: Path) -> dict[str, Any]:
+    """按文件指纹复用已解析的配置文档, 返回深拷贝防止调用方原地修改污染缓存"""
+    key = _cache_key(config_path)
+    signature = file_fingerprint(config_path, missing_ok=True)
+    if signature is None:
+        _invalidate_document_cache(config_path)
+        return {}
+    with _DOCUMENT_CACHE_LOCK:
+        cached = _DOCUMENT_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            _DOCUMENT_CACHE.move_to_end(key)
+            return copy.deepcopy(cached[1])
+    text = config_path.read_text(encoding="utf-8")
+    # JSON 是 YAML 子集, 但标准库 json 解析快得多; 解析失败再回退 YAML 以兼容带注释的 .json
+    data: object
+    if config_path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            data = safe_yaml_load(text)
+    else:
+        data = safe_yaml_load(text)
+    if data is None:
+        doc: dict[str, Any] = {}
+    elif not isinstance(data, dict):
+        raise ValueError("配置根节点必须是对象")
+    else:
+        doc = migrate_approval_admin_config(dict(cast(dict[str, Any], data)))
+    after = file_fingerprint(config_path, missing_ok=True)
+    if after is not None and after == signature:
+        with _DOCUMENT_CACHE_LOCK:
+            _DOCUMENT_CACHE[key] = (signature, copy.deepcopy(doc))
+            _DOCUMENT_CACHE.move_to_end(key)
+            while len(_DOCUMENT_CACHE) > _DOCUMENT_CACHE_MAX:
+                _DOCUMENT_CACHE.popitem(last=False)
+    return copy.deepcopy(doc)
+
+
 def load_config_document(path: str | Path, *, locked: bool = False) -> dict[str, Any]:
     """
     读取 YAML 配置文档
@@ -188,28 +247,14 @@ def load_config_document(path: str | Path, *, locked: bool = False) -> dict[str,
     - dict[str, Any]: 配置文档, 文件不存在时返回空字典
     """
     config_path = Path(path)
-    if not config_path.exists():
-        return {}
     if locked:
+        if not config_path.exists():
+            _invalidate_document_cache(config_path)
+            return {}
         resolved = config_path.resolve()
         with FileLock(resolved.with_name(f".{resolved.name}.lock")):
-            text = config_path.read_text(encoding="utf-8")
-    else:
-        text = config_path.read_text(encoding="utf-8")
-    # JSON 是 YAML 子集, 但标准库 json 解析快得多; 解析失败再回退 YAML 以兼容带注释的 .json
-    data: object
-    if config_path.suffix.lower() == ".json":
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            data = safe_yaml_load(text)
-    else:
-        data = safe_yaml_load(text)
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError("配置根节点必须是对象")
-    return migrate_approval_admin_config(dict(cast(dict[str, Any], data)))
+            return _load_document_cached(config_path)
+    return _load_document_cached(config_path)
 
 
 def load_raw_config(path: str | Path) -> str:
@@ -446,6 +491,7 @@ def _write_config_document(config_path: Path, normalized: dict[str, Any]) -> Non
     else:
         dumped_value = safe_yaml_dump(normalized)
     atomic_write_text(config_path, dumped_value, newline="\n", durable=True, replace=_replace_with_retry)
+    _invalidate_document_cache(config_path)
 
 
 def _replace_with_retry(source: Path, target: Path, attempts: int = 20, interval: float = 0.05) -> None:

@@ -208,7 +208,17 @@ export function fieldState(override: Record<string, unknown>, def: OverrideField
 export function fieldValue(override: Record<string, unknown>, def: OverrideFieldDef): unknown {
   const value = override[def.key];
   if (value !== undefined) return value;
-  if (def.kind === 'number') return def.min ?? 1;
+  if (def.kind === 'number') {
+    const base = def.min ?? 1;
+    // 避免显式值默认恰好等于 offValue (如 wake_talk_value 的 min=0 === offValue=0) 导致切到显式值立刻弹回关闭态
+    if (def.offValue !== undefined && isOffValue(base, def.offValue)) {
+      if (def.max !== undefined && def.max > base) {
+        return def.integer ? Math.min(def.max, base + 1) : Number(((base + def.max) / 2).toFixed(2));
+      }
+      return base + 1;
+    }
+    return base;
+  }
   if (def.kind === 'select') return def.options?.[0]?.value ?? '';
   if (def.kind === 'lines') return [];
   return true;
@@ -223,7 +233,16 @@ export function applyField(
   const next = { ...override };
   if (state === 'inherit') delete next[def.key];
   else if (state === 'off') next[def.key] = def.offValue;
-  else next[def.key] = value === undefined || Number.isNaN(value) ? fieldValue(override, def) : value;
+  else if (value === undefined || Number.isNaN(value)) {
+    // 从显式关闭切换到显式值时, 不沿用旧的 offValue, 改取默认显式值
+    const existing = override[def.key];
+    const source = existing !== undefined && def.offValue !== undefined && isOffValue(existing, def.offValue)
+      ? {}
+      : override;
+    next[def.key] = fieldValue(source, def);
+  } else {
+    next[def.key] = value;
+  }
   return next;
 }
 

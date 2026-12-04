@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
+import { Collapse } from '@/components/kit/Collapse';
 import { cn } from '@/utils/cn';
 import { buildOutline, type DocPage, type OutlineItem } from './docModel';
 
@@ -66,7 +67,7 @@ export function DocOutline({ pages, current }: { pages: DocPage[]; current: DocP
                 <button type="button" aria-expanded={open}
                   onClick={() => setCollapsed((state) => ({ ...state, [page.slug]: open }))}
                   className="flex w-full items-center gap-1 rounded-md px-1 py-1.5 text-left text-[13.5px] font-medium text-accent hover:bg-glass-hover">
-                  <ChevronRight className={cn('h-3.5 w-3.5 flex-none transition-transform', open && 'rotate-90', !outline.length && 'invisible')} />
+                  <ChevronRight className={cn('h-3.5 w-3.5 flex-none transition-transform duration-200', open && 'rotate-90', !outline.length && 'invisible')} />
                   <span className="truncate" title={page.title}>{page.title}</span>
                 </button>
               ) : (
@@ -76,21 +77,23 @@ export function DocOutline({ pages, current }: { pages: DocPage[]; current: DocP
                   <span className="truncate" title={page.title}>{page.title}</span>
                 </Link>
               )}
-              {isCurrent && open && outline.length > 0 && (
-                <ul className="mt-0.5 space-y-0.5">
-                  {outline.map((item) => (
-                    <li key={item.id}>
-                      <OutlineLink item={item} depth={0} active={active === item.id} onSelect={select} />
-                      {item.children.length > 0 && (
-                        <ul className="space-y-0.5">
-                          {item.children.map((child) => (
-                            <li key={child.id}><OutlineLink item={child} depth={1} active={active === child.id} onSelect={select} /></li>
-                          ))}
-                        </ul>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+              {isCurrent && outline.length > 0 && (
+                <Collapse open={open}>
+                  <ul className="mt-0.5 space-y-0.5">
+                    {outline.map((item) => (
+                      <li key={item.id}>
+                        <OutlineLink item={item} depth={0} active={active === item.id} onSelect={select} />
+                        {item.children.length > 0 && (
+                          <ul className="space-y-0.5">
+                            {item.children.map((child) => (
+                              <li key={child.id}><OutlineLink item={child} depth={1} active={active === child.id} onSelect={select} /></li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </Collapse>
               )}
             </li>
           );

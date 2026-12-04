@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 import urllib.request
 import urllib.error
@@ -24,7 +25,9 @@ import traceback
 import argparse
 import asyncio
 import binascii
+import errno
 import re
+from weakref import WeakKeyDictionary
 from pathlib import Path
 import secrets
 import atexit
@@ -32,6 +35,7 @@ import ctypes
 import signal
 from typing import Any, Literal, cast
 import base64
+import copy
 import json
 import hashlib
 import sys
@@ -52,8 +56,8 @@ from satrap.core.config.session_overrides import OverrideConflictError
 from satrap.core.config.group_directory import GroupDirectoryStore
 from satrap.core.config.group_store import GroupConfigConflict, GroupLegacyConflict
 from satrap.core.framework.SessionManager import SessionConfigStore
-from satrap.core.framework.providers.base import SESSION_CLASS_PROVIDER
-from satrap.core.config.edictum_service import EdictumConfigService
+from satrap.core.type.session_provider import SESSION_CLASS_PROVIDER
+from satrap.core.config.edictum_service import EdictumConfigService, config_revision, split_expected_revision
 from satrap.core.config.conversation_catalog import MAX_CONVERSATION_ID_LENGTH, platform_catalog, filter_records, record_facets, conversation_aggregates
 from satrap.core.config.conversation_data import ConversationDataService, ConversationDataConflict, MessagePageTooLarge
 from satrap.core.config.platform_message_data import platform_archive_catalog, platform_archive_operation
@@ -62,7 +66,7 @@ from satrap.core.memory.management import memory_management
 from satrap.core.memory.scoped import MemoryError
 from satrap.core.group_chat.stickers import StickerStore
 from satrap.core.group_chat.assets import MAX_IMAGE_BYTES
-from satrap.core.group_chat.types import GroupChatError
+from satrap.core.type.group_chat import GroupChatError
 from satrap.core.group_chat.reminder_management import reminder_management
 from satrap.core.group_chat.reminders import ReminderError
 from satrap.core.config.platform_messages import MessageArchiveError
@@ -78,10 +82,10 @@ from satrap.core.utils.async_worker import RAG_WORKERS, WorkerBusyError
 from satrap.core.utils.performance import PhaseTimings
 from satrap.core.utils.application_progress import ApplicationOperations, ApplicationProgressError, progress_phase
 from satrap.core.telemetry.health import ServiceRuntime
-from satrap.core.telemetry.contracts import ServiceProbe
+from satrap.core.type.telemetry import ServiceProbe
 from satrap.core.backend.plugin_application import relay_plugin_application, runtime_result
 from satrap.core.config.versions import ConfigVersionService, ConfigVersionsResult
-from satrap.edictum.plugin_settings import PluginSettingsService, model_options, validate_model_values
+from satrap.edictum.plugin.settings import PluginSettingsService, model_options, validate_model_values
 from satrap.core.backend.static_ui import DEFAULT_STATIC_DIR, SPAStaticService
 from satrap.core.backend.ui_config import build_ui_config
 from satrap.core.config.document import (
@@ -103,9 +107,14 @@ from satrap.core.utils.minihttp import (
     DEFAULT_BODY_TIMEOUT,
     DEFAULT_HEADER_TIMEOUT,
     HTTPRequestError,
+    KEEPALIVE_IDLE_TIMEOUT,
+    KEEPALIVE_MAX_REQUESTS,
     MAX_HEADER_BYTES,
+    encode_json_response,
+    parse_content_length,
     read_request_body,
     read_request_headers,
+    should_keep_alive,
 )
 from satrap.core.server_auth import ServerAuth, is_loopback_host
 from satrap.core.runtime_paths import get_runtime_path
@@ -113,13 +122,121 @@ from satrap.core.utils.paths import get_project_root
 from satrap.display.recorder import query_conversations
 from satrap.edictum.registry import create_default_edictum_type_registry
 from satrap.edictum.config import EdictumConfigManager
-from satrap.edictum.plugin_archive import PluginAlreadyInstalled, PluginArchiveInstaller, MAX_ARCHIVE_BYTES
-from satrap.edictum.plugin_catalog import PluginCatalog
-from satrap.edictum.plugin_config import PluginConfigManager
+from satrap.edictum.plugin.archive import PluginAlreadyInstalled, PluginArchiveInstaller, MAX_ARCHIVE_BYTES
+from satrap.edictum.plugin.catalog import PluginCatalog
+from satrap.edictum.plugin.config import PluginConfigManager
+from satrap.edictum.plugin.frontend import PluginFrontendRuntime
+from satrap.core.plugin_interop.capabilities import StandalonePluginHost
+from satrap.core.type.plugin.frontend import FRONTEND_SLOTS, FrontendViewContext
 from satrap.core.config.plugin_service import PluginHealth, PluginHealthCoverage, PluginHealthSource, PluginManagementService
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.core.storage import CHAT_PLATFORM_ID, LOCAL_PLATFORM_ID, StorageLayout, StorageMaintenanceService
+from satrap.core.config.conversation_data import invalidate_conversation_catalog_cache
 from satrap.core.rag import RagService
+from satrap.core.utils.local_probe import is_local_tcp_port_listening
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_DEFAULT_STORAGE_MAINTENANCE_SERVICE = StorageMaintenanceService
+_RUNTIME_PROBE_CACHE_TTL = 2.0
+_STORAGE_AUDIT_CACHE_TTL = 5.0
+_RUNTIME_CACHE_EPOCH = 0
+_STORAGE_AUDIT_CACHE_EPOCH = 0
+_STORAGE_AUDIT_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
+_STORAGE_AUDIT_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[str, tuple[str, ...]], int],
+    asyncio.Task[dict[str, Any]],
+] = {}
+_PLUGIN_HEALTH_CACHE: dict[
+    tuple[tuple[str, str], ...],
+    tuple[float, dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float],
+] = {}
+_PLUGIN_HEALTH_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[tuple[str, str], ...], int],
+    asyncio.Task[tuple[dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float]],
+] = {}
+_AGENT_COUNTS_CACHE: dict[
+    tuple[str, int],
+    tuple[float, dict[tuple[str, str], dict[str, int]], dict[str, object]],
+] = {}
+_AGENT_COUNTS_FLIGHTS: dict[
+    tuple[asyncio.AbstractEventLoop, str, int, int],
+    asyncio.Task[tuple[dict[tuple[str, str], dict[str, int]], dict[str, object]]],
+] = {}
+_INTERNAL_HTTP_SESSIONS: WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = WeakKeyDictionary()
+_MANAGED_HTTP_LOOPS: set[asyncio.AbstractEventLoop] = set()
+
+
+def _invalidate_runtime_probe_caches() -> None:
+    """在后端启停或插件/平台写操作后立即失效运行态探活短期缓存"""
+    global _RUNTIME_CACHE_EPOCH
+    _RUNTIME_CACHE_EPOCH += 1
+    _PLUGIN_HEALTH_CACHE.clear()
+    _AGENT_COUNTS_CACHE.clear()
+
+
+def _invalidate_storage_audit_cache() -> None:
+    """在清理、回收站恢复/彻底删除或历史变动后立即失效存储审计短期缓存"""
+    global _STORAGE_AUDIT_CACHE_EPOCH
+    _STORAGE_AUDIT_CACHE_EPOCH += 1
+    _STORAGE_AUDIT_CACHE.clear()
+
+
+def _run_storage_audit(layout: StorageLayout, configured_platforms: set[str]) -> dict[str, Any]:
+    """在工作线程中扫描存储占用并汇总审计报告"""
+    items = StorageMaintenanceService(layout).scan(configured_platforms)
+    return {
+        "items": [item.to_dict() for item in items],
+        "summary": StorageMaintenanceService.audit_summary(items),
+    }
+
+
+async def _storage_audit_snapshot(config_data: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    """按单飞并发合并与短期 TTL 返回存储审计报告"""
+    layout = _configured_storage_layout(config_data)
+    configured_platforms = {
+        CHAT_PLATFORM_ID,
+        *_configured_platform_ids(config_data),
+    }
+    cache_key = (str(layout.platforms_root.resolve()), tuple(sorted(configured_platforms)))
+    can_cache = StorageMaintenanceService is _DEFAULT_STORAGE_MAINTENANCE_SERVICE
+    now = time.monotonic()
+    if can_cache and not force:
+        cached = _STORAGE_AUDIT_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _STORAGE_AUDIT_CACHE_TTL:
+            return copy.deepcopy(cached[1])
+    epoch = _STORAGE_AUDIT_CACHE_EPOCH
+    if force:
+        result = await asyncio.to_thread(_run_storage_audit, layout, configured_platforms)
+    else:
+        loop = asyncio.get_running_loop()
+        flight_key = (loop, cache_key, epoch)
+        task = _STORAGE_AUDIT_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(_run_storage_audit, layout, configured_platforms))
+            _STORAGE_AUDIT_FLIGHTS[flight_key] = task
+        try:
+            result = await task
+        finally:
+            if _STORAGE_AUDIT_FLIGHTS.get(flight_key) is task:
+                _STORAGE_AUDIT_FLIGHTS.pop(flight_key, None)
+    if can_cache and epoch == _STORAGE_AUDIT_CACHE_EPOCH:
+        _STORAGE_AUDIT_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+        if len(_STORAGE_AUDIT_CACHE) > 8:
+            _STORAGE_AUDIT_CACHE.pop(next(iter(_STORAGE_AUDIT_CACHE)))
+    return copy.deepcopy(result)
+
+
+def _urlopen_local_fast(request: urllib.request.Request, *, timeout: float) -> Any:
+    """对未监听的本机回环 HTTP 端口立即按 ConnectionRefusedError 失败, 其余请求正常走 urlopen"""
+    if urllib.request.urlopen is _DEFAULT_URLOPEN:
+        parsed = urllib.parse.urlsplit(request.full_url)
+        if parsed.scheme == "http" and parsed.hostname:
+            port = parsed.port or 80
+            if is_local_tcp_port_listening(parsed.hostname, port) is False:
+                raise urllib.error.URLError(
+                    ConnectionRefusedError(errno.ECONNREFUSED, f"connection refused: {parsed.hostname}:{port}")
+                )
+    return urllib.request.urlopen(request, timeout=timeout)
 
 PROJECT_ROOT = get_project_root()
 # 项目根目录
@@ -533,7 +650,7 @@ def _check_backend_health(host: str | None = None, port: int | None = None) -> d
         target_host = _connect_host(host or configured_host)
         target_port = port or configured_port
         url = f"http://{target_host}:{target_port}/api/health"
-        with urllib.request.urlopen(_authenticated_request(url), timeout=2) as response:
+        with _urlopen_local_fast(_authenticated_request(url), timeout=2) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         try:
@@ -619,9 +736,12 @@ async def _send_control_json(
     body: Mapping[str, object],
     origin: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    *,
+    request_headers: Mapping[str, str] | None = None,
+    keep_alive: bool = False,
 ) -> None:
     """
-    发送控制服务 JSON 响应并按请求来源附加精确 CORS 头
+    发送控制服务 JSON 响应并按请求来源附加精确 CORS 与可选压缩/长连接头
 
     参数:
     - writer: 流写入器
@@ -629,14 +749,24 @@ async def _send_control_json(
     - body: JSON 响应对象
     - origin: 请求来源
     - extra_headers: 额外响应头
+    - request_headers: 小写键名的请求头
+    - keep_alive: 是否保留 TCP 长连接
     """
-    response_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    response_body, headers = encode_json_response(
+        body,
+        request_headers,
+        base_headers={**_CONTROL_AUTH.cors_headers(origin), **(extra_headers or {})},
+    )
     status_text = "OK" if status == 200 else "Error"
-    headers = {**_CONTROL_AUTH.cors_headers(origin), **(extra_headers or {})}
+    connection_headers = (
+        f"Connection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+        if keep_alive
+        else "Connection: close\r\n"
+    )
     response = (
         f"HTTP/1.1 {status} {status_text}\r\n"
         "Content-Type: application/json\r\n"
-        "Connection: close\r\n"
+        f"{connection_headers}"
         f"Content-Length: {len(response_body)}\r\n"
     )
     response += "".join(f"{key}: {value}\r\n" for key, value in headers.items())
@@ -759,6 +889,34 @@ def _named_group_references(target: str, name: str) -> list[dict[str, str]]:
                                  session_classes=classes)
 
 
+_MODEL_CONFIG_MANAGERS: OrderedDict[tuple[str, int], ModelConfigManager] = OrderedDict()
+_MODEL_MANAGER_LOCK = threading.RLock()
+_SESSION_CLASS_MANAGERS: OrderedDict[tuple[str, tuple[str, ...], int], SessionClassConfigManager] = OrderedDict()
+_SESSION_MANAGER_LOCK = threading.RLock()
+_MANAGER_CACHE_MAX = 8
+
+
+def _cached_model_config_manager(storage_path: Path | None) -> ModelConfigManager:
+    """按解析后的存储路径复用 ModelConfigManager, 内部事务锁仍按文件指纹校验一致性"""
+    resolved = storage_path if storage_path is not None else ModelConfigManager._default_storage_path()
+    key = (os.path.normcase(os.path.abspath(resolved)), id(ModelConfigManager))
+    with _MODEL_MANAGER_LOCK:
+        manager = _MODEL_CONFIG_MANAGERS.get(key)
+        if manager is None:
+            manager = ModelConfigManager(
+                storage_path=storage_path,
+                asr_in_use_checker=lambda name: _asr_in_use_checker(name),
+                llm_in_use_checker=lambda name: _llm_in_use_checker(name),
+                img_in_use_checker=lambda name: _img_in_use_checker(name),
+            )
+            _MODEL_CONFIG_MANAGERS[key] = manager
+            while len(_MODEL_CONFIG_MANAGERS) > _MANAGER_CACHE_MAX:
+                _MODEL_CONFIG_MANAGERS.popitem(last=False)
+        else:
+            _MODEL_CONFIG_MANAGERS.move_to_end(key)
+        return manager
+
+
 def _model_config_service() -> ModelConfigService:
     """
     根据当前后端配置创建共享模型配置服务
@@ -773,10 +931,7 @@ def _model_config_service() -> ModelConfigService:
         storage_path = Path(str(raw_path))
         if not storage_path.is_absolute():
             storage_path = PROJECT_ROOT / storage_path
-    return ModelConfigService(ModelConfigManager(
-        storage_path=storage_path, asr_in_use_checker=_asr_in_use_checker,
-        llm_in_use_checker=_llm_in_use_checker, img_in_use_checker=_img_in_use_checker,
-    ))
+    return ModelConfigService(_cached_model_config_manager(storage_path))
 
 
 def _session_class_config_service() -> SessionClassConfigService:
@@ -793,13 +948,53 @@ def _session_class_config_service() -> SessionClassConfigService:
         storage_path = Path(str(raw_path))
         if not storage_path.is_absolute():
             storage_path = PROJECT_ROOT / storage_path
-    manager = SessionClassConfigManager(
-        storage_path=storage_path,
-        session_scan_paths=_configured_session_scan_paths(config_data),
-    )
+    scan_paths = _configured_session_scan_paths(config_data)
+    resolved = storage_path if storage_path is not None else SessionClassConfigManager._default_storage_path()
+    key = (os.path.normcase(os.path.abspath(resolved)), tuple(scan_paths), id(SessionClassConfigManager))
+    with _SESSION_MANAGER_LOCK:
+        manager = _SESSION_CLASS_MANAGERS.get(key)
+        if manager is None:
+            manager = SessionClassConfigManager(
+                storage_path=storage_path,
+                session_scan_paths=scan_paths,
+            )
+            _SESSION_CLASS_MANAGERS[key] = manager
+            while len(_SESSION_CLASS_MANAGERS) > _MANAGER_CACHE_MAX:
+                _SESSION_CLASS_MANAGERS.popitem(last=False)
+        else:
+            _SESSION_CLASS_MANAGERS.move_to_end(key)
+            manager.refresh_if_changed()
     return SessionClassConfigService(
         manager, reference_checker=lambda name: _named_group_references("session_class", name),
     )
+
+
+_DEFAULT_EDICTUM_TYPE_REGISTRY_FACTORY = create_default_edictum_type_registry
+_CACHED_EDICTUM_TYPE_REGISTRY: Any = None
+_EDICTUM_REGISTRY_LOCK = threading.Lock()
+
+
+def _edictum_type_registry():
+    """在默认类型注册表构造器未被替换时复用只读 EdictumTypeRegistry"""
+    global _CACHED_EDICTUM_TYPE_REGISTRY
+    if create_default_edictum_type_registry is not _DEFAULT_EDICTUM_TYPE_REGISTRY_FACTORY:
+        return create_default_edictum_type_registry()
+    if _CACHED_EDICTUM_TYPE_REGISTRY is None:
+        with _EDICTUM_REGISTRY_LOCK:
+            if _CACHED_EDICTUM_TYPE_REGISTRY is None:
+                _CACHED_EDICTUM_TYPE_REGISTRY = create_default_edictum_type_registry()
+    return _CACHED_EDICTUM_TYPE_REGISTRY
+
+
+def _edictum_storage_path(config_data: dict[str, Any]) -> Path | None:
+    """从主配置解析 Edictum 命名配置存储路径"""
+    raw_path = config_data.get("edictum_config_path")
+    if not raw_path:
+        return None
+    storage_path = Path(str(raw_path))
+    if not storage_path.is_absolute():
+        storage_path = PROJECT_ROOT / storage_path
+    return storage_path
 
 
 def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConfigService:
@@ -815,23 +1010,21 @@ def _edictum_config_service(catalog: PluginCatalog | None = None) -> EdictumConf
     timings = PhaseTimings()
     with timings.phase('main_config_read_ms'):
         config_data = load_config_document(CONFIG_PATH)
-    raw_path = config_data.get("edictum_config_path")
-    storage_path: Path | None = None
-    if raw_path:
-        storage_path = Path(str(raw_path))
-        if not storage_path.is_absolute():
-            storage_path = PROJECT_ROOT / storage_path
-    with timings.phase('edictum_read_ms'):
-        registry = create_default_edictum_type_registry()
-        manager = EdictumConfigManager(registry, storage_path=storage_path, plugin_catalog=catalog)
+    storage_path = _edictum_storage_path(config_data)
     with timings.phase('dependencies_ms'):
         models = _model_config_service().manager
+    with timings.phase('edictum_read_ms'):
+        registry = _edictum_type_registry()
+        manager = EdictumConfigManager(registry, storage_path=storage_path, plugin_catalog=catalog, models=models)
         service = EdictumConfigService(
-            manager, registry, models=models, rag=RagService(_configured_storage_layout(), models, "local"),
+            manager, registry, models=models, rag=RagService(_configured_storage_layout(config_data), models, "local"),
             reference_checker=lambda name: _named_group_references("edictum", name),
         )
     logger.debug(f"[Edictum 配置] 服务读取完成, timings_ms={timings.to_payload()}")
     return service
+
+
+_DEFAULT_EDICTUM_CONFIG_SERVICE = _edictum_config_service
 
 
 def _configured_storage_path(config_data: dict[str, Any], key: str) -> Path | None:
@@ -1208,7 +1401,7 @@ async def _route_group_directory(ctx: _RouteContext) -> ControlResponse | None:
             record = await asyncio.to_thread(store.read_account, self_id)
             if record is None:
                 return 404, {"error": "账号群配置不存在", "reason": "account_not_found"}
-            from satrap.core.platform.onebot.group_action_types import action_metadata
+            from satrap.core.platform.onebot.group_actions import action_metadata
 
             counts = await asyncio.to_thread(store.approval_inheritance_counts, self_id)
             return 200, {**record, "current": current == self_id, "offline_snapshot": True,
@@ -1231,7 +1424,7 @@ async def _route_group_directory(ctx: _RouteContext) -> ControlResponse | None:
                 store.patch_account, expected_self_id, expected_revision=revision,
                 mode=mode, approval_defaults=cast(dict[str, object], defaults),
             )
-            from satrap.core.platform.onebot.group_action_types import action_metadata
+            from satrap.core.platform.onebot.group_actions import action_metadata
 
             counts = await asyncio.to_thread(store.approval_inheritance_counts, expected_self_id)
             return 200, {**saved, "current": True, "offline_snapshot": True,
@@ -1346,6 +1539,39 @@ async def _route_group_directory(ctx: _RouteContext) -> ControlResponse | None:
     return None
 
 
+_STATUS_PROBE_TASK: asyncio.Task[tuple[dict[str, Any], ServiceProbe]] | None = None
+
+
+async def _run_status_probe() -> tuple[dict[str, Any], ServiceProbe]:
+    """向后端发起单次健康探测并返回响应与探针度量"""
+    measured_at, started = time.time(), time.monotonic()
+    health = await asyncio.to_thread(_check_backend_health)
+    reachable = bool(health.get("running")) or "healthy" in health
+    probe: ServiceProbe = {
+        "target_service": "backend",
+        "measured_at": measured_at,
+        "latency_ms": (time.monotonic() - started) * 1000 if reachable else None,
+        "state": "available" if reachable else "auth_required" if str(health.get("error")) in {"HTTP 401", "HTTP 403"} else "offline",
+    }
+    return health, probe
+
+
+async def _probe_backend_status_singleflight() -> tuple[dict[str, Any], ServiceProbe]:
+    """合并同一事件循环内的并发 /status 健康探测, 避免重复打到后端"""
+    global _STATUS_PROBE_TASK
+    loop = asyncio.get_running_loop()
+    task = _STATUS_PROBE_TASK
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return await task
+    task = asyncio.create_task(_run_status_probe())
+    _STATUS_PROBE_TASK = task
+    try:
+        return await task
+    finally:
+        if _STATUS_PROBE_TASK is task:
+            _STATUS_PROBE_TASK = None
+
+
 async def _route_ui_config_status(ctx: _RouteContext) -> ControlResponse | None:
     """
     ui-config 与后端状态区段: GET /ui-config.json, GET /status
@@ -1390,12 +1616,7 @@ async def _route_ui_config_status(ctx: _RouteContext) -> ControlResponse | None:
         return 200, dict(_CONTROL_RUNTIME.snapshot())
 
     if ctx.method == "GET" and ctx.path == "/status":
-        measured_at, started = time.time(), time.monotonic()
-        health = await asyncio.to_thread(_check_backend_health)
-        reachable = bool(health.get("running")) or "healthy" in health
-        probe: ServiceProbe = {"target_service": "backend", "measured_at": measured_at,
-                               "latency_ms": (time.monotonic() - started) * 1000 if reachable else None,
-                               "state": "available" if reachable else "auth_required" if str(health.get("error")) in {"HTTP 401", "HTTP 403"} else "offline"}
+        health, probe = await _probe_backend_status_singleflight()
         return 200, {
             "running": health.get("running", False),
             "managed": _backend_process is not None and _backend_process.poll() is None,
@@ -1471,6 +1692,9 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
                         "conversation_id": conversation_id,
                         "error": str(error),
                     })
+            if any(item.get("ok", False) for item in results):
+                _invalidate_storage_audit_cache()
+                invalidate_conversation_catalog_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "deleted_count": sum(1 for item in results if item.get("ok", False)),
@@ -1503,11 +1727,14 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
             archive_id = str(payload.get("archive_id") or "").strip()
             if not archive_id:
                 raise ValueError("archive_id 不能为空")
-            return 200, await asyncio.to_thread(
+            restored = await asyncio.to_thread(
                 StorageMaintenanceService(_configured_storage_layout()).restore_archive,
                 CHAT_PLATFORM_ID,
                 archive_id,
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
+            return 200, restored
         except RuntimeError as e:
             return 409, {"error": str(e)}
         except (OSError, TypeError, ValueError) as e:
@@ -1520,12 +1747,14 @@ async def _route_chat_history(ctx: _RouteContext) -> ControlResponse | None:
             archive_id = str(payload.get("archive_id") or "").strip()
             if not archive_id:
                 raise ValueError("archive_id 不能为空")
+            purged = await asyncio.to_thread(
+                StorageMaintenanceService(_configured_storage_layout()).purge_archive,
+                CHAT_PLATFORM_ID,
+                archive_id,
+            )
+            _invalidate_storage_audit_cache()
             return 200, {
-                "ok": await asyncio.to_thread(
-                    StorageMaintenanceService(_configured_storage_layout()).purge_archive,
-                    CHAT_PLATFORM_ID,
-                    archive_id,
-                ),
+                "ok": purged,
                 "archive_id": archive_id,
             }
         except RuntimeError as e:
@@ -1571,6 +1800,7 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
     """
     global _backend_process
     if ctx.method == "POST" and ctx.path == "/start":
+        _invalidate_runtime_probe_caches()
         health = await asyncio.to_thread(_check_backend_health)
         # 检查是否已在运行
         if health.get("running"):
@@ -1625,6 +1855,7 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
                                  "error": "后端进程已退出, 请检查后端日志中的配置或启动错误"}
                 health = await asyncio.to_thread(_check_backend_health)
                 if health.get("running"):
+                    _invalidate_runtime_probe_caches()
                     return 200, {"ok": True, "message": "后端已启动"}
             return 200, {"ok": True, "message": "后端启动中，请稍候..."}
             # 等待后端就绪
@@ -1634,10 +1865,12 @@ async def _run_lifecycle(ctx: _RouteContext) -> ControlResponse | None:
 
     if ctx.method == "POST" and ctx.path == "/stop":
         await asyncio.to_thread(_cleanup_backend)
+        _invalidate_runtime_probe_caches()
         return 200, {"ok": True, "message": "后端已停止"}
 
     if ctx.method == "POST" and ctx.path == "/restart":
         await asyncio.to_thread(_cleanup_backend)
+        _invalidate_runtime_probe_caches()
         await asyncio.sleep(1)
 
         backend_host, backend_port = _configured_backend_address()
@@ -1691,7 +1924,7 @@ def _read_telemetry_source(service: str, path: str) -> dict[str, object]:
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         url = f"http://{authority}{path}"
     try:
-        with urllib.request.urlopen(_authenticated_request(url), timeout=2) as response:
+        with _urlopen_local_fast(_authenticated_request(url), timeout=2) as response:
             body = response.read(8_000_001)
             if len(body) > 8_000_000:
                 raise SourceUnavailable("error", "source_response_too_large")
@@ -1722,7 +1955,7 @@ async def _route_telemetry(ctx: _RouteContext) -> ControlResponse | None:
     if not ctx.path.startswith("/api/stats/") and ctx.path not in {"/config/telemetry", "/api/activity", "/api/activity/local"}:
         return None
     from satrap.core.telemetry.api import QUERY_WORKERS, telemetry_response
-    from satrap.core.telemetry.contracts import JsonValue, Service
+    from satrap.core.type.telemetry import JsonValue, Service
     from collections.abc import Callable
 
     try:
@@ -1735,13 +1968,16 @@ async def _route_telemetry(ctx: _RouteContext) -> ControlResponse | None:
                                     fetch=cast(Callable[[Service, str], dict[str, JsonValue]], _read_telemetry_source))
 
 
-async def _action_backend_request(path: str, payload: object = None) -> tuple[int, dict[str, object]]:
+async def _action_backend_request(
+    path: str, payload: object = None, *, pass_through_not_found: bool = False,
+) -> tuple[int, dict[str, object]]:
     """
     异步访问固定 Backend, 长审批等待不占用统计或 SQLite 工作线程
 
     参数:
     - path: 宿主生成的审批接口路径
     - payload: 可选的已校验决策批次, 缺少时为 GET
+    - pass_through_not_found: 为真时 404 按业务结果原样返回 (如会话未激活); 默认视为后端版本不支持该接口
 
     返回:
     - 有界 JSON 响应, 发送后连接不确定时不重试或改走其它执行路径
@@ -1750,38 +1986,61 @@ async def _action_backend_request(path: str, payload: object = None) -> tuple[in
     from satrap.core.platform.action_catalog import ACTION_READS
     from satrap.core.telemetry.api import SourceUnavailable
 
-    def request_spec() -> tuple[str, dict[str, str]]:
+    def request_spec() -> tuple[str, dict[str, str], str, int]:
         """
         在线程中读取服务地址和内部认证资料
 
         返回:
-        - 仅当前配置允许的地址及请求头
+        - 仅当前配置允许的地址, 请求头及主机端口
         """
         host, port = _configured_backend_address()
         host = _connect_host(host)
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         request = _authenticated_request(f"http://{authority}{path}")
-        return request.full_url, dict(request.header_items())
-    url, headers = await ACTION_READS.run(request_spec)
+        return request.full_url, dict(request.header_items()), host, port
+    url, headers, target_host, target_port = await ACTION_READS.run(request_spec)
+    unpatched_client = getattr(aiohttp.ClientSession, "__module__", "").startswith("aiohttp")
+    if unpatched_client and is_local_tcp_port_listening(target_host, target_port) is False:
+        raise SourceUnavailable('error' if payload is not None else 'offline',
+                                'decision_unconfirmed' if payload is not None else 'service_unreachable')
+    timeout = aiohttp.ClientTimeout(total=330 if payload is not None else 3)
+    loop = asyncio.get_running_loop()
+    method_name = 'POST' if payload is not None else 'GET'
+
+    async def _send_with_session(session: Any, request_timeout: Any = None) -> tuple[int, dict[str, object]]:
+        kwargs: dict[str, Any] = {'json': payload, 'headers': headers}
+        if request_timeout is not None:
+            kwargs['timeout'] = request_timeout
+        async with session.request(method_name, url, **kwargs) as response:
+            if response.status in {401, 403}:
+                raise SourceUnavailable('auth_required', 'service_auth_required')
+            if response.status == 404 and not pass_through_not_found:
+                raise SourceUnavailable('error', 'unsupported_version')
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > 8_000_000:
+                    raise SourceUnavailable('error', 'source_response_too_large')
+            result = json.loads(data)
+            if not isinstance(result, dict):
+                raise SourceUnavailable('error', 'source_invalid_response')
+            return response.status, cast(dict[str, object], result)
+
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=330 if payload is not None else 3)) as session:
-            async with session.request('POST' if payload is not None else 'GET', url, json=payload, headers=headers) as response:
-                if response.status in {401, 403}:
-                    raise SourceUnavailable('auth_required', 'service_auth_required')
-                if response.status == 404:
-                    raise SourceUnavailable('error', 'unsupported_version')
-                data = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    data.extend(chunk)
-                    if len(data) > 8_000_000:
-                        raise SourceUnavailable('error', 'source_response_too_large')
-                result = json.loads(data)
-                if not isinstance(result, dict):
-                    raise SourceUnavailable('error', 'source_invalid_response')
-                return response.status, cast(dict[str, object], result)
+        if unpatched_client and loop in _MANAGED_HTTP_LOOPS:
+            pooled = _INTERNAL_HTTP_SESSIONS.get(loop)
+            if pooled is None or pooled.closed:
+                pooled = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=16, keepalive_timeout=15.0))
+                _INTERNAL_HTTP_SESSIONS[loop] = pooled
+            return await _send_with_session(pooled, request_timeout=timeout)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            return await _send_with_session(session)
     except (aiohttp.ClientError, TimeoutError) as error:
         raise SourceUnavailable('error' if payload is not None else 'offline',
                                 'decision_unconfirmed' if payload is not None else 'service_unreachable') from error
+
+
+_DEFAULT_ACTION_BACKEND_REQUEST = _action_backend_request
 
 
 async def _route_platform_actions(ctx: _RouteContext) -> ControlResponse | None:
@@ -2171,7 +2430,7 @@ def _read_config_snapshot(resource: str, model_type: str = 'llm') -> dict[str, o
         elif resource == 'edictum_configs':
             data = _edictum_config_service(PluginCatalog().snapshot()).list_configs()
         else:
-            data = _plugin_management_service(PluginCatalog().snapshot()).list_plugins()
+            data = _list_plugins_readonly(PluginCatalog().snapshot())
         after = _config_versions(resources[resource], False)['resources']
         if before == after:
             return {'data': data, 'versions': after}
@@ -2213,7 +2472,11 @@ async def _route_config_document(ctx: _RouteContext) -> ControlResponse | None:
             if ctx.path == '/config/overview':
                 return 200, await RAG_WORKERS.run(_read_config_overview)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
-            return 200, await RAG_WORKERS.run(_read_config_snapshot, query.get('resource', [''])[0], query.get('type', ['llm'])[0])
+            resource = query.get('resource', [''])[0]
+            snapshot = await RAG_WORKERS.run(_read_config_snapshot, resource, query.get('type', ['llm'])[0])
+            if resource == 'plugin_catalog' and 'health' in query.get('include', [''])[0].split(','):
+                snapshot = {'data': await _plugin_health(cast(list[dict[str, Any]], snapshot['data'])), 'versions': snapshot['versions']}
+            return 200, snapshot
         except WorkerBusyError as error:
             return 503, {'error': str(error)}
         except RuntimeError as error:
@@ -2550,21 +2813,13 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
     """
     if ctx.method == "GET" and ctx.path == "/storage/audit":
         try:
-            config_data = load_config_document(CONFIG_PATH)
-            configured_platforms = {
-                CHAT_PLATFORM_ID,
-                *_configured_platform_ids(config_data),
-            }
-            items = await asyncio.to_thread(
-                StorageMaintenanceService(
-                    _configured_storage_layout(config_data)
-                ).scan,
-                configured_platforms,
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
+            force_refresh = (
+                str(query.get("refresh", [""])[0]).lower() in {"1", "true"}
+                or str(query.get("force", [""])[0]).lower() in {"1", "true"}
             )
-            return 200, {
-                "items": [item.to_dict() for item in items],
-                "summary": StorageMaintenanceService.audit_summary(items),
-            }
+            config_data = load_config_document(CONFIG_PATH)
+            return 200, await _storage_audit_snapshot(config_data, force=force_refresh)
         except (OSError, TypeError, ValueError) as e:
             return 400, {"error": str(e)}
 
@@ -2579,6 +2834,8 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 StorageMaintenanceService(_configured_storage_layout()).cleanup,
                 [str(item) for item in cast(list[object], raw_ids)],
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "results": results,
@@ -2592,11 +2849,14 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
         try:
             await asyncio.to_thread(_require_backend_stopped)
             payload = await _read_json_body(ctx.reader, ctx.raw_request)
-            return 200, await asyncio.to_thread(
+            restored = await asyncio.to_thread(
                 StorageMaintenanceService(_configured_storage_layout()).restore_archive,
                 str(payload.get("platform_id", "")).strip(),
                 str(payload.get("archive_id", "")).strip(),
             )
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache()
+            return 200, restored
         except RuntimeError as e:
             return 409, {"error": str(e)}
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
@@ -2611,6 +2871,7 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 str(payload.get("platform_id", "")).strip(),
                 str(payload.get("archive_id", "")).strip(),
             )
+            _invalidate_storage_audit_cache()
             return 200, {"ok": deleted}
         except RuntimeError as e:
             return 409, {"error": str(e)}
@@ -2636,6 +2897,7 @@ async def _route_storage(ctx: _RouteContext) -> ControlResponse | None:
                 older_than_days=(float(raw_days) if raw_days is not None else None),
                 platform_id=str(payload.get("platform_id", "")).strip() or None,
             )
+            _invalidate_storage_audit_cache()
             return 200, {
                 "ok": all(item.get("ok", False) for item in results),
                 "results": results,
@@ -2673,7 +2935,9 @@ async def _route_validation_maintenance(ctx: _RouteContext) -> ControlResponse |
             if ctx.method == "GET":
                 return 200, dict(await RAG_WORKERS.run(settings.read))
             if ctx.method == "PUT":
-                return 200, dict(await RAG_WORKERS.run(settings.save, await _read_json_body(ctx.reader, ctx.raw_request)))
+                saved_settings = dict(await RAG_WORKERS.run(settings.save, await _read_json_body(ctx.reader, ctx.raw_request)))
+                _invalidate_storage_audit_cache()
+                return 200, saved_settings
         return 405, {"error": "该入口不支持此方法", "code": "method_not_allowed"}
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "revision_conflict"}
@@ -3180,9 +3444,16 @@ async def _route_conversation_data(ctx: _RouteContext) -> ControlResponse | None
         if response is not None:
             if response[0] >= 400:
                 logger.warning(f"[对话数据] 运行服务拒绝操作: {platform}/{conversation}, HTTP {response[0]}, {response[1].get('error', '')}")
+            elif payload.get("action") not in {None, "read"}:
+                _invalidate_storage_audit_cache()
+                invalidate_conversation_catalog_cache(layout.platform_db(platform))
             return response
         logger.info(f"[对话数据] 服务未运行, 使用冷管理: {platform}/{conversation}")
-        return 200, await RAG_WORKERS.run(perform_data_operation, str(layout.platform_db(platform)), conversation, str(payload.get("layer", "context")), payload)
+        cold_result = await RAG_WORKERS.run(perform_data_operation, str(layout.platform_db(platform)), conversation, str(payload.get("layer", "context")), payload)
+        if payload.get("action") not in {None, "read"}:
+            _invalidate_storage_audit_cache()
+            invalidate_conversation_catalog_cache(layout.platform_db(platform))
+        return 200, cold_result
     except ConversationDataConflict as error:
         logger.warning(f"[对话数据] 编辑冲突: {platform}/{conversation}, {error}")
         return 409, {"error": str(error)}
@@ -3212,10 +3483,34 @@ def _plugin_management_service(catalog: PluginCatalog | None = None) -> PluginMa
     """
     catalog = catalog or PluginCatalog().snapshot()
     service = _edictum_config_service(catalog)
-    models = _model_config_service().manager
     return PluginManagementService(catalog, service.list_configs(), ChatPluginRegistry(),
-                                   manager=PluginConfigManager(), models=models,
-                                   rag=RagService(_configured_storage_layout(), models, "local"), edictum=service)
+                                   manager=PluginConfigManager(), models=service.models,
+                                   rag=service.rag, edictum=service)
+
+
+_DEFAULT_PLUGIN_MANAGEMENT_SERVICE = _plugin_management_service
+
+
+def _list_plugins_readonly(catalog: PluginCatalog | None = None) -> list[dict[str, Any]]:
+    """仅用于只读插件列表, 跳过与列表无关的 RagService 和 ModelConfigManager 构造"""
+    resolved_catalog = catalog or PluginCatalog().snapshot()
+    if (
+        _plugin_management_service is not _DEFAULT_PLUGIN_MANAGEMENT_SERVICE
+        or _edictum_config_service is not _DEFAULT_EDICTUM_CONFIG_SERVICE
+    ):
+        return _plugin_management_service(resolved_catalog).list_plugins()
+    config_data = load_config_document(CONFIG_PATH)
+    manager = EdictumConfigManager(
+        _edictum_type_registry(),
+        storage_path=_edictum_storage_path(config_data),
+        plugin_catalog=resolved_catalog,
+    )
+    return PluginManagementService(
+        resolved_catalog,
+        manager.list_configs(),
+        ChatPluginRegistry(),
+        manager=PluginConfigManager(),
+    ).list_plugins()
 
 
 def _read_plugin_global_config(name: str, catalog: PluginCatalog) -> dict[str, Any]:
@@ -3248,7 +3543,7 @@ def _plugin_runtime_request(target: str, url: str, scope: dict[str, str] | None 
     request.data = json.dumps(scope or {}, ensure_ascii=False).encode("utf-8")
     request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with _urlopen_local_fast(request, timeout=45) as response:
             payload = json.loads(response.read(2 * 1024 * 1024))
         if not isinstance(payload, dict):
             raise ValueError("运行服务返回了无效结果")
@@ -3288,6 +3583,9 @@ def _plugin_runtime_targets(kind: str | None, location_id: str | None) -> list[t
     return urls
 
 
+_DEFAULT_PLUGIN_RUNTIME_TARGETS = _plugin_runtime_targets
+
+
 async def _apply_plugin_runtime(*, plugin_name: str | None = None, kind: str | None = None, location_id: str | None = None,
                                 operation_id: str | None = None) -> list[dict[str, Any]]:
     """
@@ -3302,6 +3600,7 @@ async def _apply_plugin_runtime(*, plugin_name: str | None = None, kind: str | N
     返回:
     - 所选服务独立的运行应用结果
     """
+    _invalidate_runtime_probe_caches()
     with progress_phase("config_read_ms"):
         urls = await RAG_WORKERS.run(_plugin_runtime_targets, kind, location_id)
     scope = {"plugin_name": plugin_name} if plugin_name else {}
@@ -3334,8 +3633,16 @@ def _plugin_snapshot_request(target: str, url: str, name: str | None) -> dict[st
     - 目标服务状态与关联的实例快照, 服务不可用时保留明确状态
     """
     try:
-        with urllib.request.urlopen(_authenticated_request(url), timeout=3) as response:
-            payload = json.loads(response.read(2 * 1024 * 1024))
+        try:
+            with _urlopen_local_fast(_authenticated_request(url), timeout=3) as response:
+                payload = json.loads(response.read(2 * 1024 * 1024))
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and url.endswith("/api/edictum/plugins/runtime"):
+                fallback_url = url[:-len("/api/edictum/plugins/runtime")] + "/api/sessions"
+                with _urlopen_local_fast(_authenticated_request(fallback_url), timeout=3) as response:
+                    payload = json.loads(response.read(2 * 1024 * 1024))
+            else:
+                raise
         instances: list[dict[str, Any]] = []
         for session in payload.get("sessions", []):
             plugins = session.get("plugins", session.get("runtime", {}).get("plugins", []))
@@ -3354,19 +3661,13 @@ def _plugin_snapshot_request(target: str, url: str, name: str | None) -> dict[st
         return {"target": target, "status": "error", "error": str(error), "instances": []}
 
 
-async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    每个服务仅读取一次实例列表, 批量补齐插件健康资料
+_DEFAULT_PLUGIN_SNAPSHOT_REQUEST = _plugin_snapshot_request
 
-    参数:
-    - items: 当前请求固定的目录与使用位置
 
-    返回:
-    - 附带来源覆盖和实际加载状态的插件目录
-    """
-    targets = await RAG_WORKERS.run(_plugin_runtime_targets, None, None)
-    urls = [(target, url.replace("/reconcile", "/runtime") if target == "Chat" else url.replace("/api/edictum/plugins/reconcile", "/api/sessions"))
-            for target, url in targets]
+async def _collect_plugin_health_snapshot(
+    urls: tuple[tuple[str, str], ...],
+) -> tuple[dict[str, PluginHealthSource], dict[str, list[dict[str, Any]]], float]:
+    """向运行服务采集一次插件运行快照并按插件名归并"""
     outcomes = await asyncio.gather(*(RAG_WORKERS.run(_plugin_snapshot_request, target, url, None) for target, url in urls), return_exceptions=True)
     sources: dict[str, PluginHealthSource] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
@@ -3383,6 +3684,47 @@ async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 plugin = instance.get("plugin", {})
                 if isinstance(plugin.get("name"), str):
                     by_name.setdefault(plugin["name"], []).append({"service": target, **instance})
+    return sources, by_name, observed
+
+
+async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    每个服务仅读取一次实例列表, 批量补齐插件健康资料
+
+    参数:
+    - items: 当前请求固定的目录与使用位置
+
+    返回:
+    - 附带来源覆盖和实际加载状态的插件目录
+    """
+    targets = await RAG_WORKERS.run(_plugin_runtime_targets, None, None)
+    urls = tuple((target, url.replace("/reconcile", "/runtime") if target == "Chat" else url.replace("/api/edictum/plugins/reconcile", "/api/edictum/plugins/runtime"))
+                 for target, url in targets)
+    use_cache = (
+        _plugin_runtime_targets is _DEFAULT_PLUGIN_RUNTIME_TARGETS
+        and _plugin_snapshot_request is _DEFAULT_PLUGIN_SNAPSHOT_REQUEST
+    )
+    now = time.monotonic()
+    cached = _PLUGIN_HEALTH_CACHE.get(urls) if use_cache else None
+    if cached is not None and now - cached[0] < _RUNTIME_PROBE_CACHE_TTL:
+        sources, by_name, observed = cached[1], cached[2], cached[3]
+    else:
+        loop = asyncio.get_running_loop()
+        epoch = _RUNTIME_CACHE_EPOCH
+        flight_key = (loop, urls, epoch)
+        task = _PLUGIN_HEALTH_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(_collect_plugin_health_snapshot(urls))
+            _PLUGIN_HEALTH_FLIGHTS[flight_key] = task
+        try:
+            sources, by_name, observed = await task
+        finally:
+            if _PLUGIN_HEALTH_FLIGHTS.get(flight_key) is task:
+                _PLUGIN_HEALTH_FLIGHTS.pop(flight_key, None)
+        if use_cache and epoch == _RUNTIME_CACHE_EPOCH:
+            _PLUGIN_HEALTH_CACHE[urls] = (time.monotonic(), sources, by_name, observed)
+            if len(_PLUGIN_HEALTH_CACHE) > 8:
+                _PLUGIN_HEALTH_CACHE.pop(next(iter(_PLUGIN_HEALTH_CACHE)))
     result_items: list[dict[str, Any]] = []
     for item in items:
         expected = (["Chat"] if item.get("chat_enabled") else []) + (["Edictum"] if item.get("edictum_configs") else [])
@@ -3413,6 +3755,37 @@ async def _plugin_health(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result_items
 
 
+async def _fetch_agent_instance_counts(provider: str) -> tuple[dict[tuple[str, str], dict[str, int]], dict[str, object]]:
+    """向后端拉取一次 /api/agents/runtime 并按 (provider, agent) 汇总"""
+    from satrap.core.telemetry.api import SourceUnavailable
+
+    try:
+        status, payload = await _action_backend_request("/api/agents/runtime")
+        entries = payload.get("items")
+        if status != 200 or not isinstance(entries, list) or payload.get("complete") is not True:
+            raise SourceUnavailable("error", "source_invalid_response")
+        counts: dict[tuple[str, str], dict[str, int]] = {}
+        for raw_entry in cast(list[object], entries):
+            if not isinstance(raw_entry, dict):
+                raise SourceUnavailable("error", "source_invalid_response")
+            entry = cast(dict[str, object], raw_entry)
+            agent = entry.get("agent")
+            entry_provider = entry.get("provider")
+            if not isinstance(agent, str) or not isinstance(entry_provider, str):
+                raise SourceUnavailable("error", "source_invalid_response")
+            if any(not isinstance(entry.get(key), int) or isinstance(entry[key], bool) or cast(int, entry[key]) < 0 for key in ("active_instances", "running_instances")):
+                raise SourceUnavailable("error", "source_invalid_response")
+            key = (entry_provider, agent)
+            if key in counts:
+                raise SourceUnavailable("error", "source_invalid_response")
+            counts[key] = {metric: cast(int, entry[metric]) for metric in ("active_instances", "running_instances")}
+        source: dict[str, object] = {"state": "available", "as_of": payload.get("as_of"), "complete": True}
+    except SourceUnavailable as error:
+        counts = {}
+        source = {"state": error.state, "as_of": None, "complete": False, "reason_code": error.reason_code}
+    return counts, source
+
+
 async def _agent_instance_counts(configs: dict[str, dict[str, Any]], provider: str) -> dict[str, dict[str, Any]]:
     """
     一次读取运行服务内存计数, 离线或未获认证时数量保持未知
@@ -3424,33 +3797,32 @@ async def _agent_instance_counts(configs: dict[str, dict[str, Any]], provider: s
     返回:
     - 附带实例计数及其来源覆盖的目录
     """
-    from satrap.core.telemetry.api import SourceUnavailable
-
-    try:
-        status, payload = await _action_backend_request("/api/agents/runtime")
-        entries = payload.get("items")
-        if status != 200 or not isinstance(entries, list) or payload.get("complete") is not True:
-            raise SourceUnavailable("error", "source_invalid_response")
-        counts: dict[str, dict[str, int]] = {}
-        for raw_entry in cast(list[object], entries):
-            if not isinstance(raw_entry, dict):
-                raise SourceUnavailable("error", "source_invalid_response")
-            entry = cast(dict[str, object], raw_entry)
-            agent = entry.get("agent")
-            if not isinstance(agent, str) or not isinstance(entry.get("provider"), str):
-                raise SourceUnavailable("error", "source_invalid_response")
-            if any(not isinstance(entry.get(key), int) or isinstance(entry[key], bool) or cast(int, entry[key]) < 0 for key in ("active_instances", "running_instances")):
-                raise SourceUnavailable("error", "source_invalid_response")
-            if entry["provider"] == provider:
-                if agent in counts:
-                    raise SourceUnavailable("error", "source_invalid_response")
-                counts[agent] = {key: cast(int, entry[key]) for key in ("active_instances", "running_instances")}
-        source: dict[str, object] = {"state": "available", "as_of": payload.get("as_of"), "complete": True}
-    except SourceUnavailable as error:
-        counts = {}
-        source = {"state": error.state, "as_of": None, "complete": False, "reason_code": error.reason_code}
-    return {name: {**config, "active_instances": counts.get(name, {}).get("active_instances", 0) if source["complete"] else None,
-                   "running_instances": counts.get(name, {}).get("running_instances", 0) if source["complete"] else None,
+    host, port = await RAG_WORKERS.run(_configured_backend_address)
+    cache_key = (_connect_host(host), int(port))
+    use_cache = _action_backend_request is _DEFAULT_ACTION_BACKEND_REQUEST
+    now = time.monotonic()
+    cached = _AGENT_COUNTS_CACHE.get(cache_key) if use_cache else None
+    if cached is not None and now - cached[0] < _RUNTIME_PROBE_CACHE_TTL:
+        all_counts, source = cached[1], cached[2]
+    else:
+        loop = asyncio.get_running_loop()
+        epoch = _RUNTIME_CACHE_EPOCH
+        flight_key = (loop, cache_key[0], cache_key[1], epoch)
+        task = _AGENT_COUNTS_FLIGHTS.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(_fetch_agent_instance_counts(provider))
+            _AGENT_COUNTS_FLIGHTS[flight_key] = task
+        try:
+            all_counts, source = await task
+        finally:
+            if _AGENT_COUNTS_FLIGHTS.get(flight_key) is task:
+                _AGENT_COUNTS_FLIGHTS.pop(flight_key, None)
+        if use_cache and epoch == _RUNTIME_CACHE_EPOCH:
+            _AGENT_COUNTS_CACHE[cache_key] = (time.monotonic(), all_counts, source)
+            if len(_AGENT_COUNTS_CACHE) > 8:
+                _AGENT_COUNTS_CACHE.pop(next(iter(_AGENT_COUNTS_CACHE)))
+    return {name: {**config, "active_instances": all_counts.get((provider, name), {}).get("active_instances", 0) if source["complete"] else None,
+                   "running_instances": all_counts.get((provider, name), {}).get("running_instances", 0) if source["complete"] else None,
                    "runtime_source": source} for name, config in configs.items()}
 
 
@@ -3478,7 +3850,7 @@ async def _route_plugin_usages(ctx: _RouteContext) -> ControlResponse | None:
             host = _connect_host(host)
             host = f"[{host}]" if ":" in host and not host.startswith("[") else host
             urls = [("Chat", _configured_chat_url("/api/chat/plugins/runtime")),
-                    ("Edictum", f"http://{host}:{port}/api/sessions")]
+                    ("Edictum", f"http://{host}:{port}/api/edictum/plugins/runtime")]
             results = await asyncio.gather(*(RAG_WORKERS.run(_plugin_snapshot_request, target, url, name) for target, url in urls), return_exceptions=True)
             return 200, {"ok": True, "services": [result if isinstance(result, dict) else {"target": urls[index][0], "status": "error", "error": str(result), "instances": []} for index, result in enumerate(results)]}
         if action != "usages":
@@ -3492,6 +3864,7 @@ async def _route_plugin_usages(ctx: _RouteContext) -> ControlResponse | None:
         if "apply_runtime" in payload and not isinstance(payload["apply_runtime"], bool):
             raise ValueError("apply_runtime 必须为布尔值")
         result = await RAG_WORKERS.run(service.save_usage, name, payload["kind"], payload["location_id"], payload["state"], payload["expected_revision"])
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error)}
     except KeyError as error:
@@ -3534,6 +3907,143 @@ async def _route_plugin_config(ctx: _RouteContext) -> ControlResponse | None:
             except ApplicationProgressError as error:
                 return error.status, {"error": str(error)}
         return 200, {"ok": True, "runtime": await _apply_plugin_runtime(**scope)}
+    if ctx.path.startswith("/config/plugins/") and ctx.path.endswith("/flow-nodes") and ctx.method in {"GET", "PUT"}:
+        name = urllib.parse.unquote(ctx.path[len("/config/plugins/"):-len("/flow-nodes")])
+        try:
+            catalog = await PluginCatalog().snapshot_async()
+            service = await RAG_WORKERS.run(_plugin_management_service, catalog)
+            if ctx.method == "GET":
+                return 200, await RAG_WORKERS.run(service.get_flow_nodes, name)
+            payload = await _read_json_body(ctx.reader, ctx.raw_request)
+            nodes = payload.get("config")
+            revision = payload.get("expected_revision")
+            if not isinstance(nodes, dict) or not isinstance(revision, str):
+                raise ValueError("缺少 config 对象或 expected_revision")
+            return 200, await RAG_WORKERS.run(service.save_flow_nodes, name, nodes, revision)
+        except ConfigRevisionConflict as error:
+            return 409, {"error": str(error)}
+        except KeyError as error:
+            return 404, {"error": str(error)}
+        except WorkerBusyError as error:
+            return 503, {"error": str(error)}
+        except (OSError, TypeError, ValueError) as error:
+            return 400, {"error": str(error)}
+
+    if ctx.path.startswith("/config/plugins/") and ctx.path.endswith("/frontend") and ctx.method == "GET":
+        name = urllib.parse.unquote(ctx.path[len("/config/plugins/"):-len("/frontend")])
+        if not name or "/" in name:
+            return None
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
+        slot = str((query.get("slot") or ["plugin-detail"])[0] or "plugin-detail").strip()
+        conversation_id = str((query.get("conversation") or [""])[0] or "").strip()
+        model_name = str((query.get("model") or [""])[0] or "").strip()
+        if slot not in FRONTEND_SLOTS:
+            return 400, {"error": f"不支持的前端挂载点: {slot}"}
+        catalog = await PluginCatalog().snapshot_async()
+        entry = catalog.get(name)
+        if entry is None:
+            return 404, {"error": f"插件不存在: {name}"}
+        if entry.frontend is None or slot not in entry.frontend.slots:
+            return 200, {"ok": True, "slot": slot, "items": []}
+        mgr = PluginConfigManager()
+        host = StandalonePluginHost(
+            name,
+            _storage_layout=_configured_storage_layout(),
+            _model_reader=ModelConfigManager(),
+            _config_manager=mgr,
+            _catalog=catalog,
+        )
+        config = await RAG_WORKERS.run(mgr.load_global, name, entry.config_schema)
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=model_name,
+            session_type="control",
+        )
+        state_result = await asyncio.to_thread(
+            PluginFrontendRuntime.read_slot_state,
+            entry,
+            context,
+            config=config,
+            plugin_host=host,
+        )
+        return 200, {
+            "ok": True,
+            "slot": slot,
+            "items": [{
+                "plugin": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
+                "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
+                "data": state_result.get("data", {}),
+                **({"error": state_result["error"]} if "error" in state_result else {}),
+            }],
+        }
+
+    if ctx.path.startswith("/config/plugins/") and ctx.path.endswith("/frontend/action") and ctx.method == "POST":
+        name = urllib.parse.unquote(ctx.path[len("/config/plugins/"):-len("/frontend/action")])
+        if not name or "/" in name:
+            return None
+        try:
+            payload = await _read_json_body(ctx.reader, ctx.raw_request)
+            action_name = str(payload.get("action") or "").strip()
+            if not action_name:
+                raise ValueError("缺少 action 参数")
+            raw_params = payload.get("params")
+            if raw_params is None:
+                params: dict[str, Any] = {}
+            elif isinstance(raw_params, dict):
+                params = cast(dict[str, Any], raw_params)
+            else:
+                raise ValueError("params 必须是对象")
+            slot = str(payload.get("slot") or "plugin-detail").strip() or "plugin-detail"
+            if slot not in FRONTEND_SLOTS:
+                raise ValueError(f"不支持的前端挂载点: {slot}")
+            conversation_id = str(payload.get("conversation") or "").strip()
+            model_name = str(payload.get("model") or "").strip()
+            catalog = await PluginCatalog().snapshot_async()
+            entry = catalog.get(name)
+            if entry is None:
+                raise KeyError(f"插件不存在: {name}")
+            mgr = PluginConfigManager()
+            host = StandalonePluginHost(
+                name,
+                _storage_layout=_configured_storage_layout(),
+                _model_reader=ModelConfigManager(),
+                _config_manager=mgr,
+                _catalog=catalog,
+            )
+            config = await RAG_WORKERS.run(mgr.load_global, name, entry.config_schema)
+            context = FrontendViewContext(
+                slot=slot,
+                conversation_id=conversation_id,
+                model_config=model_name,
+                session_type="control",
+            )
+            result = await asyncio.to_thread(
+                PluginFrontendRuntime.invoke_action,
+                entry,
+                action_name,
+                params,
+                context,
+                config=config,
+                plugin_host=host,
+            )
+        except KeyError as error:
+            return 404, {"error": str(error)}
+        except WorkerBusyError as error:
+            return 503, {"error": str(error)}
+        except (OSError, TypeError, ValueError) as error:
+            return 400, {"error": str(error)}
+        except (RuntimeError, TimeoutError) as error:
+            logger.error(f"[控制服务] 触发插件前端动作失败 ({name}): {error}")
+            return 500, {"error": str(error)}
+        if result.get("config_updated"):
+            runtime = await _apply_plugin_runtime(plugin_name=name)
+            return 200, {"ok": bool(result.get("ok", True)), "plugin": name, **result, "runtime": runtime}
+        return 200, {"ok": bool(result.get("ok", True)), "plugin": name, **result}
+
     prefix = "/config/plugins/"
     if not ctx.path.startswith(prefix) or not ctx.path.endswith("/config") or ctx.method not in {"GET", "PUT"}:
         return None
@@ -3551,6 +4061,7 @@ async def _route_plugin_config(ctx: _RouteContext) -> ControlResponse | None:
         if not isinstance(values, dict) or not isinstance(revision, str):
             raise ValueError("缺少 config 对象或 expected_revision")
         result = await RAG_WORKERS.run(service.save_config, name, values, revision)
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error)}
     except KeyError as error:
@@ -3589,6 +4100,7 @@ async def _route_plugin_execution(ctx: _RouteContext) -> ControlResponse | None:
         if not isinstance(payload, dict) or set(payload) != {"execution_enabled", "expected_revision"}:
             raise ValueError("必须提供 execution_enabled 和 expected_revision")
         state = await RAG_WORKERS.run(manager.save_execution, name, payload["execution_enabled"], payload["expected_revision"])
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "revision_conflict"}
     except WorkerBusyError as error:
@@ -3659,6 +4171,7 @@ async def _route_platform_execution(ctx: _RouteContext) -> ControlResponse | Non
             return config_document_revision(saved)
 
         revision = await RAG_WORKERS.run(save)
+        _invalidate_runtime_probe_caches()
     except ConfigRevisionConflict as error:
         return 409, {"error": str(error), "code": "config_revision_conflict"}
     except KeyError:
@@ -3724,7 +4237,9 @@ async def _route_plugin_install(ctx: _RouteContext) -> ControlResponse | None:
         if ctx.path.endswith("/discard"):
             await RAG_WORKERS.run(PLUGIN_INSTALLER.discard, token)
             return 200, {"ok": True}
-        return 200, await RAG_WORKERS.run(PLUGIN_INSTALLER.install, token)
+        installed = await RAG_WORKERS.run(PLUGIN_INSTALLER.install, token)
+        _invalidate_runtime_probe_caches()
+        return 200, installed
     except PluginAlreadyInstalled as error:
         return 409, {"error": str(error), "code": "plugin_already_installed", "installed_version": error.installed_version}
     except WorkerBusyError as error:
@@ -3746,7 +4261,7 @@ async def _route_edictum_metadata(ctx: _RouteContext) -> ControlResponse | None:
     if ctx.method == "GET" and ctx.path == "/config/plugins":
         try:
             catalog = await PluginCatalog().snapshot_async()
-            items = await RAG_WORKERS.run(lambda: _plugin_management_service(catalog).list_plugins())
+            items = await RAG_WORKERS.run(_list_plugins_readonly, catalog)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(ctx.raw_path).query)
             if "health" in query.get("include", [""])[0].split(","):
                 items = await _plugin_health(items)
@@ -3759,12 +4274,43 @@ async def _route_edictum_metadata(ctx: _RouteContext) -> ControlResponse | None:
 
     if ctx.method == "GET" and ctx.path == "/config/edictum/types":
         try:
-            return 200, {"types": await RAG_WORKERS.run(lambda: create_default_edictum_type_registry().list_types())}
+            # 走共享服务: flow 类型需要附带节点/端口契约, 编辑器据此渲染节点面板
+            return 200, {"types": await RAG_WORKERS.run(lambda: _edictum_config_service().list_types())}
         except WorkerBusyError as e:
             logger.warning(f"[Edictum 类型] 工作队列已满: {e}")
             return 503, {"error": str(e)}
         except (OSError, TypeError, ValueError) as e:
             return 400, {"error": str(e)}
+
+    if ctx.method == "POST" and ctx.path == "/config/edictum/flow/validate":
+        try:
+            payload = await _read_json_body(ctx.reader, ctx.raw_request)
+            if isinstance(payload, dict) and payload.get("platform_id"):
+                from satrap.core.telemetry.api import SourceUnavailable
+                try:
+                    return await asyncio.wait_for(
+                        _action_backend_request("/api/config/edictum/flow/validate", payload), timeout=3
+                    )
+                except (OSError, TimeoutError, SourceUnavailable):
+                    pass  # 后端不可用时仍允许冷校验, 能力未知
+            service = _edictum_config_service()
+            return 200, await RAG_WORKERS.run(lambda: service.validate_flow(payload))
+        except WorkerBusyError as e:
+            logger.warning(f"[Edictum 流程校验] 工作队列已满: {e}")
+            return 503, {"error": str(e)}
+        except (OSError, TypeError, ValueError) as e:
+            return 400, {"error": str(e)}
+
+    if ctx.method == "GET" and ctx.path == "/config/edictum/flow/runtime":
+        # 运行状态只存在于后端进程内的活会话, 控制服务代理到后端
+        query = urllib.parse.urlsplit(ctx.raw_path).query
+        try:
+            # 404 是业务结果 (平台未运行/会话未激活), 原样透传, 前端据此显示"会话未运行"
+            status, result = await _action_backend_request(
+                f"/api/config/edictum/flow/runtime?{query}", pass_through_not_found=True)
+            return status, result
+        except Exception as error:
+            return 503, {"error": f"后端不可用: {error}"}
 
     if ctx.method == "GET" and ctx.path == "/config/edictum/plugins":
         try:
@@ -3826,7 +4372,7 @@ async def _route_session_plugin_config(ctx: _RouteContext) -> ControlResponse | 
         tool_settings: dict[str, Any] = {}
         spec = None
         if name == "friend_manager":
-            from satrap.edictum.plugin_spec import parse_plugin_specs
+            from satrap.edictum.plugin.spec import parse_plugin_specs
             spec = next((item for item in parse_plugin_specs(plugin_specs, edictum.plugin_catalog) if item.name == name), None)
             if spec is None:
                 spec = parse_plugin_specs([{"name": name, "config_version": entry.config_version}], edictum.plugin_catalog)[0]
@@ -4053,7 +4599,7 @@ async def _route_edictum_mutations(ctx: _RouteContext) -> ControlResponse | None
             created = _edictum_config_service().create(
                 await _read_json_body(ctx.reader, ctx.raw_request)
             )
-            return 200, {"ok": True, "config": created}
+            return 200, {"ok": True, "config": created, "revision": config_revision(created)}
         except (json.JSONDecodeError, OSError, TypeError, ValueError) as e:
             return 400, {"error": str(e)}
 
@@ -4073,11 +4619,19 @@ async def _route_edictum_mutations(ctx: _RouteContext) -> ControlResponse | None
                 config_entry = service.get(name)
                 if config_entry is None:
                     return 404, {"error": "not found"}
-                return 200, config_entry
+                return 200, {**config_entry, "revision": config_revision(config_entry)}
             if ctx.method == "PATCH" and not action:
-                payload = await _read_json_body(ctx.reader, ctx.raw_request)
+                payload, expected_revision = split_expected_revision(
+                    await _read_json_body(ctx.reader, ctx.raw_request))
                 previous = service.get(name)
-                final_name, updated = service.update(name, payload)
+                try:
+                    final_name, updated = service.update(name, payload, expected_revision=expected_revision)
+                except ConfigRevisionConflict as e:
+                    current = service.get(name)
+                    return 409, {
+                        "error": str(e), "code": "config_revision_conflict",
+                        "revision": config_revision(current) if current is not None else None,
+                    }
                 migrated_refs: list[dict[str, str]] = []
                 if final_name != name:
                     try:
@@ -4093,11 +4647,12 @@ async def _route_edictum_mutations(ctx: _RouteContext) -> ControlResponse | None
                     "ok": True,
                     "name": final_name,
                     "config": updated,
+                    "revision": config_revision(updated),
                     "migrated_refs": migrated_refs,
                 }
             if ctx.method == "POST" and action:
                 updated = service.set_enabled(name, action == "enable")
-                return 200, {"ok": True, "config": updated}
+                return 200, {"ok": True, "config": updated, "revision": config_revision(updated)}
             if ctx.method == "DELETE" and not action:
                 references = _edictum_config_references(name)
                 if references:
@@ -4259,245 +4814,303 @@ async def _handle_request(
 
     _CONTROL_ACTIVE_CONNECTIONS += 1
     try:
-        raw_request = await read_request_headers(
-            reader,
-            max_bytes=MAX_HEADER_BYTES,
-            timeout=DEFAULT_HEADER_TIMEOUT,
-        )
-        first_line = raw_request.split(b"\r\n")[0].decode()
-        parts = first_line.split(" ")
-        method = parts[0]
-        raw_path = parts[1] if len(parts) > 1 else "/"
-        path = urllib.parse.urlsplit(raw_path).path
-        headers = _request_headers(raw_request)
-        origin = headers.get("origin")
-
-        if not _CONTROL_AUTH.origin_allowed(origin):
-            await _send_control_json(writer, 403, {"error": "origin not allowed"})
-            return
-
-        if method == "OPTIONS":
-            response = "HTTP/1.1 204 No Content\r\n"
-            response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
-            for k, v in response_headers.items():
-                response += f"{k}: {v}\r\n"
-            response += "\r\n"
-            writer.write(response.encode())
-            await writer.drain()
-            return
-        # CORS 预检
-
-        if method == "POST" and path == "/auth/session":
-            peer: tuple[object, ...] | None = writer.get_extra_info("peername")
-            peer_host = str(peer[0]) if isinstance(peer, tuple) and peer else ""
-            restored = await asyncio.to_thread(_CONTROL_AUTH.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
-            if restored is None:
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                restored,
-            )
-            return
-
-        if method == "POST" and path == "/auth/logout":
-            await asyncio.to_thread(_CONTROL_AUTH.revoke_cookie, headers)
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                {"Set-Cookie": _CONTROL_AUTH.expired_session_cookie()},
-            )
-            return
-
-        if method == "GET" and path == "/auth/password/status":
-            from satrap.core.auth_password import dashboard_password_hash
+        for request_index in range(KEEPALIVE_MAX_REQUESTS):
+            timeout = DEFAULT_HEADER_TIMEOUT if request_index == 0 else KEEPALIVE_IDLE_TIMEOUT
             try:
-                required = await asyncio.to_thread(dashboard_password_hash) is not None
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            await _send_control_json(writer, 200, {"password_required": required}, origin)
-            return
+                raw_request = await read_request_headers(
+                    reader,
+                    max_bytes=MAX_HEADER_BYTES,
+                    timeout=timeout,
+                )
+            except HTTPRequestError as error:
+                if request_index > 0 and error.status in (400, 408) and error.message in (
+                    "incomplete request headers",
+                    "request header timeout",
+                ):
+                    break
+                raise
+            first_line = raw_request.split(b"\r\n")[0].decode()
+            parts = first_line.split(" ")
+            method = parts[0]
+            raw_path = parts[1] if len(parts) > 1 else "/"
+            http_version = parts[2].upper() if len(parts) > 2 else "HTTP/1.0"
+            path = urllib.parse.urlsplit(raw_path).path
+            headers = _request_headers(raw_request)
+            origin = headers.get("origin")
 
-        if method == "POST" and path == "/auth/password/login":
-            from satrap.core.auth_password import dashboard_password_hash, verify_dashboard_password
-            login_peer = writer.get_extra_info("peername")
-            login_host = str(login_peer[0]) if isinstance(login_peer, tuple) and login_peer else ""
-            now = time.monotonic()
-            failures = [stamp for stamp in _PASSWORD_LOGIN_FAILURES.get(login_host, []) if now - stamp < 60]
-            if len(failures) >= 5:
-                await _send_control_json(writer, 429, {"error": "尝试过于频繁, 请稍后重试"}, origin)
-                return
-            try:
-                login_payload = await _read_json_body(reader, raw_request)
-            except (HTTPRequestError, json.JSONDecodeError, ValueError):
-                await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin)
-                return
-            try:
-                stored = await asyncio.to_thread(dashboard_password_hash)
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, login_payload.get("password")):
-                failures.append(now)
-                _PASSWORD_LOGIN_FAILURES[login_host] = failures
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            _PASSWORD_LOGIN_FAILURES.pop(login_host, None)
-            try:
-                cookie = await asyncio.to_thread(_CONTROL_AUTH.session_cookie, stored is not None and login_payload.get('remember') is True, _CONTROL_AUTH.cookie_secure(origin, writer.get_extra_info('ssl_object') is not None))
-            except RuntimeError as error:
-                await _send_control_json(writer, 503, {'error': str(error)}, origin)
-                return
-            await _send_control_json(
-                writer,
-                200,
-                {"ok": True},
-                origin,
-                {"Set-Cookie": cookie},
-            )
-            return
-
-        if method == "PUT" and path == "/auth/password":
-            if not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
-                await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-                return
-            from satrap.core.auth_password import dashboard_password_hash, update_dashboard_password, verify_dashboard_password
-            try:
-                password_payload = await _read_json_body(reader, raw_request)
-            except (HTTPRequestError, json.JSONDecodeError, ValueError):
-                await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin)
-                return
-            if set(password_payload) != {"new_password", "current_password"}:
-                await _send_control_json(writer, 400, {"error": "参数必须是 current_password 与 new_password"}, origin)
-                return
-            try:
-                stored = await asyncio.to_thread(dashboard_password_hash)
-            except ValueError as error:
-                await _send_control_json(writer, 500, {"error": str(error)}, origin)
-                return
-            if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, password_payload.get("current_password")):
-                await _send_control_json(writer, 403, {"error": "当前密码不正确"}, origin)
-                return
-            new_password = password_payload.get("new_password")
-            try:
-                hashed = await asyncio.to_thread(update_dashboard_password, new_password if isinstance(new_password, str) else None)
-            except (OSError, ValueError) as error:
-                await _send_control_json(writer, 400, {"error": str(error)}, origin)
-                return
-            await _send_control_json(writer, 200, {"ok": True, "password_required": hashed is not None}, origin)
-            return
-
-        if method == "GET" and not _is_control_api_path(path) and path != "/ui-config.json" and await CONTROL_STATIC_UI.serve(
-            writer,
-            raw_path,
-            headers,
-        ):
-            await writer.drain()
-            return
-
-        if _is_control_api_path(path) and not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
-            await _send_control_json(writer, 401, {"error": "unauthorized"}, origin)
-            return
-
-        from satrap.core.log.debug.api import stream_debug_export
-        if await stream_debug_export(writer, method, raw_path, headers, _CONTROL_AUTH, "control"):
-            return
-
-        status = 200
-        body: Mapping[str, object] = {}
-
-        if method == "POST" and path == "/shutdown":
-            body = {"ok": True, "message": "控制服务即将停止"}
-
-            response_body = json.dumps(body).encode()
-            # 发送响应后再停止
-            response = f"HTTP/1.1 {status} OK\r\n"
-            response += "Content-Type: application/json\r\n"
-            response += f"Content-Length: {len(response_body)}\r\n"
-            response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
-            for k, v in response_headers.items():
-                response += f"{k}: {v}\r\n"
-            response += "\r\n"
-
-            writer.write(response.encode() + response_body)
-            await writer.drain()
-            writer.close()
-
-            asyncio.get_event_loop().call_later(0.5, lambda: os._exit(0))
-            # 延迟停止
-            return
-
-        route_context = _RouteContext(method, path, raw_path, reader, raw_request)
-        for route_handler in (
-            _route_ui_config_status,
-            _route_chat_history,
-            _route_lifecycle,
-            _route_telemetry,
-            _route_platform_actions,
-            _route_logging,
-            _route_administrator_settings,
-            _route_config_document,
-            _route_group_directory,
-            _route_models,
-            _route_wake_dry_run,
-            _route_session_class_collection_get,
-            _route_storage,
-            _route_validation_maintenance,
-            _route_conversation_users,
-            _route_platform_archive,
-            _route_group_chat_content,
-            _route_memories,
-            _route_reminders,
-            _route_group_chat_media,
-            _route_skills,
-            _route_conversation_data,
-            _route_stored_messages,
-            _route_plugin_install,
-            _route_plugin_application,
-            _route_platform_execution,
-            _route_plugin_config,
-            _route_plugin_execution,
-            _route_plugin_usages,
-            _route_edictum_metadata,
-            _route_session_instances,
-            _route_session_plugin_config,
-            _route_rag,
-            _route_edictum_mutations,
-            _route_session_class_collection_post,
-            _route_discovery,
-            _route_session_class_details,
-        ):
-            route_response = await route_handler(route_context)
-            if route_response is not None:
-                status, body = route_response
+            if not _CONTROL_AUTH.origin_allowed(origin):
+                await _send_control_json(writer, 403, {"error": "origin not allowed"}, request_headers=headers)
                 break
-        else:
-            status = 404
-            body = {"error": "not found"}
-        # 接口: GET /status - 获取后端状态
-        # 接口: POST /start - 启动后端
-        # 接口: POST /stop - 停止后端
-        # 接口: POST /restart - 重启后端
-        # 接口: POST /shutdown - 停止控制服务和后端
-        # 接口: GET /config - 读取配置文件
-        # 接口: PUT /config - 保存配置文件
-        # 接口: POST /config/default - 创建默认配置文件
-        # 接口: POST /config/validate - 校验配置文件
-        # 接口: GET/POST/PUT/DELETE /config/platforms - 管理平台配置
-        # 接口: GET/POST/PATCH/DELETE /config/models - 管理模型配置
-        # 接口: GET/POST/PATCH/DELETE /config/session-classes - 冷管理会话类配置
-        # 接口: GET/POST/PATCH/DELETE /config/edictum - 冷管理 Edictum 命名配置
-        # 接口: GET/POST/DELETE /config/session-instances - 冷管理持久化会话实例
-        # 接口: GET /config/session/discovery - 冷扫描会话类
-        # 接口: POST /config/session/discovery/directories - 冷创建会话扫描目录
 
-        await _send_control_json(writer, status, body, origin)
+            keep_alive = (request_index + 1 < KEEPALIVE_MAX_REQUESTS) and should_keep_alive(http_version, headers)
+
+            if method == "OPTIONS":
+                response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n"
+                response += (
+                    f"Connection: keep-alive\r\nKeep-Alive: timeout={int(KEEPALIVE_IDLE_TIMEOUT)}, max={KEEPALIVE_MAX_REQUESTS}\r\n"
+                    if keep_alive
+                    else "Connection: close\r\n"
+                )
+                response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
+                for k, v in response_headers.items():
+                    response += f"{k}: {v}\r\n"
+                response += "\r\n"
+                writer.write(response.encode())
+                await writer.drain()
+                if not keep_alive:
+                    break
+                continue
+            # CORS 预检
+
+            if method == "POST" and path == "/auth/session":
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                peer: tuple[object, ...] | None = writer.get_extra_info("peername")
+                peer_host = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+                restored = await asyncio.to_thread(_CONTROL_AUTH.restore_session, peer_host, origin, headers, writer.get_extra_info('ssl_object') is not None)
+                if restored is None:
+                    await _send_control_json(
+                        writer, 401, {"error": "unauthorized"}, origin,
+                        request_headers=headers, keep_alive=effective_keep_alive,
+                    )
+                    if not effective_keep_alive:
+                        break
+                    continue
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    restored,
+                    request_headers=headers,
+                    keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            if method == "POST" and path == "/auth/logout":
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                await asyncio.to_thread(_CONTROL_AUTH.revoke_cookie, headers)
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    {"Set-Cookie": _CONTROL_AUTH.expired_session_cookie()},
+                    request_headers=headers,
+                    keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            if method == "GET" and path == "/auth/password/status":
+                from satrap.core.auth_password import dashboard_password_hash
+                try:
+                    required = await asyncio.to_thread(dashboard_password_hash) is not None
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer, 200, {"password_required": required}, origin,
+                    request_headers=headers, keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "POST" and path == "/auth/password/login":
+                from satrap.core.auth_password import dashboard_password_hash, verify_dashboard_password
+                login_peer = writer.get_extra_info("peername")
+                login_host = str(login_peer[0]) if isinstance(login_peer, tuple) and login_peer else ""
+                now = time.monotonic()
+                failures = [stamp for stamp in _PASSWORD_LOGIN_FAILURES.get(login_host, []) if now - stamp < 60]
+                if len(failures) >= 5:
+                    await _send_control_json(writer, 429, {"error": "尝试过于频繁, 请稍后重试"}, origin, request_headers=headers)
+                    break
+                try:
+                    login_payload = await _read_json_body(reader, raw_request)
+                except (HTTPRequestError, json.JSONDecodeError, ValueError):
+                    await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin, request_headers=headers)
+                    break
+                try:
+                    stored = await asyncio.to_thread(dashboard_password_hash)
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, login_payload.get("password")):
+                    failures.append(now)
+                    _PASSWORD_LOGIN_FAILURES[login_host] = failures
+                    await _send_control_json(writer, 401, {"error": "unauthorized"}, origin, request_headers=headers)
+                    break
+                _PASSWORD_LOGIN_FAILURES.pop(login_host, None)
+                try:
+                    cookie = await asyncio.to_thread(_CONTROL_AUTH.session_cookie, stored is not None and login_payload.get('remember') is True, _CONTROL_AUTH.cookie_secure(origin, writer.get_extra_info('ssl_object') is not None))
+                except RuntimeError as error:
+                    await _send_control_json(writer, 503, {'error': str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer,
+                    200,
+                    {"ok": True},
+                    origin,
+                    {"Set-Cookie": cookie},
+                    request_headers=headers,
+                    keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "PUT" and path == "/auth/password":
+                has_unread_body = bool(parse_content_length(raw_request))
+                if not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
+                    await _send_control_json(
+                        writer, 401, {"error": "unauthorized"}, origin,
+                        request_headers=headers, keep_alive=keep_alive and not has_unread_body,
+                    )
+                    if not (keep_alive and not has_unread_body):
+                        break
+                    continue
+                from satrap.core.auth_password import dashboard_password_hash, update_dashboard_password, verify_dashboard_password
+                try:
+                    password_payload = await _read_json_body(reader, raw_request)
+                except (HTTPRequestError, json.JSONDecodeError, ValueError):
+                    await _send_control_json(writer, 400, {"error": "请求格式无效"}, origin, request_headers=headers)
+                    break
+                if set(password_payload) != {"new_password", "current_password"}:
+                    await _send_control_json(writer, 400, {"error": "参数必须是 current_password 与 new_password"}, origin, request_headers=headers)
+                    break
+                try:
+                    stored = await asyncio.to_thread(dashboard_password_hash)
+                except ValueError as error:
+                    await _send_control_json(writer, 500, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                if stored is not None and not await asyncio.to_thread(verify_dashboard_password, stored, password_payload.get("current_password")):
+                    await _send_control_json(writer, 403, {"error": "当前密码不正确"}, origin, request_headers=headers)
+                    break
+                new_password = password_payload.get("new_password")
+                try:
+                    hashed = await asyncio.to_thread(update_dashboard_password, new_password if isinstance(new_password, str) else None)
+                except (OSError, ValueError) as error:
+                    await _send_control_json(writer, 400, {"error": str(error)}, origin, request_headers=headers)
+                    break
+                await _send_control_json(
+                    writer, 200, {"ok": True, "password_required": hashed is not None}, origin,
+                    request_headers=headers, keep_alive=keep_alive,
+                )
+                if not keep_alive:
+                    break
+                continue
+
+            if method == "GET" and not _is_control_api_path(path) and path != "/ui-config.json" and await CONTROL_STATIC_UI.serve(
+                writer,
+                raw_path,
+                headers,
+            ):
+                await writer.drain()
+                break
+
+            if _is_control_api_path(path) and not await asyncio.to_thread(_CONTROL_AUTH.authorized, headers):
+                has_unread_body = bool(parse_content_length(raw_request))
+                effective_keep_alive = keep_alive and not has_unread_body
+                await _send_control_json(
+                    writer, 401, {"error": "unauthorized"}, origin,
+                    request_headers=headers, keep_alive=effective_keep_alive,
+                )
+                if not effective_keep_alive:
+                    break
+                continue
+
+            from satrap.core.log.debug.api import stream_debug_export
+            if await stream_debug_export(writer, method, raw_path, headers, _CONTROL_AUTH, "control"):
+                break
+
+            status = 200
+            body: Mapping[str, object] = {}
+
+            if method == "POST" and path == "/shutdown":
+                body = {"ok": True, "message": "控制服务即将停止"}
+
+                response_body = json.dumps(body).encode()
+                # 发送响应后再停止
+                response = f"HTTP/1.1 {status} OK\r\n"
+                response += "Content-Type: application/json\r\n"
+                response += f"Content-Length: {len(response_body)}\r\n"
+                response_headers = {**CORS_HEADERS, **_CONTROL_AUTH.cors_headers(origin)}
+                for k, v in response_headers.items():
+                    response += f"{k}: {v}\r\n"
+                response += "\r\n"
+
+                writer.write(response.encode() + response_body)
+                await writer.drain()
+                writer.close()
+
+                asyncio.get_event_loop().call_later(0.5, lambda: os._exit(0))
+                # 延迟停止
+                return
+
+            route_context = _RouteContext(method, path, raw_path, reader, raw_request)
+            for route_handler in (
+                _route_ui_config_status,
+                _route_chat_history,
+                _route_lifecycle,
+                _route_telemetry,
+                _route_platform_actions,
+                _route_logging,
+                _route_administrator_settings,
+                _route_config_document,
+                _route_group_directory,
+                _route_models,
+                _route_wake_dry_run,
+                _route_session_class_collection_get,
+                _route_storage,
+                _route_validation_maintenance,
+                _route_conversation_users,
+                _route_platform_archive,
+                _route_group_chat_content,
+                _route_memories,
+                _route_reminders,
+                _route_group_chat_media,
+                _route_skills,
+                _route_conversation_data,
+                _route_stored_messages,
+                _route_plugin_install,
+                _route_plugin_application,
+                _route_platform_execution,
+                _route_plugin_config,
+                _route_plugin_execution,
+                _route_plugin_usages,
+                _route_edictum_metadata,
+                _route_session_instances,
+                _route_session_plugin_config,
+                _route_rag,
+                _route_edictum_mutations,
+                _route_session_class_collection_post,
+                _route_discovery,
+                _route_session_class_details,
+            ):
+                route_response = await route_handler(route_context)
+                if route_response is not None:
+                    status, body = route_response
+                    break
+            else:
+                status = 404
+                body = {"error": "not found"}
+
+            # 仅在路由处理完后仍不确定是否读完 body 时, 对报错/非读取路由保守关闭?
+            # 实际上只有未消费 body 的 POST/PUT/PATCH 返回了错误才可能残留 body,
+            # 对所有 2xx 或 GET 均安全复用; 非 GET 且 status >= 400 且带 Content-Length 时关闭连接
+            has_body = bool(parse_content_length(raw_request))
+            effective_keep_alive = keep_alive and not (has_body and status >= 400 and method not in {"GET", "HEAD"})
+            await _send_control_json(
+                writer, status, body, origin,
+                request_headers=headers, keep_alive=effective_keep_alive,
+            )
+            if not effective_keep_alive:
+                break
 
     except HTTPRequestError as error:
         await _send_control_json(writer, error.status, {"error": error.message}, origin)
@@ -4587,10 +5200,16 @@ async def run_server(host: str = "127.0.0.1", port: int = 19871):
     print("  GET  /config/session/discovery - Discover session classes")
     print("  POST /config/session/discovery/directories - Create session scan directory")
 
+    server_loop = asyncio.get_running_loop()
+    _MANAGED_HTTP_LOOPS.add(server_loop)
     try:
         async with server:
             await server.serve_forever()
     finally:
+        _MANAGED_HTTP_LOOPS.discard(server_loop)
+        pooled_session = _INTERNAL_HTTP_SESSIONS.pop(server_loop, None)
+        if pooled_session is not None and not pooled_session.closed:
+            await pooled_session.close()
         try:
             if maintenance_runner is not None:
                 await maintenance_runner.close()
