@@ -10,6 +10,7 @@ from satrap.core.log import logger
 from .utils import (
     _SENSITIVE_ARGUMENT_NAMES,
     tool_error,
+    ToolFailureText,
     _safe_json_dumps,
     _redact_argument_value,
     _summarize_arguments,

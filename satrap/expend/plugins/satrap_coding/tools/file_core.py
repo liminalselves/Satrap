@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 import os
 import re
+import stat
 import sys
 
 from pathspec import GitIgnoreSpec
@@ -22,6 +23,7 @@ from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 from satrap.expend.plugins.satrap_coding.state import load_todos, normalize_todo_item, save_todos
 from satrap.core.file_access.reads import FileRead, prepare_file_read, read_error
 from satrap.core.utils.TCBuilder.tool_base import _ToolBase
+from satrap.core.utils.TCBuilder import ToolFailureText
 from .approval import _parse_integer_argument
 from .file_snapshot import ReadPage, read_file_page
 from .git_read import git_ignores_case
@@ -222,7 +224,7 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
     description = "用正则分页搜索文件内容，默认遵守 .gitignore；结果截断时使用返回的 next_offset"
     params_dict = {
         "pattern": {"type": "string", "minLength": 1, "description": "正则表达式"},
-        "path": {"type": "string", "default": "", "description": "搜索目录；省略表示工作区根目录"},
+        "path": {"type": "string", "default": "", "description": "搜索目录或单个文件；省略表示工作区根目录"},
         "glob": {"type": "string", "default": "", "description": "文件过滤模式，例如 *.py；省略表示全部文件"},
         "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "从 0 开始的匹配结果偏移"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "本页最多返回的匹配数"},
@@ -238,14 +240,14 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
 
         参数:
         - pattern: 匹配模式
-        - path: 搜索目录, 默认工作区根
-        - glob: 文件匹配模式, 默认全部文件
+        - path: 搜索目录或单个文件, 默认工作区根
+        - glob: 文件匹配模式, 单文件时匹配文件名, 默认不额外过滤
         - offset: 跳过的匹配行数
         - limit: 本页最多返回的匹配数
         - include_ignored: 是否包含被 .gitignore 排除的文件
 
         返回:
-        - str: 匹配行, 有下一页时附上偏移
+        - str: 匹配行及下一页偏移, 路径错误携带结构化失败状态
         """
         start, error = _parse_integer_argument(offset, "offset", minimum=0, maximum=sys.maxsize)
         if start is None or error is not None:
@@ -260,8 +262,21 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
             root = _tool_root(self)
             full_access = _full_access(self)
             base = _resolve_path(path, root, full_access=full_access) if path else root
-        except (OSError, ValueError) as e:
-            return f"错误: {e}"
+        except (OSError, RuntimeError, ValueError) as e:
+            return ToolFailureText(f"错误: {e}", {"error_type": "invalid_path"})
+        reason = self._protection_reason(base, root)
+        if reason is not None:
+            return ToolFailureText(f"错误: {reason}", {"error_type": "permission_denied"})
+        try:
+            mode = base.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return ToolFailureText(f"错误: 搜索路径不存在: {base}", {"error_type": "not_found"})
+        except OSError as e:
+            return ToolFailureText(f"错误: 无法访问搜索路径 {base}: {e}", {"error_type": "read_failed"})
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            return ToolFailureText(f"错误: 搜索路径必须是普通文件或目录: {base}", {"error_type": "invalid_path"})
+        single_file = base if stat.S_ISREG(mode) else None
+        directory = single_file.parent if single_file is not None else base
         try:
             regex = re.compile(pattern)
         except re.error as e:
@@ -269,16 +284,15 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
         glob_parts = Path(glob).parts if glob else ()
         if glob and (not glob_parts or Path(glob).anchor or glob.endswith(("/", os.sep))):
             return "未找到匹配内容"
-        reason = self._protection_reason(base, root)
-        if reason is not None:
-            return f"错误: {reason}"
         hits: list[str] = []
         try:
-            for path_entry in self._search_files(base, root, full_access, include_ignored):
-                if glob_parts and not self._matches_glob(path_entry.relative_to(base).parts, glob_parts):
+            for path_entry in self._search_files(directory, root, full_access, include_ignored, single_file=single_file):
+                if glob_parts and not self._matches_glob(path_entry.relative_to(directory).parts, glob_parts):
                     continue
                 resolved = _resolve_grep_file(path_entry, root, full_access=full_access)
                 if resolved is None or self._protection_reason(resolved, root) is not None:
+                    if single_file is not None:
+                        return ToolFailureText(f"错误: 无法读取搜索文件: {path_entry}", {"error_type": "read_failed"})
                     continue
                 try:
                     with resolved.open(encoding="utf-8", errors="ignore") as stream:
@@ -294,9 +308,10 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
                             label = path_entry.relative_to(root) if path_entry.is_relative_to(root) else path_entry
                             hits.append(f"{label}:{lineno}: {line[:200]}")
                 except OSError:
-                    continue
-        except ValueError as e:
-            return f"错误: {e}"
+                    if single_file is not None:
+                        raise
+        except (OSError, ValueError) as e:
+            return ToolFailureText(f"错误: 无法搜索 {base}: {e}", {"error_type": "read_failed"})
         return "\n".join(hits) or "未找到匹配内容"
 
     @staticmethod
@@ -320,6 +335,7 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
 
     def _search_files(
         self, base: Path, root: Path, full_access: bool, include_ignored: bool,
+        *, single_file: Path | None = None,
     ) -> Iterator[Path]:
         """
         按目录条目名称顺序遍历, 从工作区根继承 .gitignore 并在下钻前应用保护规则
@@ -329,6 +345,7 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
         - root: 当前工具工作区根, 用于继承规则和判断访问范围
         - full_access: 是否允许显式搜索工作区外目录
         - include_ignored: 是否跳过 .gitignore 匹配
+        - single_file: 只搜索 base 下的指定文件, None 表示递归目录
         """
         ignore_case = not include_ignored and git_ignores_case(root if base.is_relative_to(root) else base)
 
@@ -371,6 +388,8 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
             try:
                 entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
             except OSError:
+                if directory == base:
+                    raise
                 return
             for entry in entries:
                 try:
@@ -396,7 +415,10 @@ class _GrepFilesToolCore(_FileProtectionMixin, _ToolBase):
                 directory /= part
                 if is_ignored(directory, rules, directory=True):
                     return
-        yield from walk(base, rules)
+        if single_file is None:
+            yield from walk(base, rules)
+        elif not is_ignored(single_file, extend_rules(base, rules), directory=False):
+            yield single_file
 
 
 class _TodoWriteToolCore(_ToolBase):

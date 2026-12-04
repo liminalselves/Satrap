@@ -896,6 +896,76 @@ async def test_grep_files_pages_visible_matches_and_honors_nested_ignores(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_grep_files_searches_one_file_and_reports_path_failures(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool,
+) -> None:
+    """单文件使用分页及忽略规则, 目标错误与空匹配发送不同的工具状态"""
+    directory = workspace / "toolkit"
+    directory.mkdir()
+    target = directory / "EVALUATION.md"
+    target.write_text("needle first\nother line\nneedle second\n", encoding="utf-8")
+    (workspace / ".gitignore").write_text("toolkit/ignored/\n", encoding="utf-8")
+    (directory / ".gitignore").write_text("local.md\n", encoding="utf-8")
+    (directory / "ignored").mkdir()
+    for name in ("sibling.md", "local.md", "ignored/report.md", ".env"):
+        (directory / name).write_text("needle other file\n", encoding="utf-8")
+
+    session = await _make_async_session(tmp_path) if asynchronous else _make_session(tmp_path)
+    if isinstance(session, SimpleSession):
+        _install_tools(session)
+    events: list[dict[str, Any]] = []
+    session.tools_manager.tool_call_end = events.append
+
+    async def grep(path: str, **options: Any) -> Any:
+        """经过模型工具入口读取返回内容与工具结束状态"""
+        call = {"id": "grep", "name": "grep_files", "arguments": {"pattern": "needle", "path": path, **options}}
+        if isinstance(session, AsyncSimpleSession):
+            _, result = await session.tools_manager.execute_tool_call(call)
+        else:
+            _, result = session.tools_manager.execute_tool_call(call)
+        return result
+
+    path = "toolkit/EVALUATION.md"
+    label = str(target.relative_to(workspace))
+    assert await grep(path, limit=1) == f"{label}:1: needle first\n... 结果截断, next_offset=1"
+    assert await grep(str(target), glob="EVALUATION.md", offset=1) == f"{label}:3: needle second"
+    assert await grep(path, glob="sibling.md") == "未找到匹配内容"
+    assert await grep(path, pattern="absent") == "未找到匹配内容"
+    assert events[-1]["success"] is True
+    for ignored in ("toolkit/local.md", "toolkit/ignored/report.md"):
+        assert await grep(ignored) == "未找到匹配内容"
+        assert "needle other file" in await grep(ignored, include_ignored=True)
+
+    for invalid, code in (("toolkit/missing.md", "not_found"), ("toolkit/.env", "permission_denied"),
+                          ("../outside.md", "invalid_path")):
+        result = await grep(invalid, include_ignored=True)
+        assert result["ok"] is False and result["error_type"] == code
+        assert events[-1]["success"] is False
+
+    original_open, original_iterdir = Path.open, Path.iterdir
+
+    def denied_open(file: Path, *args: Any, **kwargs: Any) -> Any:
+        """模拟显式文件的读取失败, 保留忽略规则读取"""
+        if file == target:
+            raise PermissionError("测试文件无法读取")
+        return original_open(file, *args, **kwargs)
+
+    def denied_iterdir(folder: Path) -> Iterator[Path]:
+        """模拟显式搜索目录无法枚举"""
+        if folder == directory:
+            raise PermissionError("测试目录无法遍历")
+        return original_iterdir(folder)
+
+    monkeypatch.setattr(Path, "open", denied_open)
+    monkeypatch.setattr(Path, "iterdir", denied_iterdir)
+    for unreadable in (path, "toolkit"):
+        result = await grep(unreadable)
+        assert result["ok"] is False and result["error_type"] == "read_failed"
+        assert events[-1]["success"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_grep_files_honors_git_ignorecase(tmp_path: Path, workspace: Path, asynchronous: bool) -> None:
     """按所在 Git 工作树的设置解释大小写不同的忽略规则"""
     git = shutil.which("git")
