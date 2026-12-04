@@ -687,7 +687,7 @@ function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, error,
       <Button size="sm" variant="ghost" onClick={onClose} disabled={busy}>完成</Button>
     </div>
 
-    <div className="scroll min-h-0 flex-1 space-y-5 px-5 py-5">
+    <div className="scroll fade-edges min-h-0 flex-1 space-y-5 px-5 py-5">
       {error && (
         <Banner tone="error" actions={conflict ? <Button size="sm" variant="ghost" onClick={onRebase} disabled={busy}>重新读取最新版本</Button> : undefined}>
           {error}
@@ -900,7 +900,7 @@ function OverrideEditor({ entry, snapshot, rebindOverrides, busy, dirty, error, 
       <Button size="sm" variant="ghost" onClick={onClose} disabled={busy}>完成</Button>
     </div>
 
-    <div className="scroll min-h-0 flex-1 space-y-5 px-5 py-5">
+    <div className="scroll fade-edges min-h-0 flex-1 space-y-5 px-5 py-5">
       {error && (
         <Banner tone="error" actions={conflict ? <Button size="sm" variant="ghost" onClick={onRebase} disabled={busy}>重新读取最新版本</Button> : undefined}>
           {error}

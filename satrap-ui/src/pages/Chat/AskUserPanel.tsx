@@ -43,7 +43,7 @@ export function ApprovalPanel({
         typeof file?.path === 'string' && typeof file?.diff === 'string')
     : [];
   return (
-    <div className="surface surface-strong tint-accent mb-2 rounded-2xl px-4 py-3" data-ask-user-panel data-approval>
+    <div className="surface surface-strong tint-accent mb-2 rounded-2xl px-4 py-3 animate-rise" data-ask-user-panel data-approval>
       <div className="flex items-center justify-between gap-3 text-sm font-medium text-accent">
         <span className="flex items-center gap-2"><Wrench className="h-4 w-4" />等待批准执行 · {tool}</span>
         <span className="num text-xs text-fg-4">1 / {queueLength}</span>
@@ -116,7 +116,7 @@ export function PromptCard({
   };
 
   return (
-    <div className="surface surface-strong tint-accent mb-2 rounded-2xl px-4 py-3" data-ask-user-panel>
+    <div className="surface surface-strong tint-accent mb-2 rounded-2xl px-4 py-3 animate-rise" data-ask-user-panel>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="mb-1.5 flex items-center gap-2 text-sm font-medium text-accent">

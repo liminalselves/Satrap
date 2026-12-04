@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, Link2Off, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { ChevronDown, Link2Off, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { EdictumPluginConfigField } from '@/api/types';
-import { Badge, Button, Input, NumericInput } from '@/components/kit';
+import { Badge, Button, Collapse, Input, NumericInput } from '@/components/kit';
 import { Select as KitSelect } from '@/components/kit/Select';
 import { cn } from '@/utils/cn';
 import { effectiveValues, fieldVisible } from './configFieldLayout';
@@ -297,10 +297,11 @@ export function ListConfigField({
             <div className="flex items-center gap-2 px-3 py-2">
               <button
                 type="button"
+                aria-expanded={isOpen}
                 onClick={() => setExpanded((prev) => ({ ...prev, [idx]: !isOpen }))}
                 className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] font-medium text-fg"
               >
-                {isOpen ? <ChevronDown className="h-4 w-4 flex-none text-fg-3" /> : <ChevronRight className="h-4 w-4 flex-none text-fg-3" />}
+                <ChevronDown className={cn('h-4 w-4 flex-none text-fg-3 transition-transform duration-200', !isOpen && '-rotate-90')} />
                 <span className="truncate">{title}</span>
               </button>
               {isDup && <Badge tone="red">重复值</Badge>}
@@ -315,11 +316,11 @@ export function ListConfigField({
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
-            {isOpen && (
+            <Collapse open={isOpen}>
               <div className="border-t border-line/70 p-3">
                 {renderNestedForm(itemSchema, item, (nextItem) => updateRow(idx, nextItem))}
               </div>
-            )}
+            </Collapse>
           </div>
         );
       })}

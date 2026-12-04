@@ -1,5 +1,6 @@
 import { Outlet, useLocation } from 'react-router-dom';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
 import { CommandPalette } from './CommandPalette';
@@ -28,14 +29,22 @@ export function AppLayout() {
       )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <Header onOpenMenu={() => setMenuOpen(true)} />
-        <main ref={mainRef} className="scroll min-h-0 flex-1">
-          {/* 不按 pathname 重挂载整个 Outlet, 避免 GroupLayout 等嵌套布局在切换子标签时整棵卸载重拉 */}
-          <div className="mx-auto h-full w-full max-w-[1400px] px-3 py-5 md:px-6 md:py-6">
-            <Outlet />
-          </div>
-        </main>
+        <MainContentContainer mainRef={mainRef} />
       </div>
       <CommandPalette />
     </div>
+  );
+}
+
+function MainContentContainer({ mainRef }: { mainRef: RefObject<HTMLElement> }) {
+  const { pathname } = useLocation();
+  useScrollEdges(mainRef, [pathname]);
+  return (
+    <main ref={mainRef} className="scroll fade-edges min-h-0 flex-1">
+      {/* 不按 pathname 重挂载整个 Outlet, 避免 GroupLayout 等嵌套布局在切换子标签时整棵卸载重拉 */}
+      <div className="mx-auto h-full w-full max-w-[1400px] px-3 py-5 md:px-6 md:py-6">
+        <Outlet />
+      </div>
+    </main>
   );
 }

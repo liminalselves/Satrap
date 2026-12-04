@@ -176,9 +176,9 @@ export function PlatformEditor({
         <IconButton label="关闭" shortcut="Esc" size="sm" onClick={onClose}><X className="h-4 w-4" /></IconButton>
       </div>
 
-      <div className="scroll min-h-0 flex-1 px-5 py-4">
+      <div className="scroll fade-edges min-h-0 flex-1 px-5 py-4">
         {/* 分区快捷导航: 保留一次性可见的完整表单, 同时提供预览的分区结构 */}
-        <div className="-mx-1 mb-4 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="平台编辑分区">
+        <div className="fade-edges-x fade-edges-sm -mx-1 mb-4 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="平台编辑分区">
           {groups.map((group) => (
             <button key={group.section.key} type="button"
               onClick={() => document.getElementById(`platform-editor-${group.section.key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}

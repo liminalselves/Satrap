@@ -256,9 +256,9 @@ export function GroupEvents() {
         <div className="min-w-0 flex-1"><h2 className="text-[15px] font-semibold text-fg">阶段明细</h2><p className="num truncate font-mono text-[11px] text-fg-4">{detailRequestId}</p></div>
         <IconButton label="关闭" shortcut="Esc" size="sm" onClick={() => { detailSeqRef.current += 1; setDetail(null); }}><X className="h-4 w-4" /></IconButton>
       </div>
-      <div className="scroll min-h-0 flex-1 p-5">
+      <div className="scroll fade-edges min-h-0 flex-1 p-5">
         <div className="mb-2 flex gap-2"><CopyValue value={JSON.stringify(detail, null, 2)} label="复制明细" /><Badge tone="pink">只读</Badge></div>
-        <pre className="scroll whitespace-pre-wrap rounded-xl border border-line bg-[rgb(0_0_0/0.22)] p-3.5 font-mono text-[12px] leading-[1.7] text-fg-2 [[data-theme=light]_&]:bg-[rgb(15_23_42/0.04)]">{JSON.stringify(detail, null, 2)}</pre>
+        <pre className="scroll fade-edges fade-edges-sm whitespace-pre-wrap rounded-xl border border-line bg-[rgb(0_0_0/0.22)] p-3.5 font-mono text-[12px] leading-[1.7] text-fg-2 [[data-theme=light]_&]:bg-[rgb(15_23_42/0.04)]">{JSON.stringify(detail, null, 2)}</pre>
       </div>
     </Drawer>
   </div>;

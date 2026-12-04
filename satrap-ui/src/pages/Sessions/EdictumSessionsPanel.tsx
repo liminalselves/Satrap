@@ -534,7 +534,7 @@ export function EdictumSessionsPanel({ llmNames, onRuntimeCreated }: EdictumSess
               重试未同步会话
             </Button>
           </div>
-          <div className="mt-4 max-h-72 space-y-3 overflow-y-auto pr-1">
+          <div className="mt-4 max-h-72 space-y-3 overflow-y-auto custom-scrollbar fade-edges py-1.5 pr-1">
             {runtimeResult.edictum_sessions.map((session) => (
               <div
                 key={`${session.platform_id}:${session.session_id}`}

@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { getFocusableElements, isFocusInside, registerEscapeLayer } from '@/utils/overlayStack';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
+import { usePresence } from '@/hooks/usePresence';
 import { IconButton } from './Button';
 
 export function Modal({ open, onClose, title, description, icon, children, footer, size = 'md', className }: {
@@ -47,12 +49,14 @@ export function Modal({ open, onClose, title, description, icon, children, foote
     };
   }, [open]);
 
-  if (!open) return null;
+  const { mounted, state } = usePresence(open, 180);
+  if (!mounted) return null;
+  const closing = state === 'closing';
   const width = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' }[size];
 
   return createPortal(
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-[6px] animate-fade [[data-theme=light]_&]:bg-white/40" onClick={onClose} aria-hidden />
+    <div className={cn('fixed inset-0 z-[120] flex items-center justify-center p-4', closing && 'pointer-events-none')}>
+      <div className={cn('absolute inset-0 bg-black/40 backdrop-blur-[6px] [[data-theme=light]_&]:bg-white/40', closing ? 'animate-fade-out' : 'animate-fade')} onClick={onClose} aria-hidden />
       <div
         ref={panelRef}
         role="dialog"
@@ -60,7 +64,7 @@ export function Modal({ open, onClose, title, description, icon, children, foote
         aria-labelledby={title ? titleId : undefined}
         tabIndex={-1}
         className={cn('surface surface-strong relative flex max-h-[min(86vh,820px)] w-full flex-col !rounded-[22px] !shadow-[var(--shadow-3)] outline-none', width, className)}
-        style={{ animation: 'dialog-in 420ms var(--ease-out) both' }}
+        style={{ animation: closing ? 'dialog-out 180ms var(--ease-standard) forwards' : 'dialog-in 420ms var(--ease-out) both' }}
       >
         {title && (
           <div className="flex items-start gap-3 px-6 pt-5 pb-4">
@@ -72,10 +76,20 @@ export function Modal({ open, onClose, title, description, icon, children, foote
             <IconButton label="关闭弹窗" shortcut="Esc" size="sm" onClick={onClose} className="-mr-2 -mt-1"><X className="h-4 w-4" /></IconButton>
           </div>
         )}
-        <div className="scroll min-h-0 flex-1 px-6 pb-5">{children}</div>
+        <ModalScrollBody>{children}</ModalScrollBody>
         {footer && <div className="flex items-center justify-end gap-2 border-t border-line px-6 py-4">{footer}</div>}
       </div>
     </div>,
     document.body,
+  );
+}
+
+function ModalScrollBody({ children }: { children: ReactNode }) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(bodyRef);
+  return (
+    <div ref={bodyRef} className="scroll fade-edges min-h-0 flex-1 px-6 pb-5">
+      {children}
+    </div>
   );
 }

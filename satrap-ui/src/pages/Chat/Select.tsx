@@ -137,7 +137,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(function Select(
       }}
       className="surface surface-strong z-[150] !rounded-xl p-1 !shadow-[var(--shadow-3)] animate-pop"
     >
-      <div className="scroll max-h-60 space-y-0.5">
+      <div className="scroll fade-edges fade-edges-sm max-h-60 space-y-0.5 py-1">
         {options.length === 0 ? (
           <div className="px-3 py-2 text-center text-sm text-fg-4">暂无选项</div>
         ) : (

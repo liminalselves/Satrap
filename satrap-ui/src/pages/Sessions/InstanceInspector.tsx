@@ -69,7 +69,7 @@ export function InstanceInspector({
         <IconButton label="关闭检查器" shortcut="Esc" size="sm" onClick={onClose}><X className="h-4 w-4" /></IconButton>
       </div>
 
-      <div className="scroll min-h-0 flex-1">
+      <div className="scroll fade-edges min-h-0 flex-1">
         <div className={cn('relative overflow-hidden rounded-b-[22px] px-5 pb-4 pt-4', `tint-${tone}`)}>
           <div aria-hidden className="pointer-events-none absolute -right-12 -top-16 h-52 w-52 rounded-full bg-[radial-gradient(circle,rgb(var(--tint)/0.32),transparent_65%)] blur-2xl" />
           <div className="relative flex items-start gap-3">

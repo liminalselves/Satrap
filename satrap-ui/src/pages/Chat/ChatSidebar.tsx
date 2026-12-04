@@ -1,4 +1,5 @@
-import { memo } from 'react';
+import { memo, useRef } from 'react';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { ChevronDown, Folder, FolderInput, FolderPlus, MessageSquarePlus, Plus, Search, Trash2 } from 'lucide-react';
 import type { ProjectItem } from '@/api/chat';
 import { cn } from '@/utils/cn';
@@ -222,6 +223,8 @@ export const ChatSidebar = memo(function ChatSidebar({
   onDelete: (id: string) => void;
   onMove: (id: string) => void;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(listRef, [conversationsCount, directoryLoading]);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="space-y-2 p-3">
@@ -263,7 +266,7 @@ export const ChatSidebar = memo(function ChatSidebar({
         </KitSelect>
       </div>
 
-      <div className="scroll fade-edges min-h-0 flex-1 px-2 pb-3 pt-3.5">
+      <div ref={listRef} className="scroll fade-edges min-h-0 flex-1 px-2 pb-3 pt-3.5">
         {directoryLoading && <p className="px-2 py-1 text-xs text-fg-3">正在查询对话…</p>}
         {!directoryLoading && grouped.total === 0 && grouped.groups.length === 0 ? (
           <div className="py-10 text-center text-sm text-fg-3">

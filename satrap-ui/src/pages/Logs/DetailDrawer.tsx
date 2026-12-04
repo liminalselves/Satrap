@@ -76,7 +76,7 @@ export function LogDetailDrawer({ line, neighbors, query, onSelect, onClose, onF
         </div>
       </div>
 
-      <div className="scroll min-h-0 flex-1 space-y-4 px-5 py-4">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-4 px-5 py-4">
         <div className="flex flex-wrap items-center gap-2">
           <Tabs size="sm" label="日志视图" value={tab} onChange={setTab} items={[
             { value: 'content', label: '正文' },

@@ -577,7 +577,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
         )}
 
         <div className="flex min-h-0 flex-1 gap-3">
-          <aside className="surface scroll w-[188px] flex-none !p-3"><Palette meta={meta} counts={counts} onAdd={(type) => addNode(type)} /></aside>
+          <aside className="surface scroll fade-edges w-[188px] flex-none !p-3"><Palette meta={meta} counts={counts} onAdd={(type) => addNode(type)} /></aside>
           <main
             className="surface relative min-w-0 flex-1 overflow-hidden !p-0" aria-label="流程画布"
             onDragOver={(event) => {
@@ -633,7 +633,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
               </div>
             )}
           </main>
-          <aside className="surface scroll w-[360px] flex-none !p-4" aria-label="检查器">
+          <aside className="surface scroll fade-edges w-[360px] flex-none !p-4" aria-label="检查器">
             {saveErrors.length > 0 && !selectedNode && !edgeSel && (
               <div role="alert" className="mb-4 rounded-lg border border-[rgb(var(--rgb-red)/0.35)] bg-[rgb(var(--rgb-red)/0.08)] px-3 py-2 text-[12px] text-red">
                 保存被阻止: {saveErrors.length} 个错误需要修复

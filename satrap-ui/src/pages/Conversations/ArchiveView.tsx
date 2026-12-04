@@ -138,7 +138,7 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
           </form>
         </div>
 
-        <div className="scroll min-h-0 flex-1 space-y-1 p-2">
+        <div className="scroll fade-edges min-h-0 flex-1 space-y-1 p-2">
           {error && <div className="p-1"><Notice tone="error">{error}</Notice></div>}
           {catalog.warnings.map((warning) => (
             <div key={warning.platform_id} className="p-1"><Notice tone="warning">{warning.platform_id} 的档案读取失败，列表可能不完整</Notice></div>
@@ -249,7 +249,7 @@ function ArchivePanel(props: { record: PlatformArchiveRecord; refresh: number; o
           </div>
         </div>
       </div>
-      <div className="scroll min-h-0 flex-1 p-3">
+      <div className="scroll fade-edges min-h-0 flex-1 p-3">
         {view === 'messages' ? <ArchiveDetail {...props} />
           : view === 'stickers' ? <StickerSettings record={props.record} onDirty={setDirty} />
             : view === 'memories' ? <GroupMemories record={props.record} refresh={props.refresh} onDirty={setDirty} />

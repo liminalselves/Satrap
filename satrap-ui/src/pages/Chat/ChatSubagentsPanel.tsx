@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   Bot,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   Clock,
   GitBranch,
   Pause,
@@ -23,6 +22,7 @@ import {
   type SubagentSummaryItem,
 } from '@/api/chat';
 import { Badge, type Tone } from '@/components/kit/Badge';
+import { Collapse } from '@/components/kit/Collapse';
 import { cn } from '@/utils/cn';
 
 type ListFilter = 'all' | 'active' | 'attention' | 'shell';
@@ -193,6 +193,19 @@ export function ChatSubagentsPanel({
     }
   };
 
+  const prevAgentIdRef = useRef<string | null>(selectedAgentId);
+  const subViewAnim =
+    prevAgentIdRef.current === selectedAgentId
+      ? ''
+      : !prevAgentIdRef.current && selectedAgentId
+        ? 'animate-slide-in-right'
+        : prevAgentIdRef.current && !selectedAgentId
+          ? 'animate-slide-in-left'
+          : 'animate-tab-in';
+  useEffect(() => {
+    prevAgentIdRef.current = selectedAgentId;
+  }, [selectedAgentId]);
+
   if (selectedAgentId) {
     const agent = detail?.agent ?? selectedSummary;
     const status = agent?.status || 'queued';
@@ -210,7 +223,7 @@ export function ChatSubagentsPanel({
     const needsAuthorize = status === 'needs_attention';
 
     return (
-      <div className="space-y-3" data-subagents-detail={selectedAgentId}>
+      <div key={selectedAgentId} className={cn('space-y-3', subViewAnim)} data-subagents-detail={selectedAgentId}>
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -350,7 +363,7 @@ export function ChatSubagentsPanel({
         </div>
 
         {detailTab === 'overview' && (
-          <div className="space-y-2.5">
+          <div key="overview" className="animate-tab-in space-y-2.5">
             <div className="rounded-xl border border-line/60 bg-glass p-2.5 space-y-1">
               <div className="text-[11px] font-medium text-fg-3">任务目标</div>
               <div className="whitespace-pre-wrap break-words text-xs leading-5 text-fg">
@@ -390,7 +403,7 @@ export function ChatSubagentsPanel({
         )}
 
         {detailTab === 'steps' && (
-          <div className="space-y-1.5">
+          <div key="steps" className="animate-tab-in space-y-1.5">
             {steps.length === 0 ? (
               <div className="rounded-xl border border-line/60 bg-glass p-3 text-center text-xs text-fg-4">
                 暂无执行步骤记录
@@ -404,6 +417,7 @@ export function ChatSubagentsPanel({
                   <div key={step.step_key} className="rounded-xl border border-line/60 bg-glass p-2 space-y-1">
                     <button
                       type="button"
+                      aria-expanded={hasPreview ? expanded : undefined}
                       onClick={() =>
                         setExpandedStepIds((prev) => ({ ...prev, [step.step_key]: !prev[step.step_key] }))
                       }
@@ -411,11 +425,7 @@ export function ChatSubagentsPanel({
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
                         {hasPreview ? (
-                          expanded ? (
-                            <ChevronDown className="h-3 w-3 shrink-0 text-fg-3" />
-                          ) : (
-                            <ChevronRight className="h-3 w-3 shrink-0 text-fg-3" />
-                          )
+                          <ChevronDown className={cn('h-3 w-3 shrink-0 text-fg-3 transition-transform duration-200', !expanded && '-rotate-90')} />
                         ) : (
                           <Wrench className="h-3 w-3 shrink-0 text-fg-3" />
                         )}
@@ -428,19 +438,21 @@ export function ChatSubagentsPanel({
                         {sm.label}
                       </Badge>
                     </button>
-                    {expanded && hasPreview && (
-                      <div className="space-y-1 border-t border-line/40 pt-1.5 text-[11px]">
-                        {step.arguments_preview && (
-                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-1.5 font-mono text-[10.5px] text-fg-2">
-                            {step.arguments_preview}
-                          </pre>
-                        )}
-                        {step.result_preview && (
-                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-1.5 font-mono text-[10.5px] text-fg-3">
-                            {step.result_preview}
-                          </pre>
-                        )}
-                      </div>
+                    {hasPreview && (
+                      <Collapse open={expanded}>
+                        <div className="space-y-1 border-t border-line/40 pt-1.5 text-[11px]">
+                          {step.arguments_preview && (
+                            <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-1.5 font-mono text-[10.5px] text-fg-2">
+                              {step.arguments_preview}
+                            </pre>
+                          )}
+                          {step.result_preview && (
+                            <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-1.5 font-mono text-[10.5px] text-fg-3">
+                              {step.result_preview}
+                            </pre>
+                          )}
+                        </div>
+                      </Collapse>
                     )}
                   </div>
                 );
@@ -450,7 +462,7 @@ export function ChatSubagentsPanel({
         )}
 
         {detailTab === 'context' && (
-          <div className="space-y-2">
+          <div key="context" className="animate-tab-in space-y-2">
             {messages.length === 0 ? (
               <div className="rounded-xl border border-line/60 bg-glass p-3 text-center text-xs text-fg-4">
                 暂无子代理对话上下文
@@ -497,7 +509,7 @@ export function ChatSubagentsPanel({
   }
 
   return (
-    <div className="space-y-3" data-subagents-list>
+    <div key="__list__" className={cn('space-y-3', subViewAnim)} data-subagents-list>
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex flex-wrap gap-1">
           {([
@@ -533,6 +545,7 @@ export function ChatSubagentsPanel({
         </button>
       </div>
 
+      <div key={filter} className="animate-tab-in space-y-2">
       {filteredAgents.length > 0 && (
         <div className="space-y-2">
           {filteredAgents.map((agent) => {
@@ -624,10 +637,12 @@ export function ChatSubagentsPanel({
               >
                 <button
                   type="button"
+                  aria-expanded={expanded}
                   onClick={() => setExpandedShellId(expanded ? null : job.job_id)}
                   className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
+                    <ChevronDown className={cn('h-3 w-3 shrink-0 text-fg-4 transition-transform duration-200', !expanded && '-rotate-90')} />
                     <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-2" />
                     <span className="truncate font-mono text-[11px] text-fg">
                       {job.job_id.slice(0, 12)}
@@ -642,7 +657,7 @@ export function ChatSubagentsPanel({
                     </Badge>
                   </div>
                 </button>
-                {expanded && (
+                <Collapse open={expanded}>
                   <div className="space-y-1 border-t border-line/40 pt-1.5">
                     {job.error && (
                       <div className="text-[11px] text-red">{job.error}</div>
@@ -661,7 +676,7 @@ export function ChatSubagentsPanel({
                       <div className="text-[11px] text-fg-4">暂无输出片段</div>
                     )}
                   </div>
-                )}
+                </Collapse>
               </div>
             );
           })}
@@ -685,6 +700,7 @@ export function ChatSubagentsPanel({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

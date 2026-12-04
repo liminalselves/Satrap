@@ -1,8 +1,10 @@
-import { useEffect, useCallback, useId, useRef, useState } from 'react';
+import { useEffect, useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
+import { usePresence } from '@/hooks/usePresence';
 import { Button } from './Button';
 
 export interface ModalProps {
@@ -89,7 +91,9 @@ export function Modal({
     return () => document.removeEventListener('keydown', onKey);
   }, [open, isTop]);
 
-  if (!open) return null;
+  const { mounted, state } = usePresence(open, 180);
+  if (!mounted) return null;
+  const closing = state === 'closing';
 
   const sizeClasses = {
     sm: 'max-w-sm',
@@ -101,8 +105,8 @@ export function Modal({
   };
 
   return createPortal(
-    <div className="fixed inset-0 flex items-center justify-center p-4" style={{ zIndex }}>
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-[6px] animate-fade [[data-theme=light]_&]:bg-white/40" aria-hidden onClick={() => { if (isTop()) onClose(); }} />
+    <div className={cn('fixed inset-0 flex items-center justify-center p-4', closing && 'pointer-events-none')} style={{ zIndex }}>
+      <div className={cn('absolute inset-0 bg-black/40 backdrop-blur-[6px] [[data-theme=light]_&]:bg-white/40', closing ? 'animate-fade-out' : 'animate-fade')} aria-hidden onClick={() => { if (isTop()) onClose(); }} />
       <div
         ref={dialogRef}
         className={cn(
@@ -113,7 +117,7 @@ export function Modal({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
         tabIndex={-1}
-        style={{ animation: 'dialog-in 420ms var(--ease-out) both' }}
+        style={{ animation: closing ? 'dialog-out 180ms var(--ease-standard) forwards' : 'dialog-in 420ms var(--ease-out) both' }}
       >
         {(title || showClose) && (
           <div className="flex items-center justify-between mb-4 shrink-0">
@@ -126,9 +130,7 @@ export function Modal({
           </div>
         )}
         {/* 上下负边距留出卡片悬停阴影的空间, 不改变内容位置 */}
-        <div className="scroll -mx-6 -my-3 min-h-0 flex-1 px-6 py-3">
-          {children}
-        </div>
+        <UiModalScrollBody>{children}</UiModalScrollBody>
         {footer && (
           <div className="-mx-6 mt-3 flex shrink-0 items-center justify-end gap-2 border-t border-line px-6 pt-4">
             {footer}
@@ -137,5 +139,15 @@ export function Modal({
       </div>
     </div>,
     document.body
+  );
+}
+
+function UiModalScrollBody({ children }: { children: ReactNode }) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(bodyRef);
+  return (
+    <div ref={bodyRef} className="scroll fade-edges -mx-6 -my-3 min-h-0 flex-1 px-6 py-3">
+      {children}
+    </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Circle, Pause, SkipForward, XCircle } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Card, Modal, Switch, type Tone } from '@/components/kit';
+import { Badge, Button, Card, Collapse, Modal, Switch, type Tone } from '@/components/kit';
 import { Select as KitSelect, type SelectOption } from '@/components/kit/Select';
 import { PluginConfigFields } from './PluginConfigFields';
 import type {
@@ -17,6 +17,7 @@ export interface PluginFrontendSlotProps {
   items: PluginFrontendPluginItem[];
   displayFilter?: 'inline' | 'collapsed';
   compact?: boolean;
+  floating?: boolean;
   emptyText?: string;
   className?: string;
   elapsedLabel?: string;
@@ -425,6 +426,7 @@ function ChecklistView({
   comp,
   data,
   compact,
+  floating = false,
   busyAction,
   elapsedLabel,
   onOpenSidebar,
@@ -434,6 +436,7 @@ function ChecklistView({
   comp: PluginFrontendComponentDecl;
   data: Record<string, unknown>;
   compact?: boolean;
+  floating?: boolean;
   busyAction: string | null;
   elapsedLabel?: string;
   onOpenSidebar?: (pluginName: string) => void;
@@ -478,106 +481,122 @@ function ChecklistView({
     </div>
   );
 
-  return (
-    <div className="space-y-1.5">
-      {(comp.collapsible || comp.title || hasElapsed) && (
-        comp.collapsible ? (
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setCollapsed((prev) => !prev)}
-              aria-expanded={!collapsed}
-              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-glass"
-            >
-              {headerContent}
-              {collapsed ? (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />
-              )}
-            </button>
-            {onOpenSidebar && (
-              <button
-                type="button"
-                onClick={() => onOpenSidebar(pluginName)}
-                className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
-              >
-                侧栏
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="flex items-center justify-between gap-2 px-1">
-            {headerContent}
-            {onOpenSidebar && (
-              <button
-                type="button"
-                onClick={() => onOpenSidebar(pluginName)}
-                className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
-              >
-                侧栏
-              </button>
-            )}
-          </div>
-        )
-      )}
+  const headerRow = (comp.collapsible || comp.title || hasElapsed) ? (
+    comp.collapsible ? (
+      <div className={cn('flex items-center justify-between gap-2', floating && 'px-3 py-2')}>
+        <button
+          type="button"
+          onClick={() => setCollapsed((prev) => !prev)}
+          aria-expanded={!collapsed}
+          className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-glass"
+        >
+          {headerContent}
+          <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-fg-3 transition-transform duration-300', collapsed && '-rotate-90')} />
+        </button>
+        {onOpenSidebar && (
+          <button
+            type="button"
+            onClick={() => onOpenSidebar(pluginName)}
+            className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
+          >
+            侧栏
+          </button>
+        )}
+      </div>
+    ) : (
+      <div className={cn('flex items-center justify-between gap-2', floating ? 'px-3 py-2' : 'px-1')}>
+        {headerContent}
+        {onOpenSidebar && (
+          <button
+            type="button"
+            onClick={() => onOpenSidebar(pluginName)}
+            className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-3 transition-colors hover:bg-glass hover:text-fg-2"
+          >
+            侧栏
+          </button>
+        )}
+      </div>
+    )
+  ) : null;
 
-      {!collapsed && (
-        <div className={cn('rounded-xl border border-line/70 bg-glass/60', compact ? 'px-2.5 py-1.5' : 'px-3 py-2')}>
-          <ul className="space-y-1.5">
-            {visibleItems.map((entry) => {
-              const isDone = entry.status === 'done';
-              const isSkipped = entry.status === 'skipped';
-              const isFailed = entry.status === 'failed';
-              const toggleComp: PluginFrontendComponentDecl | null = toggleAction
-                ? { ...comp, action: toggleAction, payload: { ...(comp.payload || {}), index: entry.index } }
-                : null;
-              return (
-                <li key={entry.id} className="flex items-start gap-2 text-xs leading-5">
-                  {toggleComp ? (
-                    <button
-                      type="button"
-                      disabled={isToggleBusy}
-                      aria-label={`切换任务 ${entry.title}`}
-                      onClick={() => onTrigger(pluginName, toggleComp, { ...data, index: entry.index, id: entry.id })}
-                      className="mt-0.5 inline-flex shrink-0 cursor-pointer items-center justify-center rounded transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <ChecklistStatusIcon status={entry.status} />
-                    </button>
-                  ) : (
-                    <span className="mt-0.5 inline-flex shrink-0 items-center justify-center">
-                      <ChecklistStatusIcon status={entry.status} />
-                    </span>
-                  )}
-                  <span
-                    className={cn(
-                      'min-w-0 flex-1 break-words',
-                      isDone && 'text-fg-3 line-through',
-                      isSkipped && 'text-fg-4 line-through',
-                      isFailed && 'text-red',
-                      !isDone && !isSkipped && !isFailed && 'text-fg-2',
-                    )}
-                  >
-                    {entry.title}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          {hiddenCount > 0 && (
-            <div className="mt-2 flex items-center justify-between border-t border-line/50 pt-1.5 text-[11px] text-fg-3">
-              <span>还有 {hiddenCount} 项未展开</span>
-              <button
-                type="button"
-                onClick={() => (onOpenSidebar ? onOpenSidebar(pluginName) : setShowAll(true))}
-                className="cursor-pointer font-medium text-accent hover:underline"
+  const listBody = (
+    <Collapse open={!collapsed}>
+      <div
+        className={cn(
+          floating
+            ? cn(headerRow && 'border-t border-line/45', 'px-3 py-2')
+            : cn(headerRow && 'mt-1.5', 'rounded-xl border border-line/70 bg-glass/60', compact ? 'px-2.5 py-1.5' : 'px-3 py-2'),
+        )}
+      >
+      <ul className="space-y-1.5">
+        {visibleItems.map((entry) => {
+          const isDone = entry.status === 'done';
+          const isSkipped = entry.status === 'skipped';
+          const isFailed = entry.status === 'failed';
+          const toggleComp: PluginFrontendComponentDecl | null = toggleAction
+            ? { ...comp, action: toggleAction, payload: { ...(comp.payload || {}), index: entry.index } }
+            : null;
+          return (
+            <li key={entry.id} className="flex items-start gap-2 text-xs leading-5">
+              {toggleComp ? (
+                <button
+                  type="button"
+                  disabled={isToggleBusy}
+                  aria-label={`切换任务 ${entry.title}`}
+                  onClick={() => onTrigger(pluginName, toggleComp, { ...data, index: entry.index, id: entry.id })}
+                  className="mt-0.5 inline-flex shrink-0 cursor-pointer items-center justify-center rounded transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ChecklistStatusIcon status={entry.status} />
+                </button>
+              ) : (
+                <span className="mt-0.5 inline-flex shrink-0 items-center justify-center">
+                  <ChecklistStatusIcon status={entry.status} />
+                </span>
+              )}
+              <span
+                className={cn(
+                  'min-w-0 flex-1 break-words',
+                  isDone && 'text-fg-3 line-through',
+                  isSkipped && 'text-fg-4 line-through',
+                  isFailed && 'text-red',
+                  !isDone && !isSkipped && !isFailed && 'text-fg-2',
+                )}
               >
-                {onOpenSidebar ? `在侧栏查看 (${items.length})` : `展开全部 (${items.length})`}
-              </button>
-            </div>
-          )}
+                {entry.title}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      {hiddenCount > 0 && (
+        <div className="mt-2 flex items-center justify-between border-t border-line/50 pt-1.5 text-[11px] text-fg-3">
+          <span>还有 {hiddenCount} 项未展开</span>
+          <button
+            type="button"
+            onClick={() => (onOpenSidebar ? onOpenSidebar(pluginName) : setShowAll(true))}
+            className="cursor-pointer font-medium text-accent hover:underline"
+          >
+            {onOpenSidebar ? `在侧栏查看 (${items.length})` : `展开全部 (${items.length})`}
+          </button>
         </div>
       )}
+      </div>
+    </Collapse>
+  );
+
+  if (floating) {
+    return (
+      <div className="chat-float-tile overflow-hidden rounded-2xl">
+        {headerRow}
+        {listBody}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {headerRow}
+      {listBody}
     </div>
   );
 }
@@ -588,6 +607,7 @@ function ComponentNode({
   data,
   actions,
   compact,
+  floating,
   busyAction,
   elapsedLabel,
   onOpenSidebar,
@@ -598,6 +618,7 @@ function ComponentNode({
   data: Record<string, unknown>;
   actions: Record<string, PluginFrontendActionDecl>;
   compact?: boolean;
+  floating?: boolean;
   busyAction: string | null;
   elapsedLabel?: string;
   onOpenSidebar?: (pluginName: string) => void;
@@ -654,6 +675,7 @@ function ComponentNode({
               data={scoped}
               actions={actions}
               compact={compact}
+              floating={floating}
               busyAction={busyAction}
               elapsedLabel={elapsedLabel}
               onOpenSidebar={onOpenSidebar}
@@ -674,7 +696,7 @@ function ComponentNode({
     const children = comp.children || [];
     if (children.length === 0) return null;
     return (
-      <div className="space-y-2 rounded-xl border border-line/70 bg-glass/50 p-2.5">
+      <div className="rounded-xl border border-line/70 bg-glass/50 p-2.5">
         {title && (
           comp.collapsible ? (
             <button
@@ -684,18 +706,14 @@ function ComponentNode({
               className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs font-semibold text-fg"
             >
               <span className="truncate">{title}</span>
-              {sectionCollapsed ? (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />
-              )}
+              <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-fg-3 transition-transform duration-300', sectionCollapsed && '-rotate-90')} />
             </button>
           ) : (
             <div className="text-xs font-semibold text-fg">{title}</div>
           )
         )}
-        {!sectionCollapsed && (
-          <div className="space-y-2">
+        <Collapse open={!sectionCollapsed}>
+          <div className={cn('space-y-2', title && 'pt-2')}>
             {children.map((child, idx) => (
               <ComponentNode
                 key={`${child.id || child.type}-${idx}`}
@@ -704,6 +722,7 @@ function ComponentNode({
                 data={data}
                 actions={actions}
                 compact={compact}
+                floating={floating}
                 busyAction={busyAction}
                 elapsedLabel={elapsedLabel}
                 onOpenSidebar={onOpenSidebar}
@@ -711,7 +730,7 @@ function ComponentNode({
               />
             ))}
           </div>
-        )}
+        </Collapse>
       </div>
     );
   }
@@ -723,6 +742,7 @@ function ComponentNode({
         comp={comp}
         data={data}
         compact={compact}
+        floating={floating}
         busyAction={busyAction}
         elapsedLabel={elapsedLabel}
         onOpenSidebar={onOpenSidebar}
@@ -768,7 +788,7 @@ function ComponentNode({
           <div
             role="dialog"
             aria-label={labelText || '插件浮层'}
-            className="surface surface-strong absolute bottom-full left-0 z-50 mb-2 max-h-[70vh] w-80 max-w-[90vw] space-y-2.5 overflow-y-auto !rounded-2xl p-3 shadow-xl animate-pop"
+            className="surface surface-strong fade-edges fade-edges-sm absolute bottom-full left-0 z-50 mb-2 max-h-[70vh] w-80 max-w-[90vw] space-y-2.5 overflow-y-auto !rounded-2xl p-3 shadow-xl animate-pop"
           >
             {comp.popover!.map((child, idx) => (
               <ComponentNode
@@ -928,6 +948,7 @@ export function PluginFrontendSlot({
   items,
   displayFilter,
   compact = false,
+  floating = false,
   emptyText,
   className,
   elapsedLabel,
@@ -1021,6 +1042,7 @@ export function PluginFrontendSlot({
                     data={item.data}
                     actions={item.actions}
                     compact={compact}
+                    floating={floating}
                     busyAction={busyAction}
                     elapsedLabel={elapsedLabel}
                     onOpenSidebar={onOpenSidebar}
@@ -1046,6 +1068,7 @@ export function PluginFrontendSlot({
                   data={item.data}
                   actions={item.actions}
                   compact={compact}
+                  floating={floating}
                   busyAction={busyAction}
                   elapsedLabel={elapsedLabel}
                   onOpenSidebar={onOpenSidebar}

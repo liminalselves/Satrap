@@ -286,7 +286,7 @@ export function Checkpoints() {
                 </div>
                 {loading && <RefreshCw className="h-4 w-4 animate-spin-slow text-fg-4" />}
               </div>
-              <div className="scroll min-h-0 flex-1 p-2">
+              <div className="scroll fade-edges min-h-0 flex-1 p-2">
                 {loading && <div className="space-y-2 p-1"><div className="skeleton h-20" /><div className="skeleton h-20" /></div>}
                 {!loading && checkpoints.length === 0 && (
                   <EmptyState tint="green" icon={<GitCommitHorizontal className="h-6 w-6" />} title="暂无检查点"
@@ -320,7 +320,7 @@ export function Checkpoints() {
                   <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-fg"><GitBranch className="h-4 w-4 text-tint" />分支</h2>
                   <span className="num text-[10.5px] text-fg-4">{branches.length} 个</span>
                 </div>
-                <div className="scroll max-h-[320px] min-h-0 flex-1 p-2">
+                <div className="scroll fade-edges fade-edges-sm max-h-[320px] min-h-0 flex-1 p-2">
                   {branches.length === 0 && <p className="px-2 py-6 text-center text-[11.5px] text-fg-4">暂无分支</p>}
                   {branches.map((branch) => (
                     <div key={branch.scope_id} className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-glass px-3 py-2 last:mb-0">
@@ -342,7 +342,7 @@ export function Checkpoints() {
                   <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-fg"><ScrollText className="h-4 w-4 text-tint" />变更记录</h2>
                   <span className="num text-[10.5px] text-fg-4">{mutations.length} 条</span>
                 </div>
-                <div className="scroll max-h-[320px] min-h-0 flex-1 p-2">
+                <div className="scroll fade-edges fade-edges-sm max-h-[320px] min-h-0 flex-1 p-2">
                   {mutations.length === 0 && <p className="px-2 py-6 text-center text-[11.5px] text-fg-4">暂无变更记录</p>}
                   {mutations.map((item) => (
                     <div key={item.checkpoint_id} className="mb-1.5 rounded-xl border border-line bg-glass px-3 py-2 last:mb-0">

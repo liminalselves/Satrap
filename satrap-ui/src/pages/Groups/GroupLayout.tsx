@@ -12,6 +12,7 @@ import { errorText } from '@/utils/errorText';
 import { VersionedConfigRead } from '@/api/configVersions';
 import { startVisiblePoll } from '@/utils/visiblePoll';
 import { getApiBaseUrl, getControlApiUrl } from '@/utils/constants';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { Avatar, CopyValue, Note, ProgressBar, hueFor } from './shared';
 
 const sections = [
@@ -146,6 +147,9 @@ export function GroupLayout() {
     finally { setApplying(false); }
   }, [config, isRunning, historical, applying, adapterId, groupId, account]);
 
+  const tabNavRef = useRef<HTMLElement>(null);
+  useScrollEdges(tabNavRef, [account, adapterId, groupId]);
+
   if (!account && !loading) return <Card>等待机器人确认账号。<Link className="text-accent" to={listPath}>返回群列表</Link></Card>;
   if (loading && !configMatches) return <Card className="min-h-52 animate-pulse" aria-label="群详情加载中" />;
   if (!config || !configMatches) {
@@ -239,7 +243,7 @@ export function GroupLayout() {
             : '后端离线。可保存冷配置, 网络动作暂不可执行。'}</Note></div>
         )}
         <div className="relative -mx-1 overflow-x-auto border-t border-line px-4 py-2.5">
-          <nav className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
+          <nav ref={tabNavRef} className="fade-edges-x fade-edges-sm flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
             {sections.map(([key, label]) => {
               const active = (validSection ? section : 'overview') === key;
               return (

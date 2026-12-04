@@ -43,7 +43,7 @@ export function Docs() {
         description="使用说明, 随当前版本一起发布"
       />
       <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
-        <aside className="lg:sticky lg:top-0 lg:max-h-[calc(100vh-7rem)] lg:self-start lg:overflow-y-auto">
+        <aside className="custom-scrollbar fade-edges fade-edges-sm py-1 lg:sticky lg:top-0 lg:max-h-[calc(100vh-7rem)] lg:self-start lg:overflow-y-auto">
           <Card padding="sm">
             <DocOutline pages={docPages} current={page} />
           </Card>

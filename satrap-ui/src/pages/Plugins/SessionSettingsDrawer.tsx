@@ -107,7 +107,7 @@ export function SessionSettingsDrawer({ context, plugins, onClose }: Props) {
         <IconButton label="关闭" size="sm" disabled={saving} onClick={guardedClose} className="-mr-1"><X className="h-4 w-4" /></IconButton>
       </div>
 
-      <div className="scroll min-h-0 flex-1 space-y-4 px-5 py-4">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-4 px-5 py-4">
         <label className="block text-[13px] font-medium text-fg-2">
           插件
           <KitSelect className="field mt-1 h-9 w-full" value={selected} disabled={saving} onChange={(value) => {

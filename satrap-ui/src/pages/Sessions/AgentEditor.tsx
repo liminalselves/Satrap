@@ -305,7 +305,7 @@ export function AgentEditor({
         </div>
       </div>
 
-      <div className="scroll min-h-0 flex-1 space-y-4 px-5 py-5">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-4 px-5 py-5">
         {error && (
           <div role="alert" className="tint-red rounded-xl border border-[rgb(var(--tint)/0.25)] bg-[rgb(var(--tint)/0.08)] px-3 py-2 text-xs text-fg-2">
             {error}

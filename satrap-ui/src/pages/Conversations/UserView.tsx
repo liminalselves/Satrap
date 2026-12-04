@@ -158,7 +158,7 @@ export function UserView({ platform, platformType, platforms, onType, onPlatform
             </div>
           </div>
         </div>
-        <div className="scroll min-h-0 flex-1 space-y-1 p-2">
+        <div className="scroll fade-edges min-h-0 flex-1 space-y-1 p-2">
           {error && !editor && <div className="p-1"><Notice tone="error">{error}</Notice></div>}
           {catalog.warnings?.map((warning) => <div key={warning} className="p-1"><Notice tone="warning">{warning}</Notice></div>)}
           {loading && <div className="space-y-2 p-1"><div className="skeleton h-16" /><div className="skeleton h-16" /><div className="skeleton h-16" /></div>}
@@ -218,7 +218,7 @@ export function UserView({ platform, platformType, platforms, onType, onPlatform
           </div>
         ) : (
           <div className="surface tint-green flex min-h-[420px] min-w-0 flex-col overflow-hidden !rounded-[16px]">
-            <div className="scroll min-h-0 flex-1 p-4">
+            <div className="scroll fade-edges min-h-0 flex-1 p-4">
               {detailLoading ? <p role="status" className="text-[13px] text-fg-3">正在读取用户详情…</p>
                 : !detail ? <p className="text-[13px] text-fg-3">{selected ? '此用户已没有资料或路由关联，请刷新列表' : '从列表选择一个用户'}</p>
                   : <>

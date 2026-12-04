@@ -12,6 +12,7 @@ import {
 import { ArrowUp, ChevronDown, Cpu, GitBranch, Paperclip, Send, Square } from 'lucide-react';
 import type { PluginFrontendPluginItem } from '@/api/types';
 import { PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { cn } from '@/utils/cn';
 import { isImeComposing } from '@/utils/overlayStack';
 import { ThinkDial } from './ThinkDial';
@@ -74,6 +75,7 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
   const [input, setInput] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useScrollEdges(textareaRef, [input]);
 
   useImperativeHandle(ref, () => ({
     setText: (text: string) => setInput(text),
@@ -110,7 +112,7 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
   const canSteer = generating && steerable && Boolean(onSteer) && input.trim().length > 0 && !hasPendingUserInput;
 
   return (
-    <div className="surface surface-strong !rounded-[22px] p-2 transition-shadow duration-300 focus-within:!shadow-[var(--shadow-2),0_0_0_4px_rgb(var(--rgb-accent)/0.12)]">
+    <div className="chat-float-composer relative rounded-[22px] p-2 transition-shadow duration-300 focus-within:!shadow-[var(--shadow-2),0_0_0_4px_rgb(var(--rgb-accent)/0.12)]">
       <input
         ref={fileInputRef}
         type="file"
@@ -131,7 +133,7 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
             : '输入消息, Enter 发送, Shift+Enter 换行'}
         disabled={hasPendingUserInput || (generating && !steerable)}
         rows={1}
-        className="scroll block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14.5px] leading-7 text-fg outline-none placeholder:text-fg-4 disabled:opacity-50"
+        className="scroll fade-edges fade-edges-sm block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14.5px] leading-7 text-fg outline-none placeholder:text-fg-4 disabled:opacity-50"
       />
       <div className="flex flex-wrap items-center gap-1.5 px-1 pt-1">
         <button

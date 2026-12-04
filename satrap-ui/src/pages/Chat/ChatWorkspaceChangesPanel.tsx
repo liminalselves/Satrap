@@ -50,7 +50,7 @@ function UnifiedDiffViewer({
 }) {
   const lines = useMemo(() => (patch ? patch.split('\n') : []), [patch]);
   return (
-    <div className="rounded-xl border border-line/70 bg-glass p-2.5 space-y-2" data-diff-viewer>
+    <div className="animate-rise rounded-xl border border-line/70 bg-glass p-2.5 space-y-2" data-diff-viewer>
       <div className="flex items-center justify-between gap-2">
         <span className="truncate font-mono text-[11px] font-semibold text-fg">{title}</span>
         {onClose && (
@@ -343,7 +343,7 @@ export function ChatWorkspaceChangesPanel({
       </div>
 
       {tab === 'task' && (
-        <div className="space-y-2.5">
+        <div key="task" className="animate-tab-in space-y-2.5">
           {taskResponse?.ok === false && taskResponse.error && (
             <div className="rounded-xl border border-line/60 bg-glass p-3 text-xs text-fg-3">
               {taskResponse.error}
@@ -505,7 +505,7 @@ export function ChatWorkspaceChangesPanel({
       )}
 
       {tab === 'workspace' && (
-        <div className="space-y-2.5">
+        <div key="workspace" className="animate-tab-in space-y-2.5">
           {wsResponse?.ok === false && (
             <div className="rounded-xl border border-line/60 bg-glass p-3 text-xs text-fg-3">
               {wsResponse.error || '当前工作区未启用 Git 或不可用'}
@@ -591,7 +591,7 @@ export function ChatWorkspaceChangesPanel({
       )}
 
       {tab === 'worktree' && (
-        <div className="space-y-2.5">
+        <div key="worktree" className="animate-tab-in space-y-2.5">
           {!worktreeSupported ? (
             <div className="rounded-xl border border-line/60 bg-glass p-4 text-center text-xs text-fg-4">
               仅绑定 Git 项目工作区的会话支持受管独立 Worktree

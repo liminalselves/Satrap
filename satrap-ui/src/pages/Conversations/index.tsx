@@ -334,7 +334,7 @@ export function Conversations() {
             </div>
           </div>
 
-          <div className="scroll min-h-0 flex-1 space-y-0.5 p-2">
+          <div className="scroll fade-edges min-h-0 flex-1 space-y-0.5 p-2">
             {error && <div className="px-1 pb-1"><Notice tone="error">{error}</Notice></div>}
             {result.warnings?.map((warning) => <div key={warning} className="px-1 pb-1"><Notice tone="warning">{warning}</Notice></div>)}
             {loading && <div className="space-y-2 p-1"><div className="skeleton h-[74px]" /><div className="skeleton h-[74px]" /><div className="skeleton h-[74px]" /></div>}
@@ -420,7 +420,7 @@ function FilterRail({ platforms, types, platformType, platformId, onType, onPlat
         </div>
         <p className="mt-0.5 text-[10.5px] leading-4 text-fg-4">平台与对象共同决定读取哪个实例的数据。</p>
       </div>
-      <div className="scroll min-h-0 flex-1 space-y-3.5 p-3">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-3.5 p-3">
         <section>
           <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-4">平台类型</p>
           <div className="space-y-1">

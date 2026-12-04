@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { backendApi } from '@/api/backend';
 import type { RequestDiagnosticDetail, RequestDiagnosticRecord, RequestDiagnosticSummary } from '@/api/backend';
+import { Collapse } from '@/components/kit/Collapse';
 import { Select as KitSelect } from '@/components/kit/Select';
 
 // 阶段与原因码的中文展示: 只做翻译, 不改变服务端给出的结论
@@ -393,13 +394,15 @@ export function RequestDiagnosticsPanel({
                 </p>
               )}
               {summary.notes && <p className="break-all text-text-secondary">说明: {summary.notes}</p>}
-              {expanded?.requestId === summary.request_id && (
+              <Collapse open={expanded?.requestId === summary.request_id}>
                 <div className="mt-2 border-t border-glass-border pt-2">
-                  {expanded.error ? (
-                    <p role="alert" className="text-xs text-error">明细查询失败：{expanded.error}</p>
-                  ) : expanded.detail ? <DetailRecords detail={expanded.detail} /> : <p className="text-xs text-text-secondary">明细查询中...</p>}
+                  {expanded?.requestId === summary.request_id && (
+                    expanded.error ? (
+                      <p role="alert" className="text-xs text-error">明细查询失败：{expanded.error}</p>
+                    ) : expanded.detail ? <DetailRecords detail={expanded.detail} /> : <p className="text-xs text-text-secondary">明细查询中...</p>
+                  )}
                 </div>
-              )}
+              </Collapse>
             </div>
           ))}
         </div>

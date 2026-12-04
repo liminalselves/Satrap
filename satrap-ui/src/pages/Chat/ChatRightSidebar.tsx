@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useRef, type ReactNode } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { interpolateTemplate, PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
 import { Badge, type Tone } from '@/components/kit/Badge';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { cn } from '@/utils/cn';
 import type { PluginFrontendPluginItem, PluginFrontendSidebarMeta } from '@/api/types';
 
@@ -96,7 +97,22 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
   onClose,
   onInvokeAction,
 }: ChatRightSidebarProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const prevPluginRef = useRef<string | null>(activePlugin ?? null);
+  const currentPlugin = activePlugin ?? null;
+  const viewAnimClass =
+    prevPluginRef.current === currentPlugin
+      ? ''
+      : !prevPluginRef.current && currentPlugin
+        ? 'animate-slide-in-right'
+        : prevPluginRef.current && !currentPlugin
+          ? 'animate-slide-in-left'
+          : 'animate-tab-in';
+  useEffect(() => {
+    prevPluginRef.current = currentPlugin;
+  }, [currentPlugin]);
   const pluginEntries = buildPluginSidebarEntries(items);
+  useScrollEdges(scrollRef, [open, activePlugin, pluginEntries.length, hostPanels.length]);
   if (hostPanels.length === 0 && pluginEntries.length === 0) {
     return null;
   }
@@ -146,12 +162,12 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
                   title="返回侧栏目录"
                   aria-label="返回侧栏目录"
                   onClick={() => onSelectPlugin(null)}
-                  className="ctl ctl-ghost ctl-icon h-7 w-7"
+                  className="ctl ctl-ghost ctl-icon h-7 w-7 animate-pop"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                 </button>
               )}
-              <span className="truncate text-[13px] font-semibold text-fg">
+              <span key={hasSelection ? selectedTitle : '__root__'} className="truncate text-[13px] font-semibold text-fg animate-tab-in">
                 {hasSelection ? selectedTitle : '工作区'}
               </span>
               {hasSelection && selectedBadge && (
@@ -171,80 +187,82 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
             </button>
           </div>
 
-          <div className="scroll min-h-0 flex-1 overflow-y-auto p-3 custom-scrollbar">
-            {selectedHost ? (
-              selectedHost.render()
-            ) : selectedPluginEntry ? (
-              <PluginFrontendSlot
-                items={[selectedPluginEntry.item]}
-                compact
-                elapsedLabel={elapsedLabel}
-                onInvokeAction={onInvokeAction}
-              />
-            ) : (
-              <div className="space-y-1.5">
-                {hostPanels.map((panel) => {
-                  const Icon = SIDEBAR_ICON_MAP[panel.icon] ?? Puzzle;
-                  return (
-                    <button
-                      key={panel.id}
-                      type="button"
-                      onClick={() => onSelectPlugin(panel.id)}
-                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <Icon className="h-4 w-4 shrink-0 text-accent" />
-                        <div className="min-w-0">
-                          <div className="truncate text-[13px] font-medium text-fg">{panel.title}</div>
-                          {panel.description && (
-                            <div className="truncate text-[11px] text-fg-3">{panel.description}</div>
+          <div ref={scrollRef} className="scroll fade-edges min-h-0 flex-1 overflow-y-auto p-3 custom-scrollbar">
+            <div key={currentPlugin ?? '__directory__'} className={viewAnimClass}>
+              {selectedHost ? (
+                selectedHost.render()
+              ) : selectedPluginEntry ? (
+                <PluginFrontendSlot
+                  items={[selectedPluginEntry.item]}
+                  compact
+                  elapsedLabel={elapsedLabel}
+                  onInvokeAction={onInvokeAction}
+                />
+              ) : (
+                <div className="space-y-1.5">
+                  {hostPanels.map((panel) => {
+                    const Icon = SIDEBAR_ICON_MAP[panel.icon] ?? Puzzle;
+                    return (
+                      <button
+                        key={panel.id}
+                        type="button"
+                        onClick={() => onSelectPlugin(panel.id)}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Icon className="h-4 w-4 shrink-0 text-accent" />
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-fg">{panel.title}</div>
+                            {panel.description && (
+                              <div className="truncate text-[11px] text-fg-3">{panel.description}</div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {panel.badge && (
+                            <Badge tone={panel.badgeTone ?? 'neutral'} className="num text-[10px]">
+                              {panel.badge}
+                            </Badge>
                           )}
+                          <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
                         </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {panel.badge && (
-                          <Badge tone={panel.badgeTone ?? 'neutral'} className="num text-[10px]">
-                            {panel.badge}
-                          </Badge>
-                        )}
-                        <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
-                      </div>
-                    </button>
-                  );
-                })}
-                {pluginEntries.map(({ key, item, meta }) => {
-                  const iconKey = (meta?.icon || 'puzzle') as keyof typeof SIDEBAR_ICON_MAP;
-                  const Icon = SIDEBAR_ICON_MAP[iconKey] ?? Puzzle;
-                  const title = meta?.title || item.plugin;
-                  const desc = meta?.description || item.description;
-                  const badge = meta?.badge ? interpolateTemplate(meta.badge, item.data) : '';
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => onSelectPlugin(key)}
-                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <Icon className="h-4 w-4 shrink-0 text-fg-2" />
-                        <div className="min-w-0">
-                          <div className="truncate text-[13px] font-medium text-fg">{title}</div>
-                          {desc && <div className="truncate text-[11px] text-fg-3">{desc}</div>}
+                      </button>
+                    );
+                  })}
+                  {pluginEntries.map(({ key, item, meta }) => {
+                    const iconKey = (meta?.icon || 'puzzle') as keyof typeof SIDEBAR_ICON_MAP;
+                    const Icon = SIDEBAR_ICON_MAP[iconKey] ?? Puzzle;
+                    const title = meta?.title || item.plugin;
+                    const desc = meta?.description || item.description;
+                    const badge = meta?.badge ? interpolateTemplate(meta.badge, item.data) : '';
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => onSelectPlugin(key)}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Icon className="h-4 w-4 shrink-0 text-fg-2" />
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-fg">{title}</div>
+                            {desc && <div className="truncate text-[11px] text-fg-3">{desc}</div>}
+                          </div>
                         </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {badge && (
-                          <Badge tone="neutral" className="num text-[10px]">
-                            {badge}
-                          </Badge>
-                        )}
-                        <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {badge && (
+                            <Badge tone="neutral" className="num text-[10px]">
+                              {badge}
+                            </Badge>
+                          )}
+                          <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </aside>

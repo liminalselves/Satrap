@@ -124,7 +124,7 @@ function DirectoryPicker({
           <Button variant="ghost" size="sm" disabled={loading} onClick={() => void load(location.trim())}>前往</Button>
         </div>
         {error && <p role="alert" className="rounded-lg border border-[rgb(var(--rgb-red)/0.3)] bg-[rgb(var(--rgb-red)/0.1)] px-3 py-2 text-sm text-red">{error}</p>}
-        <div className="scroll max-h-72 space-y-0.5 rounded-xl border border-line p-1">
+        <div className="scroll fade-edges fade-edges-sm max-h-72 space-y-0.5 rounded-xl border border-line px-1 py-2">
           {loading ? (
             <p className="px-2 py-2 text-sm text-fg-3">加载中...</p>
           ) : dirs.length === 0 ? (
@@ -394,7 +394,7 @@ export function ChatSettingsModal({
 
         {/* 右侧分类内容: 负边距与等量内边距留出卡片悬停阴影, 布局位置不变 */}
         <div className="scroll -my-3 -mr-5 min-h-0 min-w-0 flex-1 py-3 pr-5 sm:-ml-3 sm:pl-4">
-          <div className="space-y-5">
+          <div key={category} className="animate-tab-in space-y-5">
             {category === 'chat' && (
               <>
                 <ApprovalSettings approval={approval} />
@@ -966,7 +966,7 @@ export function MemoryPanel({
         ) : memories.length === 0 ? (
           <p className="text-sm text-fg-3">暂无记忆</p>
         ) : (
-          <div className="scroll max-h-80 space-y-3 pr-1">
+          <div className="scroll fade-edges fade-edges-sm max-h-80 space-y-3 py-1.5 pr-1">
             {layeredGroups.map((g) => (
               <div key={g.scope} className="space-y-2">
                 <div className="flex items-center gap-1.5 text-xs text-fg-3">

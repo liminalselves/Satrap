@@ -107,11 +107,11 @@ export function ChatDock({
   const focusAgent = attentionAgents[0] ?? activeAgents[0];
 
   return (
-    <div className="mb-2 space-y-2" data-chat-dock>
+    <div className="mb-2 space-y-2 animate-rise" data-chat-dock>
       {subagentBarVisible && (
         <div
           data-subagent-dock-bar
-          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line/70 bg-glass px-3 py-2 text-xs"
+          className="chat-float-tile animate-pop flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3 py-2 text-xs"
         >
           <div className="flex min-w-0 items-center gap-2">
             {attentionAgents.length > 0 ? (
@@ -164,6 +164,7 @@ export function ChatDock({
         <PluginFrontendSlot
           items={visibleDockItems}
           compact
+          floating
           elapsedLabel={elapsedLabel}
           onOpenSidebar={onOpenSidebar}
           onInvokeAction={onInvokePluginAction}

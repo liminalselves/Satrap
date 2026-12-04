@@ -3,7 +3,9 @@ import { MessageSquare, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { usePrefsStore } from '@/stores/usePrefsStore';
 import { useServiceHealthStore } from '@/stores/useServiceHealthStore';
+import { useRef } from 'react';
 import { Tooltip } from '@/components/kit';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { Logo } from '@/components/common/Logo';
 import { navGroups, findNav, type NavItem as NavEntry } from './nav';
 
@@ -63,6 +65,8 @@ export function Sidebar({ className, onNavigate, forceExpanded }: { className?: 
     return control?.version ? `v${control.version}` : control?.revision ? `build ${control.revision.slice(0, 7)}` : 'Satrap Admin';
   });
   const collapsed = !forceExpanded && prefCollapsed;
+  const navRef = useRef<HTMLElement>(null);
+  useScrollEdges(navRef, [collapsed]);
   const current = findNav(pathname).item?.path;
 
   return (
@@ -83,7 +87,7 @@ export function Sidebar({ className, onNavigate, forceExpanded }: { className?: 
 
       <div className="divider mx-3" />
 
-      <nav className="scroll fade-edges flex-1 py-3">
+      <nav ref={navRef} className="scroll fade-edges flex-1 py-3">
         {navGroups.map((group, index) => (
           <div key={group.id} className={cn(`tint-${group.tint}`, index > 0 && 'mt-3')}>
             {collapsed ? (

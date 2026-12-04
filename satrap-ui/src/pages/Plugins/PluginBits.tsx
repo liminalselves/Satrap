@@ -1,5 +1,6 @@
 // 插件管理页共用的展示组件: 图标、健康、能力与区段标签
-import type { ComponentProps, KeyboardEvent, ReactNode } from 'react';
+import { useRef, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import {
   BarChart3, BookOpen, Brain, Clock, Image as ImageIcon, Languages, MessagesSquare, Mic, Plug, Search,
   ShieldCheck, Sparkles, type LucideIcon,
@@ -156,6 +157,8 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
   label: string;
   stretch?: boolean;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(listRef, [items.length]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = items.findIndex((item) => item.value === value);
     let next = -1;
@@ -171,11 +174,12 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
   };
   return (
     <div
+      ref={listRef}
       role="group"
       aria-label={label}
       onKeyDown={onKeyDown}
       className={cn(
-        'tint-teal inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        'fade-edges-x fade-edges-sm tint-teal inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
         className,
       )}
     >

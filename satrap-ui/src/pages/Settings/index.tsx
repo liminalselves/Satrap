@@ -12,6 +12,7 @@ import { useBackendStore } from '@/stores/useBackendStore';
 import { usePrefsStore } from '@/stores/usePrefsStore';
 import { controlApi } from '@/api/control';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { errorText } from '@/utils/errorText';
 import type { AdministratorGroup, AdministratorOverride } from '@/api/administrators';
 import {
@@ -411,6 +412,9 @@ export function Settings() {
     };
   }, []);
 
+  const sectionNavRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(sectionNavRef);
+
   return (
     <div className="space-y-6 pb-28">
       <PageHeader
@@ -438,7 +442,7 @@ export function Settings() {
         </span>
       </div>
 
-      <div className="flex gap-1.5 overflow-x-auto pb-1 lg:hidden" aria-label="设置分节快速导航">
+      <div ref={sectionNavRef} className="fade-edges-x fade-edges-sm flex gap-1.5 overflow-x-auto pb-1 lg:hidden" aria-label="设置分节快速导航">
         {sections.map((section) => {
           const Icon = section.icon;
           const isDirty = section.id in dirty && dirty[section.id as DirtyId];

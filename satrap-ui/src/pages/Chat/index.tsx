@@ -2,13 +2,14 @@ import { ApprovalSettings } from './ApprovalSettings';
 import { useApprovalMode, type ApprovalControl } from './useApprovalMode';
 import { useConfirm } from '@/hooks/useConfirm';
 import { useConfigWatch } from '@/hooks/useConfigWatch';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { conversationBoundaryReached, restoreConversation, sidebarConversationVisible } from './conversations';
 import { MediaAttachment } from './MediaAttachment';
 import { useChatScroll } from './useChatScroll';
 import { interpolateTemplate, PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
 import { chatPluginFrontendApi } from '@/api/pluginFrontend';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { PluginFrontendPluginItem, PluginFrontendSlotName } from '@/api/types';
 import { Button } from '@/components/ui/Button';
@@ -453,7 +454,40 @@ export function Chat() {
   }, [optionsOpen, settingsOpen, generating, active?.messages.length, plugins, pluginConfigRevision, refreshApproval]);
   // 打开面板, 完成命令或更新插件后重新读实际模式, 两个入口共用同一状态
   const messageScroll = useChatScroll(`${backendOk}:${activeId}`, active?.messages, Boolean(active?.loaded));
+  const dockOverlayRef = useRef<HTMLDivElement>(null);
+  const [dockOverlayHeight, setDockOverlayHeight] = useState(148);
+  useScrollEdges(messageScroll.containerRef, [activeId, active?.messages.length, generating, dockOverlayHeight]);
   const activePendingUserInput = pendingUserInputs[activeId]?.[0];
+
+  useEffect(() => {
+    const el = dockOverlayRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.ceil(el.getBoundingClientRect().height);
+      if (next > 0) setDockOverlayHeight((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [activePendingUserInput, generating, optionsOpen, pendingAttachments.length, rightSidebarOpen]);
+
+  const handleDockOverlayWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY === 0) return;
+    let node = event.target as HTMLElement | null;
+    while (node && node !== event.currentTarget) {
+      const style = window.getComputedStyle(node);
+      if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) {
+        const canScrollDown = event.deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+        const canScrollUp = event.deltaY < 0 && node.scrollTop > 1;
+        if (canScrollDown || canScrollUp) return;
+      }
+      node = node.parentElement;
+    }
+    const scroller = messageScroll.containerRef.current;
+    if (scroller) scroller.scrollTop += event.deltaY;
+  }, [messageScroll.containerRef]);
   const activePendingUserAnswer = activePendingUserInput
     ? pendingUserAnswers[activePendingUserInput.requestId] ?? ''
     : '';
@@ -2710,10 +2744,11 @@ export function Chat() {
           </div>
         </aside>
 
-        {/* 聊天主区 */}
-        <main className="surface relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden !rounded-[20px]">
+        {/* 聊天主区: 底层玻璃背景拆成独立 z-0 兄弟层, 避免祖先 backdrop-filter 屏蔽悬浮磁贴的毛玻璃模糊 */}
+        <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[20px] shadow-[var(--shadow-1)]">
+          <div aria-hidden className="surface pointer-events-none absolute inset-0 z-0 !rounded-[inherit] !shadow-none" />
           {visiblePagingError && (
-            <div role="alert" className="mx-3 mt-3 rounded-xl border border-[rgb(var(--rgb-red)/0.3)] bg-[rgb(var(--rgb-red)/0.1)] px-3 py-2 text-sm text-red">
+            <div role="alert" className="relative z-10 mx-3 mt-3 rounded-xl border border-[rgb(var(--rgb-red)/0.3)] bg-[rgb(var(--rgb-red)/0.1)] px-3 py-2 text-sm text-red">
               {visiblePagingError}
             </div>
           )}
@@ -2723,36 +2758,44 @@ export function Chat() {
             ref={messageScroll.containerRef}
             onScroll={handleMessageScroll}
             style={{ overflowAnchor: 'none' }}
-            className="scroll relative z-10 min-h-0 flex-1 overflow-y-auto custom-scrollbar"
+            className="scroll fade-edges fade-edges-lg relative z-10 min-h-0 flex-1 overflow-y-auto custom-scrollbar"
           >
-            <div ref={messageScroll.contentRef} className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-3 py-5 md:px-6 md:py-7">
-              {showWelcome ? (
-                <EmptyWelcome onPromptClick={handlePromptClick} />
-              ) : loadingHistory ? (
-                <div className="flex flex-1 items-center justify-center py-12 text-sm text-fg-3">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />正在加载对话历史…
-                </div>
-              ) : (
-                <ChatMessageList
-                  messages={active.messages}
-                  conversationId={active.id}
-                  hasOlder={active.hasOlder}
-                  onLoadOlder={handleLoadOlder}
-                  onRetry={handleRetry}
-                  onFork={handleFork}
-                  onSelectVariant={handleSelectVariant}
-                  onOpenSubagent={handleOpenSubagent}
-                />
-              )}
-            </div>
+              <div
+                ref={messageScroll.contentRef}
+                style={{ paddingBottom: dockOverlayHeight + 20 }}
+                className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-3 pt-5 md:px-6 md:pt-7"
+              >
+                {showWelcome ? (
+                  <EmptyWelcome onPromptClick={handlePromptClick} />
+                ) : loadingHistory ? (
+                  <div className="flex flex-1 items-center justify-center py-12 text-sm text-fg-3">
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />正在加载对话历史…
+                  </div>
+                ) : (
+                  <ChatMessageList
+                    messages={active.messages}
+                    conversationId={active.id}
+                    hasOlder={active.hasOlder}
+                    onLoadOlder={handleLoadOlder}
+                    onRetry={handleRetry}
+                    onFork={handleFork}
+                    onSelectVariant={handleSelectVariant}
+                    onOpenSubagent={handleOpenSubagent}
+                  />
+                )}
+              </div>
           </div>
 
-          {/* 输入区 */}
-          <div className="relative z-20 flex-none bg-gradient-to-t from-[var(--glass-bg-strong)] via-[var(--glass-bg-strong)] to-transparent px-3 pb-3 pt-2 md:px-6">
+          {/* 底部悬浮区: Dock 与输入框以半透明玻璃磁贴形式浮在完整消息流之上 */}
+          <div
+            ref={dockOverlayRef}
+            onWheel={handleDockOverlayWheel}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3 pb-2.5 pt-2 md:px-6"
+          >
             <div className="mx-auto w-full max-w-3xl">
-              {modelBusyVisible && <p className="mb-2 px-1 text-xs text-fg-2">正在确认会话模型…</p>}
+              {modelBusyVisible && <p className="pointer-events-auto mb-2 px-1 text-xs text-fg-2">正在确认会话模型…</p>}
               {modelProblem && (
-                <p role="alert" className="mb-2 px-1 text-xs text-red">
+                <p role="alert" className="pointer-events-auto mb-2 px-1 text-xs text-red">
                   {modelProblem.message}
                   {modelProblem.kind === 'temporary' && activeId && activeId !== '__draft__' && (
                     <button
@@ -2767,23 +2810,25 @@ export function Chat() {
               )}
               {optionsOpen && (
                 <div className="mb-2 flex justify-end">
-                  <OptionsPanel
-                    modelDisabled={generating || modelBusy}
-                    approval={approval}
-                    think={settings.think}
-                    model={settings.model}
-                    modelOptions={modelOptions}
-                    thinkingOptions={thinkingOptions}
-                    onToggleThink={handleThinkChange}
-                    onModelChange={handleModelChange}
-                    pluginSlotItems={chatBarItems}
-                    onInvokePluginAction={handleComposerPluginAction}
-                  />
+                  <div className="pointer-events-auto">
+                    <OptionsPanel
+                      modelDisabled={generating || modelBusy}
+                      approval={approval}
+                      think={settings.think}
+                      model={settings.model}
+                      modelOptions={modelOptions}
+                      thinkingOptions={thinkingOptions}
+                      onToggleThink={handleThinkChange}
+                      onModelChange={handleModelChange}
+                      pluginSlotItems={chatBarItems}
+                      onInvokePluginAction={handleComposerPluginAction}
+                    />
+                  </div>
                 </div>
               )}
 
               {pendingAttachments.length > 0 && (
-                <div className="mb-2 flex flex-wrap gap-2">
+                <div className="pointer-events-auto mb-2 flex flex-wrap gap-2">
                   {pendingAttachments.map((att, i) => (
                     <MediaAttachment key={att.url} attachment={att} conversationId={active?.id ?? ''}
                       onRemove={() => removeAttachment(i)} />
@@ -2791,58 +2836,62 @@ export function Chat() {
                 </div>
               )}
 
-              <ChatDock
-                pendingUserInput={activePendingUserInput}
-                pendingAnswer={activePendingUserAnswer}
-                pendingQueueLength={pendingUserInputs[activeId]?.length ?? 1}
-                submittingAnswer={answeringRequestId === activePendingUserInput?.requestId}
-                onAnswerChange={(answer) => {
-                  if (!activePendingUserInput) return;
-                  setPendingUserAnswers((prev) => ({
-                    ...prev,
-                    [activePendingUserInput.requestId]: answer,
-                  }));
-                }}
-                onSubmitAnswer={(answer) => void handleAnswerUserInput(answer)}
-                dockItems={chatDockItems}
-                sidebarItems={chatSidebarItems}
-                rightSidebarOpen={rightSidebarOpen}
-                activeSidebarPanel={activeSidebarPlugin}
-                elapsedLabel={elapsedLabel}
-                onOpenSidebar={handleOpenRightSidebarPlugin}
-                onInvokePluginAction={handleDockPluginAction}
-                subagents={subagentSummary.agents}
-                onOpenSubagent={handleOpenSubagent}
-                onPauseSubagent={handlePauseSubagent}
-              />
+              <div className="pointer-events-auto">
+                <ChatDock
+                  pendingUserInput={activePendingUserInput}
+                  pendingAnswer={activePendingUserAnswer}
+                  pendingQueueLength={pendingUserInputs[activeId]?.length ?? 1}
+                  submittingAnswer={answeringRequestId === activePendingUserInput?.requestId}
+                  onAnswerChange={(answer) => {
+                    if (!activePendingUserInput) return;
+                    setPendingUserAnswers((prev) => ({
+                      ...prev,
+                      [activePendingUserInput.requestId]: answer,
+                    }));
+                  }}
+                  onSubmitAnswer={(answer) => void handleAnswerUserInput(answer)}
+                  dockItems={chatDockItems}
+                  sidebarItems={chatSidebarItems}
+                  rightSidebarOpen={rightSidebarOpen}
+                  activeSidebarPanel={activeSidebarPlugin}
+                  elapsedLabel={elapsedLabel}
+                  onOpenSidebar={handleOpenRightSidebarPlugin}
+                  onInvokePluginAction={handleDockPluginAction}
+                  subagents={subagentSummary.agents}
+                  onOpenSubagent={handleOpenSubagent}
+                  onPauseSubagent={handlePauseSubagent}
+                />
+              </div>
 
-              <ChatComposer
-                ref={composerRef}
-                accept={composerAccept}
-                onFileSelect={handleFileSelect}
-                hasPendingUserInput={Boolean(activePendingUserInput)}
-                attachmentDisabled={attachmentDisabled}
-                attachmentTitle={attachmentTitle}
-                pendingAttachmentsCount={pendingAttachments.length}
-                think={settings.think}
-                thinkingOptions={thinkingOptions}
-                onThinkChange={handleThinkChange}
-                modelName={settings.model}
-                chatBarItems={chatBarItems}
-                onPluginAction={handleComposerPluginAction}
-                optionsOpen={optionsOpen}
-                onToggleOptions={handleToggleOptions}
-                generating={generating}
-                modelReady={modelReady}
-                steerable={generating && Boolean(activeTurnMeta)}
-                onSteer={handleSteer}
-                canUseWorktree={Boolean(active?.projectId)}
-                workspaceMode={workspaceMode}
-                onWorkspaceModeChange={setWorkspaceMode}
-                onSend={handleSend}
-                onStop={handleStopAction}
-              />
-              <p className="mt-2 text-center text-[11px] text-fg-4">
+              <div className="pointer-events-auto">
+                <ChatComposer
+                  ref={composerRef}
+                  accept={composerAccept}
+                  onFileSelect={handleFileSelect}
+                  hasPendingUserInput={Boolean(activePendingUserInput)}
+                  attachmentDisabled={attachmentDisabled}
+                  attachmentTitle={attachmentTitle}
+                  pendingAttachmentsCount={pendingAttachments.length}
+                  think={settings.think}
+                  thinkingOptions={thinkingOptions}
+                  onThinkChange={handleThinkChange}
+                  modelName={settings.model}
+                  chatBarItems={chatBarItems}
+                  onPluginAction={handleComposerPluginAction}
+                  optionsOpen={optionsOpen}
+                  onToggleOptions={handleToggleOptions}
+                  generating={generating}
+                  modelReady={modelReady}
+                  steerable={generating && Boolean(activeTurnMeta)}
+                  onSteer={handleSteer}
+                  canUseWorktree={Boolean(active?.projectId)}
+                  workspaceMode={workspaceMode}
+                  onWorkspaceModeChange={setWorkspaceMode}
+                  onSend={handleSend}
+                  onStop={handleStopAction}
+                />
+              </div>
+              <p className="mt-1.5 text-center text-[11px] text-fg-4">
                 内容由模型生成, 请注意甄别
               </p>
             </div>

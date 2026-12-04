@@ -280,7 +280,7 @@ export function DebugLogs() {
               className="w-full"
             />
           </div>
-          <div className="scroll min-h-0 flex-1 space-y-0.5 px-2 pb-3">
+          <div className="scroll fade-edges min-h-0 flex-1 space-y-0.5 px-2 pb-3 pt-1.5">
             {!loading && !visibleObjects.length && !allFailed && (
               <p className="px-3 py-8 text-center text-[13px] text-fg-3">没有匹配的对象</p>
             )}
@@ -621,14 +621,14 @@ function AvailableContexts({ settings, saving, save }: {
           <span className="block font-semibold">为已有上下文开启记录</span>
           <span className="block text-xs text-fg-3">从已保存的路由选择对象, 无需先产生日志</span>
         </span>
-        <ChevronDown className={cn('h-4 w-4 flex-none text-fg-3 transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('h-4 w-4 flex-none text-fg-3 transition-transform duration-300', open && 'rotate-180')} />
       </button>
-      {open && (
-        <div className="animate-rise space-y-3 border-t border-line px-5 py-4">
+      <Collapse open={open}>
+        <div className="space-y-3 border-t border-line px-5 py-4">
           <p className="text-sm text-fg-2">从已保存的路由选择对象, 无需先产生日志或恢复会话。</p>
           <Select className="w-48" value={platform} options={platforms.map((id) => ({ value: id, label: id }))} onChange={(event) => setPlatform(event.target.value)} />
           {error && <p role="status" className="text-sm text-warning">{error}</p>}
-          <div className="scroll grid max-h-60 gap-1.5 sm:grid-cols-2">
+          <div className="scroll fade-edges fade-edges-sm grid max-h-60 gap-1.5 py-1.5 sm:grid-cols-2">
             {items.map((item) => {
               const active = selected?.object_key === item.object_key && selected.context_id === item.context_id;
               return (
@@ -663,7 +663,7 @@ function AvailableContexts({ settings, saving, save }: {
             </div>
           )}
         </div>
-      )}
+      </Collapse>
     </Card>
   );
 }

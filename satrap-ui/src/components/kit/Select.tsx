@@ -232,7 +232,7 @@ export function Select({
           id={listId}
           role="listbox"
           aria-labelledby={id ?? triggerId}
-          className="select-list scroll"
+          className="select-list scroll fade-edges fade-edges-sm py-1"
           data-placement={below ? 'bottom' : 'top'}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { ToolCall } from '@/api/chat';
 import { CopyButton } from '@/components/ui/CopyButton';
+import { Collapse } from '@/components/kit/Collapse';
 import { Button } from '@/components/ui/Button';
 import { Logo } from '@/components/common/Logo';
 import { cn } from '@/utils/cn';
@@ -153,31 +154,40 @@ function formatTokenCountWithUnit(value: number | null | undefined): string {
 }
 
 function ContextStatsPanel({ stats }: { stats: NonNullable<ChatMessage['contextStats']> }) {
+  const [open, setOpen] = useState(false);
   const last = stats.last_request;
   const displayInput = last.api_input_tokens ?? last.effective_input_tokens;
   return (
-    <details className="w-full max-w-xl rounded-xl border border-line bg-glass px-3 py-2 text-xs">
-      <summary className="flex cursor-pointer select-none items-center gap-1.5 text-fg-3">
-        <Gauge className="h-3.5 w-3.5" />
+    <div className="w-full max-w-xl rounded-xl border border-line bg-glass px-3 py-2 text-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full cursor-pointer select-none items-center gap-1.5 text-left text-fg-3 transition-colors hover:text-fg-2"
+      >
+        <Gauge className="h-3.5 w-3.5 shrink-0" />
         <span className="num">上下文 {formatTokenCount(displayInput)} Token</span>
         <span>·</span>
         <span>{CONTEXT_STRATEGY_LABELS[last.strategy] ?? last.strategy}</span>
         {last.compressed && <span className="text-orange">· 已压缩</span>}
-      </summary>
-      <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-fg-2 sm:grid-cols-3">
-        <span>API 输入: {formatTokenCount(last.api_input_tokens)}</span>
-        <span>API 输出: {formatTokenCount(last.api_output_tokens)}</span>
-        <span>本轮总量: {formatTokenCount(stats.total_api_tokens)}</span>
-        <span>末次缓存命中: {formatTokenCountWithUnit(last.api_cached_tokens)}</span>
-        <span>本轮累计缓存命中: {formatTokenCountWithUnit(stats.total_api_cached_tokens)}</span>
-        <span>模型请求: {stats.request_count}</span>
-        <span>完整历史: {last.original_turns} 轮</span>
-        <span>实际发送: {last.prepared_turns} 轮</span>
-        <span>发送前计数: {TOKEN_SOURCE_LABELS[last.preflight_token_source] ?? last.preflight_token_source}</span>
-        <span>发送前估算: {formatTokenCount(last.effective_input_tokens)}</span>
-        <span>历史预算: {formatTokenCount(last.history_budget)}</span>
-      </div>
-    </details>
+        <ChevronDown className={cn('ml-auto h-3.5 w-3.5 shrink-0 text-fg-4 transition-transform duration-300', open && 'rotate-180')} />
+      </button>
+      <Collapse open={open}>
+        <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-fg-2 sm:grid-cols-3">
+          <span>API 输入: {formatTokenCount(last.api_input_tokens)}</span>
+          <span>API 输出: {formatTokenCount(last.api_output_tokens)}</span>
+          <span>本轮总量: {formatTokenCount(stats.total_api_tokens)}</span>
+          <span>末次缓存命中: {formatTokenCountWithUnit(last.api_cached_tokens)}</span>
+          <span>本轮累计缓存命中: {formatTokenCountWithUnit(stats.total_api_cached_tokens)}</span>
+          <span>模型请求: {stats.request_count}</span>
+          <span>完整历史: {last.original_turns} 轮</span>
+          <span>实际发送: {last.prepared_turns} 轮</span>
+          <span>发送前计数: {TOKEN_SOURCE_LABELS[last.preflight_token_source] ?? last.preflight_token_source}</span>
+          <span>发送前估算: {formatTokenCount(last.effective_input_tokens)}</span>
+          <span>历史预算: {formatTokenCount(last.history_budget)}</span>
+        </div>
+      </Collapse>
+    </div>
   );
 }
 

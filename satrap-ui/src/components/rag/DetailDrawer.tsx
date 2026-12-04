@@ -11,6 +11,7 @@ import { ragApi, ragErrorMessage, type RagContext, type UploadCapabilities } fro
 import { ragJobsApi, type RagChunk } from '@/api/contracts';
 import { Badge, StatusDot } from '@/components/kit/Badge';
 import { Button, IconButton } from '@/components/kit/Button';
+import { Collapse } from '@/components/kit/Collapse';
 import { Drawer } from './Drawer';
 import { EmptyState } from '@/components/kit/Feedback';
 import { Field, Input, Textarea } from '@/components/kit/Field';
@@ -106,7 +107,7 @@ function DocumentsPane({ kb, docs, docsLoading, docsError, onDeleteDocument, onI
         </div>
       </div>
 
-      <div className="scroll min-h-0 flex-1 px-5 py-3">
+      <div className="scroll fade-edges min-h-0 flex-1 px-5 py-3">
         {docsError && (
           <p role="alert" className="mb-3 flex items-start gap-2 rounded-xl border border-[rgb(var(--rgb-red)/0.26)] bg-[rgb(var(--rgb-red)/0.08)] px-3 py-2 text-[12px] leading-5 text-red">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 flex-none" />读取文档目录失败：{docsError}
@@ -165,8 +166,8 @@ function DocumentsPane({ kb, docs, docsLoading, docsError, onDeleteDocument, onI
                       <Trash2 className="h-3.5 w-3.5" />
                     </IconButton>
                   </div>
-                  {open && (
-                    <div className="animate-fade space-y-2 border-t border-line px-3 py-2.5 pl-[54px]">
+                  <Collapse open={open}>
+                    <div className="space-y-2 border-t border-line px-3 py-2.5 pl-[54px]">
                       {doc.status === 'failed' && doc.error ? (
                         <p className="flex items-start gap-1.5 text-[12px] leading-5 text-red"><AlertCircle className="mt-0.5 h-3.5 w-3.5 flex-none" />{doc.error}</p>
                       ) : doc.status === 'pending' ? (
@@ -196,7 +197,7 @@ function DocumentsPane({ kb, docs, docsLoading, docsError, onDeleteDocument, onI
                         </div>
                       )}
                     </div>
-                  )}
+                  </Collapse>
                 </li>
               );
             })}
@@ -323,7 +324,7 @@ function RetrievalPane({ kb, docs, context, modelOptions, onSearch }: {
         )}
       </div>
 
-      <div className="scroll min-h-0 flex-1 px-5 py-3">
+      <div className="scroll fade-edges min-h-0 flex-1 px-5 py-3">
         {loading ? (
           <div className="space-y-2.5">
             {[0, 1, 2].map((item) => (

@@ -58,6 +58,50 @@
 .animate-rise { animation: rise-in var(--dur-4) var(--ease-out) backwards; }
 .animate-pop { animation: pop-in var(--dur-2) var(--ease-out) both; }
 .animate-spin-slow { animation: spin 1.1s linear infinite; }
+.animate-fade-out { animation: fade-out 180ms var(--ease-standard) forwards; }
+.animate-slide-in-right { animation: slide-in-right 260ms var(--ease-out) both; }
+.animate-slide-in-left { animation: slide-in-left 260ms var(--ease-out) both; }
+.animate-tab-in { animation: tab-in 200ms var(--ease-out) both; }
+
+/* 通用双向平滑折叠容器: visibility 延迟到收起结束隐藏焦点, 展开立即显示 */
+.collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 280ms var(--ease-out),
+    opacity 220ms var(--ease-standard),
+    visibility 280ms;
+}
+.collapse-grid[data-open='1'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+.collapse-grid > .collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+@supports (interpolate-size: allow-keywords) {
+  details { interpolate-size: allow-keywords; }
+  details::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      block-size var(--dur-3) var(--ease-out),
+      opacity var(--dur-2) var(--ease-standard),
+      content-visibility var(--dur-3) allow-discrete;
+  }
+  details[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+}
 
 .skeleton {
   border-radius: 8px;
@@ -110,6 +154,7 @@
   }
   .fluid-blob { animation: none !important; }
   .tile:hover { transform: none; }
+  details::details-content { transition-duration: 1ms !important; }
 }
 [data-motion='reduced'] *, [data-motion='reduced'] *::before, [data-motion='reduced'] *::after {
   animation-duration: 1ms !important;
@@ -118,12 +163,40 @@
 }
 [data-motion='reduced'] .fluid-blob { animation: none !important; }
 [data-motion='reduced'] .tile:hover { transform: none; }
+[data-motion='reduced'] details::details-content { transition-duration: 1ms !important; }
 
 /* ===== 移植自预览的补充动效 ===== */
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 
 @keyframes drawer-in {
   from { opacity: 0; transform: translateX(48px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
+
+@keyframes dialog-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(10px) scale(0.97); }
+}
+
+@keyframes drawer-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(36px); }
+}
+
+@keyframes slide-in-right {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes slide-in-left {
+  from { opacity: 0; transform: translateX(-14px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes tab-in {
+  from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
 
