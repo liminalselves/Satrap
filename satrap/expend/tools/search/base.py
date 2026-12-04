@@ -23,6 +23,7 @@ from .snapshots import SNAPSHOTS
 
 from satrap.core.log import logger
 from satrap.core.type.search import SearchResult
+from satrap.core.utils.TCBuilder import ToolFailureText
 
 
 def _failure(url: str, error: Exception) -> str:
@@ -57,7 +58,7 @@ def _failure(url: str, error: Exception) -> str:
         result["status_code"] = failure.status
     if failure.retry_after is not None:
         result["retry_after"] = math.ceil(failure.retry_after)
-    return json.dumps(result, ensure_ascii=False)
+    return ToolFailureText(json.dumps(result, ensure_ascii=False), result)
 
 
 class _WebCore(_ToolBase):

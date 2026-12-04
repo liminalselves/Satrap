@@ -154,12 +154,12 @@ class _ListDirToolCore(_FileProtectionMixin, _ToolBase):
             root = _tool_root(self)
             base = _resolve_path(path, root, full_access=_full_access(self)) if path else root
         except ValueError as e:
-            return f"错误: {e}"
+            return ToolFailureText(f"错误: {e}", {"error_type": "invalid_path"})
         reason = self._protection_reason(base, root)
         if reason is not None:
-            return f"拒绝读取: {reason}"
+            return ToolFailureText(f"拒绝读取: {reason}", {"error_type": "permission_denied"})
         if not base.is_dir():
-            return f"错误: 目录不存在: {base}"
+            return ToolFailureText(f"错误: 目录不存在: {base}", {"error_type": "not_found"})
         entries = sorted(base.iterdir())
         lines = [f"{base}/:"]
         for entry in entries[:200]:

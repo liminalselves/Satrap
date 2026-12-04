@@ -286,6 +286,8 @@ class LLMCallResponse:
     """失败响应的脱敏资料, 工作流不得将其提交为正常回答"""
     protocol_payload: Optional["ModelProtocolPayload"] = None
     """本次输出的可重放协议资料, 与展示用思考文本分离"""
+    tool_protocol_leak: bool = False
+    """正文中出现过已隔离的工具协议帧"""
 
     def __iter__(self) -> Iterator[Any]:
         """

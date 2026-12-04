@@ -21,6 +21,8 @@ class ModelStep:
     key: str
     messages: list[dict[str, Any]]
     final: bool = False
+    repair_final: bool = False
+    """最终回复包含工具协议时允许的一次无工具收尾"""
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,10 @@ def agent_flow(
             messages.extend({"role": "user", "content": text} for text in take_followups())
         final = iteration == limit
         response = yield ModelStep(f"model:{iteration}", messages, final)
+        if final and response.get("tool_protocol_leak"):
+            response = yield ModelStep(f"model:{iteration + 1}", messages, final=True, repair_final=True)
+        if response.get("tool_protocol_leak") and (final or not response.get("tool_calls")):
+            raise ModelProtocolError("模型在正文中返回了工具协议, 无法生成有效回答")
         if response.get("type") == "tools_call" and response.get("finish_reason") == "length":
             raise ModelProtocolError(
                 "模型输出达到 max_tokens, 工具调用可能不完整, 未执行; 请增大输出预算或缩短单次工具参数"

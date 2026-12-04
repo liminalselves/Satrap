@@ -20,6 +20,7 @@ from satrap.core.type.model import RequestContextBlock
 from satrap.core.utils.context.request import freeze_request_blocks, serialize_request_blocks, restore_request_blocks, compose_agent_system_suffix
 from satrap.core.utils.context import PreparedModelContext
 from satrap.core.type.model import LLMCallResponse, LLMErrorInfo, TokenUsage
+from satrap.core.log import logger
 
 from satrap.core.utils.media import user_media_content, freeze_tool_result, project_messages
 from .errors import ModelCallError
@@ -27,6 +28,7 @@ from satrap.core.call_context import bind_tool_workflow
 from .store import RunStore, RunConflictError, RunNeedsAttention, fingerprint
 from .flow import ModelStep, agent_flow
 from .inbox import TurnInputStore, capture_job_result_collection, lease_for_run
+from .tool_protocol import ToolProtocolFilter, filter_model_response
 
 if TYPE_CHECKING:
     from ..async_workflow import AsyncModelWorkflowFramework
@@ -85,6 +87,8 @@ class InvokeModel:
     stream: bool
     callback: bool
     initial_response: LLMCallResponse | None = None
+    final: bool = False
+    """收尾正文通过完整性检查后再发送, 允许丢弃失败的尝试"""
 
 
 @dataclass
@@ -346,6 +350,11 @@ def execute(
                     step.messages.extend(item.model_message() for item in inputs)
                 if saved is not None and saved["status"] == "completed":
                     value = saved["result"]
+                    if isinstance(step, ModelStep) and not value.get("tool_protocol_leak"):
+                        scanner = ToolProtocolFilter()
+                        content = scanner.feed(value.get("content") or "", final=True)
+                        if scanner.leaked:
+                            value = {**value, "content": content, "tool_protocol_leak": True}
                 elif isinstance(step, ModelStep):
                     seeded = initial_response if step.key == "model:0" else None
                     if saved is None and seeded is None:
@@ -354,6 +363,8 @@ def execute(
                         system_suffix = compose_agent_system_suffix(
                             catalog, final=step.final, default_agent_prompt_enabled=wf.default_agent_prompt_enabled,
                         )
+                        if step.repair_final:
+                            system_suffix += "\n上一条收尾输出包含工具协议。只用自然语言汇报已有结果和剩余事项。"
                         prepared = yield Prepare(step, tools, payload["img_urls"], frozen_blocks, system_suffix)
                         request = {"messages": prepared.messages, "tools": tools,
                                    "thinking": payload["thinking"], "img_urls": payload["img_urls"],
@@ -367,11 +378,13 @@ def execute(
                         request, _ = store.model_request(run_id, step.key)
                     if on_model_request is not None:
                         on_model_request()
-                    response = yield InvokeModel(request, payload["stream"], callback, seeded)
+                    response = yield InvokeModel(request, payload["stream"], callback, seeded, final=step.final)
                     if not isinstance(response, LLMCallResponse):
                         raise ModelCallError("模型调用失败")
                     if response.error_info is not None:
                         raise ModelCallError(response.error_info)
+                    if response.tool_protocol_leak:
+                        logger.warning(f"[Agent 执行] 已隔离正文中的工具协议, context_id={wf.ctx.conversation_id}, step={step.key}")
                     value = asdict(response)
                     if store is not None and run_id is not None:
                         store.finish_step(run_id, step.key, value)
@@ -477,30 +490,33 @@ async def _run_async_scoped(
             elif isinstance(action, InvokeModel):
                 value = None
                 request = {**action.request, "messages": await asyncio.to_thread(project_messages, action.request.get("messages", []), True, wf.llm)}
-                if action.initial_response is not None:
-                    value = action.initial_response
-                    if action.callback:
-                        if wf.return_thinking and value.thinking:
-                            await (wf.thinking_callback or wf._content_callback)(value.thinking)
-                        await wf._content_callback(value.content)
-                elif action.stream:
+                if action.stream and action.initial_response is None:
+                    scanner = ToolProtocolFilter()
                     async for event in wf.llm.stream_call(request["messages"], **_request_kwargs(request)):
                         if event.kind == "error":
                             raise ModelCallError(event.error_info or LLMErrorInfo("model_call_failed", "模型调用失败"))
                         if event.kind == "done":
                             value = event.response
-                        elif action.callback and event.kind == "content_delta":
-                            await wf._content_callback(event.delta)
+                        elif event.kind == "content_delta":
+                            delta = scanner.feed(event.delta)
+                            if action.callback and not action.final and delta:
+                                await wf._content_callback(delta)
                         elif action.callback and event.kind == "thinking_delta" and wf.return_thinking:
                             await (wf.thinking_callback or wf._content_callback)(event.delta)
+                    value, delta = _finish_stream_text(action, value, scanner)
+                    if action.callback and delta:
+                        await wf._content_callback(delta)
                 else:
-                    value = await wf.llm.call(request["messages"], **_request_kwargs(request))
+                    value = action.initial_response or await wf.llm.call(request["messages"], **_request_kwargs(request))
                     if isinstance(value, LLMCallResponse) and value.error_info is not None:
                         raise ModelCallError(value.error_info)
-                    if action.callback and isinstance(value, LLMCallResponse):
-                        if wf.return_thinking and value.thinking:
-                            await (wf.thinking_callback or wf._content_callback)(value.thinking)
-                        await wf._content_callback(value.content)
+                    if isinstance(value, LLMCallResponse):
+                        value = filter_model_response(value)
+                        if action.callback:
+                            if wf.return_thinking and value.thinking:
+                                await (wf.thinking_callback or wf._content_callback)(value.thinking)
+                            if not action.final or not (value.tool_protocol_leak or value.tool_calls):
+                                await wf._content_callback(value.content)
             else:
                 raise RuntimeError("未知执行指令")
             async with storage:
@@ -562,30 +578,33 @@ def _run_sync_scoped(
             elif isinstance(action, InvokeModel):
                 value = None
                 request = {**action.request, "messages": project_messages(action.request.get("messages", []), True, wf.llm)}
-                if action.initial_response is not None:
-                    value = action.initial_response
-                    if action.callback:
-                        if wf.return_thinking and value.thinking:
-                            (wf.thinking_callback or wf._content_callback)(value.thinking)
-                        wf._content_callback(value.content)
-                elif action.stream:
+                if action.stream and action.initial_response is None:
+                    scanner = ToolProtocolFilter()
                     for event in wf.llm.stream_call(request["messages"], **_request_kwargs(request)):
                         if event.kind == "error":
                             raise ModelCallError(event.error_info or LLMErrorInfo("model_call_failed", "模型调用失败"))
                         if event.kind == "done":
                             value = event.response
-                        elif action.callback and event.kind == "content_delta":
-                            wf._content_callback(event.delta)
+                        elif event.kind == "content_delta":
+                            delta = scanner.feed(event.delta)
+                            if action.callback and not action.final and delta:
+                                wf._content_callback(delta)
                         elif action.callback and event.kind == "thinking_delta" and wf.return_thinking:
                             (wf.thinking_callback or wf._content_callback)(event.delta)
+                    value, delta = _finish_stream_text(action, value, scanner)
+                    if action.callback and delta:
+                        wf._content_callback(delta)
                 else:
-                    value = wf.llm.call(request["messages"], **_request_kwargs(request))
+                    value = action.initial_response or wf.llm.call(request["messages"], **_request_kwargs(request))
                     if isinstance(value, LLMCallResponse) and value.error_info is not None:
                         raise ModelCallError(value.error_info)
-                    if action.callback and isinstance(value, LLMCallResponse):
-                        if wf.return_thinking and value.thinking:
-                            (wf.thinking_callback or wf._content_callback)(value.thinking)
-                        wf._content_callback(value.content)
+                    if isinstance(value, LLMCallResponse):
+                        value = filter_model_response(value)
+                        if action.callback:
+                            if wf.return_thinking and value.thinking:
+                                (wf.thinking_callback or wf._content_callback)(value.thinking)
+                            if not action.final or not (value.tool_protocol_leak or value.tool_calls):
+                                wf._content_callback(value.content)
             else:
                 raise RuntimeError("未知执行指令")
             action = driver.send(value)
@@ -597,6 +616,27 @@ def _run_sync_scoped(
         finally:
             driver.close()
         raise
+
+
+def _finish_stream_text(action: InvokeModel, value: object, scanner: ToolProtocolFilter) -> tuple[object, str]:
+    """
+    同步和异步驱动共用流式收尾, 最终正文检查通过后才发布
+
+    参数:
+    - action: 当前模型执行指令, 指定是否为收尾请求
+    - value: 流结束事件返回的完整响应
+    - scanner: 本次增量正文的过滤状态
+
+    返回:
+    - 可持久化的模型响应和本次可安全发送的剩余正文
+    """
+    tail = scanner.feed("", final=True)
+    if not isinstance(value, LLMCallResponse):
+        return value, ""
+    value = filter_model_response(value, partial_leak=scanner.leaked)
+    if action.final:
+        return value, "" if value.tool_protocol_leak or value.tool_calls or value.error_info else value.content
+    return value, tail
 
 
 async def run_async(wf: AsyncModelWorkflowFramework, *, storage_lock: asyncio.Lock | None = None,
