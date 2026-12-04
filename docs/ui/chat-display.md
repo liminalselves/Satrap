@@ -65,8 +65,17 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 | GET/POST | `/history/storage` | 会话存储大小统计 (缓存快照, POST 强制刷新) |
 | GET | `/turns?conversation=xxx` | 对话轮次 (含工具调用明细) |
 | POST | `/turns/variant` | 切换最后一轮的回复版本 `{conversation, variant_index}` |
-| POST | `/send` | 发送 `{conversation, text, think?, attachments?}`, 立即返回, WS 推流; `think` 缺省时用会话默认; 预加载会话首次发送时接受 `model/temperature/system_prompt/project_id` 作为 `preload_settings` 校验并应用最新设置 |
+| POST | `/send` | 发送 `{conversation, text, think?, attachments?, workspace_mode?, base_ref?}`, 立即返回, WS 推流; 项目会话可传 `workspace_mode="worktree"` 为该轮创建独立 Git 工作树; 预加载会话首次发送时接受 `preload_settings` |
 | POST | `/steer` | 向正在执行的轮次追加文本 `{conversation, expected_turn_id, expected_variant_index, client_message_id, text}`, 返回受理状态。目标结束或版本不匹配时返回 `409` |
+| POST | `/worktree` | 查看或回收本会话受管工作树 `{conversation, worktree_id, operation: "diff"\|"release"}` |
+| GET | `/worktrees?conversation=xxx` | 列举当前绑定 Git 项目的会话下所有受管工作树及其脏状态与引用情况 |
+| GET | `/subagents?conversation=xxx` | 只读列举当前会话的持久子代理摘要 (含状态、步数、当前工具、工作树) 与最近后台 Shell 作业 |
+| GET | `/subagents/{agent_id}?conversation=xxx` | 只读读取单个持久子代理的轮次历史、检查点步骤与 `chat_history` 上下文明细 |
+| POST | `/subagents/pause` | 用户从前端安全暂停指定子代理 `{conversation, agent_id}`: 保留 `interrupted` 检查点以便恢复, 并强制唤醒主智能体明确通报状态与用户停止事实 |
+| GET | `/workspace/changes?conversation=xxx` | 只读查询 Git 工作区相对 `HEAD` 变更 (`scope=workspace`, 可传 `path` 取单文件 diff) 或按任务文件变更与可撤销状态 (`scope=task`) |
+| POST | `/workspace/undo` | 由用户触发指定任务的文件安全撤销 `{conversation, task_id, operation: "preview"\|"apply", preview_id?}` |
+| GET | `/runs?conversation=xxx` | 列出当前会话的可恢复执行记录 |
+| POST | `/runs/action` | 管理中断或待确认任务 `{conversation, run_id, action, step_id?, agent_id?}` (如 `authorize_retry` / `resume`) |
 | POST | `/ask-user/answer` | 回填 ask_user 工具等待的用户回答 `{conversation, answer}` |
 | POST | `/upload` | 文件上传 `{conversation, file_name, file_data(base64)}`, 10MB 上限 |
 | POST | `/retry` | 重试最后一轮 `{conversation, think?}` (删除记录后按原输入重发; `think` 缺省用会话默认) |
@@ -104,7 +113,7 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 | `turn_start` | 新轮次开始 `{user_input, attachments}`。由任务完成唤起时含 `turn_source: "background"` |
 | `turn_input_update` | 补充输入状态 `{input_id, turn_id, variant_index, kind, text, status}`。状态为 `queued`、`applied` 或 `discarded` |
 | `background_job_update` | 后台 Shell 终态 `{job_id, kind, status}` |
-| `subagent_job_update` | 后台探索整批终态 `{job_id, status}` |
+| `subagent_job_update` | 后台探索整批终态或用户安全暂停 `{job_id, status, paused_by_user?}` |
 | `thinking_delta` | 思考增量 `{delta}` |
 | `content_delta` | 回答增量 `{delta}` |
 | `tool_start` | 工具调用开始 `{name, arguments, call_id}` |
@@ -181,7 +190,7 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 | 插件 | 插件清单与启停, 能力清单弹窗 (`PluginCapabilitiesModal`, 双层启停), 配置弹窗 (`PluginConfigModal`, 按 schema 渲染表单, 可跳转 `SessionPluginSettingsModal` 配置当前会话参数) |
 | 数据管理 | RAG 知识库 (`RagManager`)、长期记忆 (`MemoryPanel`)、会话历史 (`ChatHistoryManager`) 三个入口, 均叠层打开不关闭设置弹窗 |
 
-其他要点: `ChatHistoryManager` 分**历史 / 回收站**两栏, 支持搜索过滤、批量回收、恢复与永久删除, Chat 服务停止时自动回落控制服务冷管理; 记忆面板按 `session:<conversation_id>` 作用域读写, 添加表单的作用域固定为"当前会话"。服务地址由 `src/utils/constants.ts` 的 `CHAT_API_URL` 控制 (默认 `http://127.0.0.1:19872`, 可用环境变量 `VITE_CHAT_API_URL` 覆盖)。开发时经 Vite 代理转发, 见前端迁移指南 `docs/archive/frontend-migration.md` (本地留档, 不入库) 与 `satrap-ui/DEVELOPMENT.md`。
+其他要点: `ChatHistoryManager` 分**历史 / 回收站**两栏, 支持搜索过滤、批量回收、恢复与永久删除, Chat 服务停止时自动回落控制服务冷管理; 记忆面板按 `session:<conversation_id>` 作用域读写, 添加表单的作用域固定为"当前会话"。右侧可伸缩「工作区」侧栏 (`ChatRightSidebar`) 同时承载宿主内置面板 (**子代理与后台任务**、**文件变更与审查**) 与插件声明的 `chat-sidebar` 面板; 输入区上方 `ChatDock` 在空闲/告警时展示待确认与运行中子代理快捷入口, 生成期间输入框支持 `steer` 补充指令发送, 项目绑定会话支持切换「项目工作区 / 独立 Worktree」。服务地址由 `src/utils/constants.ts` 的 `CHAT_API_URL` 控制 (默认 `http://127.0.0.1:19872`, 可用环境变量 `VITE_CHAT_API_URL` 覆盖)。开发时经 Vite 代理转发, 见前端迁移指南 `docs/archive/frontend-migration.md` (本地留档, 不入库) 与 `satrap-ui/DEVELOPMENT.md`。
 
 ## 会话内置提示开关
 

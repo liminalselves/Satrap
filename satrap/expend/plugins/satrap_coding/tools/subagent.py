@@ -91,6 +91,8 @@ class _ExploreResult(TypedDict):
     """持久子会话显式选择的模型配置名称"""
     model: NotRequired[str]
     """建立子会话时实际使用的上游模型标识"""
+    paused_by_user: NotRequired[bool]
+    """是否由用户在前端触发了可恢复暂停"""
 
 
 class _SubAgentToolCore(_ToolBase):
@@ -316,6 +318,8 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         self.context_id = f"coding_sub_{uuid.uuid4().hex[:8]}"
         self.persistence: tuple[SubagentStore, dict[str, Any]] | None = None
         """持久化子会话及其当前预留执行, 独立内存实例为空"""
+        self._pause_requested: bool = False
+        """是否由用户触发了可恢复暂停"""
 
     def bind_persistence(self, store: SubagentStore, anchor: dict[str, Any]) -> None:
         """绑定子会话目录中已校验的执行记录"""
@@ -488,7 +492,10 @@ class _AsyncCodingSubAgent(_SubAgentCore[AsyncLLM, AsyncToolsManager]):
             raise
         except asyncio.CancelledError:
             async with store.async_lock:
-                store.finish(row, "cancelled")
+                if self._pause_requested:
+                    store.pause(row)
+                else:
+                    store.finish(row, "cancelled")
             raise
         except Exception as error:
             async with store.async_lock:

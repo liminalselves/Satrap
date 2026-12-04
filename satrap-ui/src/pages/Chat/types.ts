@@ -4,6 +4,7 @@ import type {
   OutputFile,
   ResponseMetadata,
   ToolCall,
+  TurnInputItem,
 } from '@/api/chat';
 import type { Conversation as ConversationState } from './conversations';
 import type { LocalMessageSegment } from './streaming';
@@ -40,8 +41,12 @@ export interface ChatMessage {
   attachments?: Attachment[];
   // 流式输出中标记
   streaming?: boolean;
-  // 对应后端 turn_index (用于 fork)
+  // 对应后端 turn.id 与 turn_index (steer 与 fork 使用)
+  turnId?: number;
   turnIndex?: number;
+  turnSource?: 'user' | 'background';
+  worktreeId?: string | null;
+  turnInputs?: TurnInputItem[];
   // 同一用户输入对应的多个助手回复
   variants?: LocalResponseVariant[];
   // 当前激活的回复版本

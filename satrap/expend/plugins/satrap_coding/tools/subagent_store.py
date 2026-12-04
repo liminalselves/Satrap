@@ -313,6 +313,253 @@ class SubagentStore:
                     AND step_key IS NULL AND kind='subagent_steer'""",
                     (self.runs_scope(row["id"]), self.turn_id(row["run_id"])))
 
+    def pause(self, row: dict[str, Any]) -> None:
+        """
+        将当前轮次标记为用户暂停的可恢复 interrupted 状态, 保留已完成步骤与检查点
+
+        参数:
+        - row: 需要暂停的持久子会话记录
+        """
+        now = time()
+        with self.parent.connect() as db:
+            db.execute("""UPDATE coding_subagents SET state='interrupted',updated_at=?
+                WHERE scope=? AND id=? AND run_id=? AND state NOT IN ('completed','cancelled','timed_out')""",
+                (now, self.parent.scope, row["id"], row["run_id"]))
+            db.execute("""UPDATE agent_runs SET status='interrupted',updated_at=?
+                WHERE scope=? AND id=? AND status IN ('running','cancelled')""",
+                (now, self.runs_scope(row["id"]), row["run_id"]))
+
+    @staticmethod
+    def _truncate_text(raw: Any, limit: int) -> tuple[str, bool]:
+        """截断超长调试展示文本并返回是否发生截断"""
+        text = raw if isinstance(raw, str) else ""
+        if len(text) <= limit:
+            return text, False
+        return text[:limit] + "…", True
+
+    @staticmethod
+    def _parse_json_safe(raw: Any) -> Any:
+        """安全反序列化历史或步骤载荷, 格式无效时返回 None"""
+        if not isinstance(raw, str) or not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    def _enrich_summary(self, db: Connection, row: dict[str, Any]) -> dict[str, Any]:
+        """为前端列表页补充步数, 当前执行工具, 批次归属与更新时间"""
+        base = self.describe(row)
+        options = self._parse_json_safe(row["options"])
+        opt_map = options if isinstance(options, dict) else {}
+        run_id = str(base["run_id"])
+        step_rows = db.execute(
+            "SELECT step_key, kind, status, input FROM agent_steps WHERE run_id=? ORDER BY rowid ASC",
+            (run_id,),
+        ).fetchall()
+        current_tool = ""
+        for srow in reversed(step_rows):
+            if srow["kind"] == "tool":
+                parsed_input = self._parse_json_safe(srow["input"])
+                if isinstance(parsed_input, dict):
+                    name = str(parsed_input.get("name") or "")
+                    if name:
+                        current_tool = name
+                        break
+        return {
+            **base,
+            "dispatch": row["dispatch"],
+            "position": row["position"],
+            "background": bool(opt_map.get("background", False)),
+            "updated_at": row["updated_at"],
+            "step_count": len(step_rows),
+            "current_tool": current_tool,
+        }
+
+    def list_with_meta(self, owner: BackgroundOwner, limit: int, cursor: str) -> dict[str, Any]:
+        """
+        分页返回含实时步数与当前工具名的子代理摘要 (供 Chat 前端侧栏展示)
+
+        参数:
+        - owner: 请求列表的可信调用者身份
+        - limit: 本页数量上限
+        - cursor: 上一页末尾 agent_id 游标
+        """
+        with self.parent.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM coding_subagents
+                WHERE scope=? AND owner=? AND (?='' OR updated_at<? OR (updated_at=? AND id<?))
+                ORDER BY updated_at DESC, id DESC LIMIT ?""",
+                (self.parent.scope, encode(owner), cursor, *self._cursor_bounds(db, cursor), limit + 1),
+            ).fetchall()
+            agents = [self._enrich_summary(db, dict(row)) for row in rows[:limit]]
+        return {
+            "ok": True,
+            "agents": agents,
+            "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None,
+        }
+
+    def _cursor_bounds(self, db: Connection, cursor: str) -> tuple[float, float, str]:
+        """解析游标对应的 (updated_at, updated_at, id) 边界"""
+        if not cursor:
+            return 0.0, 0.0, ""
+        row = db.execute(
+            "SELECT updated_at, id FROM coding_subagents WHERE scope=? AND id=?",
+            (self.parent.scope, cursor),
+        ).fetchone()
+        if row is None:
+            return 0.0, 0.0, ""
+        return float(row["updated_at"]), float(row["updated_at"]), str(row["id"])
+
+    def detail(self, agent_id: str, *, owner: BackgroundOwner, run_id: str = "") -> dict[str, Any]:
+        """
+        读取单个持久子代理的完整运行记录, 检查点步骤, 补充指令与对话上下文
+
+        参数:
+        - agent_id: 持久子会话标识
+        - owner: 请求方的可信调用者身份
+        - run_id: 可选指定轮次, 留空则读取当前最新轮次
+
+        返回:
+        - 包含 agent, runs, steps, messages, turn_inputs 的完整只读视图
+        """
+        row = self.get(agent_id, owner=owner)
+        agent_summary = self.describe(row, run_id)
+        selected_run_id = str(agent_summary["run_id"])
+        sub_scope = self.runs_scope(agent_id)
+        options = self._parse_json_safe(row["options"])
+        opt_map = options if isinstance(options, dict) else {}
+
+        with self.parent.connect() as db:
+            agent_summary = self._enrich_summary(db, row) if not run_id else {
+                **agent_summary,
+                "dispatch": row["dispatch"],
+                "position": row["position"],
+                "background": bool(opt_map.get("background", False)),
+                "updated_at": row["updated_at"],
+            }
+            run_rows = db.execute(
+                """SELECT id, status, result, error, created_at, updated_at
+                FROM agent_runs WHERE scope=? ORDER BY created_at DESC, rowid DESC""",
+                (sub_scope,),
+            ).fetchall()
+            runs = []
+            for r in run_rows:
+                r_err, _ = self._truncate_text(r["error"], 400)
+                runs.append({
+                    "run_id": r["id"],
+                    "status": r["status"],
+                    "has_result": bool(r["result"]),
+                    "error": r_err,
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                })
+
+            step_rows = db.execute(
+                """SELECT step_key, kind, status, input, result, recovery_policy
+                FROM agent_steps WHERE run_id=? ORDER BY rowid ASC""",
+                (selected_run_id,),
+            ).fetchall()
+            steps = []
+            for s in step_rows:
+                in_obj = self._parse_json_safe(s["input"])
+                res_obj = self._parse_json_safe(s["result"])
+                tool_name = str(in_obj.get("name") or "") if isinstance(in_obj, dict) and s["kind"] == "tool" else ""
+                args_preview = ""
+                if isinstance(in_obj, dict) and "arguments" in in_obj:
+                    args_preview, _ = self._truncate_text(
+                        json.dumps(in_obj["arguments"], ensure_ascii=False), 500
+                    )
+                res_raw = ""
+                if isinstance(res_obj, dict):
+                    val = res_obj.get("output") if "output" in res_obj else res_obj.get("content", s["result"])
+                    res_raw = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                elif isinstance(s["result"], str):
+                    res_raw = s["result"]
+                res_preview, res_truncated = self._truncate_text(res_raw, 1200)
+                steps.append({
+                    "step_key": s["step_key"],
+                    "kind": s["kind"],
+                    "status": s["status"],
+                    "recovery_policy": s["recovery_policy"],
+                    "tool_name": tool_name,
+                    "arguments_preview": args_preview,
+                    "result_preview": res_preview,
+                    "result_truncated": res_truncated,
+                })
+
+            history_rows = db.execute(
+                """SELECT id, role, content, reasoning_content, tool_call_id, tool_calls
+                FROM chat_history WHERE conversation_id=? ORDER BY id ASC""",
+                (sub_scope,),
+            ).fetchall()
+            messages = []
+            for h in history_rows:
+                content, content_trunc = self._truncate_text(h["content"], 8000)
+                reasoning, reasoning_trunc = self._truncate_text(h["reasoning_content"], 4000)
+                parsed_tc = self._parse_json_safe(h["tool_calls"])
+                normalized_tc: list[dict[str, str]] = []
+                if isinstance(parsed_tc, list):
+                    for tc in parsed_tc:
+                        if not isinstance(tc, dict):
+                            continue
+                        raw_fn = tc.get("function")
+                        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
+                        tc_name = str(fn.get("name") or tc.get("name") or "")
+                        tc_args_raw = fn.get("arguments") if fn else tc.get("arguments")
+                        tc_args_str = tc_args_raw if isinstance(tc_args_raw, str) else json.dumps(tc_args_raw or {}, ensure_ascii=False)
+                        tc_args, _ = self._truncate_text(tc_args_str, 500)
+                        normalized_tc.append({
+                            "id": str(tc.get("id") or ""),
+                            "name": tc_name,
+                            "arguments": tc_args,
+                        })
+                messages.append({
+                    "id": h["id"],
+                    "role": h["role"],
+                    "content": content,
+                    "content_truncated": content_trunc,
+                    "reasoning_content": reasoning,
+                    "reasoning_truncated": reasoning_trunc,
+                    "tool_call_id": str(h["tool_call_id"] or ""),
+                    "tool_calls": normalized_tc,
+                })
+
+            ti_rows = db.execute(
+                """SELECT id, kind, text, step_key, discarded, created_at
+                FROM agent_turn_inputs WHERE scope=? AND turn_id=? ORDER BY created_at ASC, rowid ASC""",
+                (sub_scope, self.turn_id(selected_run_id)),
+            ).fetchall()
+            turn_inputs = [
+                {
+                    "input_id": ti["id"],
+                    "kind": ti["kind"],
+                    "text": ti["text"],
+                    "status": "discarded" if ti["discarded"] else ("applied" if ti["step_key"] is not None else "queued"),
+                    "created_at": ti["created_at"],
+                }
+                for ti in ti_rows
+            ]
+
+        return {
+            "ok": True,
+            "agent": {
+                **agent_summary,
+                "options": {
+                    "role": opt_map.get("role", agent_summary.get("role")),
+                    "tools": opt_map.get("tools", []),
+                    "model": opt_map.get("model"),
+                    "background": bool(opt_map.get("background", False)),
+                    "max_turns": opt_map.get("max_turns"),
+                    "timeout_seconds": opt_map.get("timeout_seconds"),
+                },
+            },
+            "runs": runs,
+            "steps": steps,
+            "messages": messages,
+            "turn_inputs": turn_inputs,
+        }
+
     def runs_scope(self, agent_id: str) -> str:
         """生成随父会话一起归档的子工作流作用域"""
         return f"{self.parent.scope}_coding_sub_{agent_id}"

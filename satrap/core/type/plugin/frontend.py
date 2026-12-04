@@ -44,8 +44,13 @@ TABLE_COLUMN_KINDS = frozenset({"text", "number", "progress", "badge"})
 CHECKLIST_STATUSES = frozenset({"pending", "in_progress", "done", "failed", "skipped"})
 """checklist 组件支持的步骤状态集合"""
 
-SIDEBAR_ICONS = frozenset({"list-todo", "activity", "cpu", "folder", "terminal", "puzzle", "sparkles", "layers"})
+SIDEBAR_ICONS = frozenset(
+    {"list-todo", "activity", "bot", "cpu", "folder", "git-branch", "git-compare", "terminal", "puzzle", "sparkles", "layers"}
+)
 """chat-sidebar 插件目录项允许使用的安全图标白名单"""
+
+SIDEBAR_MAX_PANELS = 4
+"""单插件在 chat-sidebar 中最多声明的二级面板数"""
 
 VALID_TONES = frozenset({"", "neutral", "teal", "green", "orange", "red", "accent"})
 """受控语义色调白名单"""
@@ -86,14 +91,20 @@ class FrontendSidebarMeta:
     """侧栏入口图标名, 必须属于 SIDEBAR_ICONS"""
     badge: str = ""
     """绑定到侧栏 get_frontend_data 返回结果的徽标模板"""
+    id: str = ""
+    """多面板模式下的面板唯一标识, 单面板时可为空"""
+    components: tuple[FrontendComponentDecl, ...] = ()
+    """多面板模式下该面板专属的受控组件列表, 为空时沿用 chat-sidebar 默认组件"""
 
     def to_payload(self) -> dict[str, Any]:
         """转换为前端可读的侧栏元信息字典"""
         return {
+            **({"id": self.id} if self.id else {}),
             "title": self.title,
             **({"description": self.description} if self.description else {}),
             "icon": self.icon,
             **({"badge": self.badge} if self.badge else {}),
+            **({"components": [comp.to_payload() for comp in self.components]} if self.components else {}),
         }
 
 
@@ -255,6 +266,8 @@ class FrontendSpec:
     """插件白名单声明的前端触发动作"""
     sidebar: FrontendSidebarMeta | None = None
     """插件挂载到 chat-sidebar 时的侧栏元信息"""
+    sidebar_panels: tuple[FrontendSidebarMeta, ...] = ()
+    """插件挂载到 chat-sidebar 时声明的面板列表 (支持单面板兼容或多面板拆分)"""
 
     def to_payload(self) -> dict[str, Any]:
         """转换为纯 JSON 可序列化的前端规格"""
@@ -264,6 +277,8 @@ class FrontendSpec:
         }
         if self.sidebar is not None:
             out["sidebar"] = self.sidebar.to_payload()
+        if len(self.sidebar_panels) > 1 or any(panel.id for panel in self.sidebar_panels):
+            out["sidebar_panels"] = [panel.to_payload() for panel in self.sidebar_panels]
         return out
 
 

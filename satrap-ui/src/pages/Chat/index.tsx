@@ -22,6 +22,7 @@ import {
 import { createAnimationFrameLimiter, MAX_UI_FRAME_RATE } from '@/utils/frameLimiter';
 import { useTheme } from '@/hooks/useTheme';
 import {
+  ChatRequestError,
   chatApi,
   subscribeChat,
   type Attachment,
@@ -36,11 +37,16 @@ import {
   type ConversationItem as ChatConversationItem,
   type ModelConfigItem,
   type ProjectItem,
+  type ShellJobSummaryItem,
+  type SubagentSummaryItem,
   type ToolCall,
+  type TurnInputItem,
 } from '@/api/chat';
 import type { PendingUserInput } from './AskUserPanel';
 import { ChatDock } from './ChatDock';
-import { ChatRightSidebar } from './ChatRightSidebar';
+import { ChatRightSidebar, type HostSidebarPanel } from './ChatRightSidebar';
+import { ChatSubagentsPanel } from './ChatSubagentsPanel';
+import { ChatWorkspaceChangesPanel } from './ChatWorkspaceChangesPanel';
 import { ChatComposer, type ChatComposerHandle } from './ChatComposer';
 import {
   applyStreamingDeltas,
@@ -172,6 +178,10 @@ function turnsToMessages(turns: ChatTurn[]): ChatMessage[] {
       timestamp: turn.created_at * 1000,
       attachments: turn.attachments ?? undefined,
       turnIndex: turn.turn_index,
+      turnId: turn.id,
+      turnSource: turn.turn_source,
+      worktreeId: turn.worktree_id ?? null,
+      turnInputs: turn.turn_inputs,
     });
     const currentVariant: ChatTurnVariant = {
       response_metadata: turn.response_metadata,
@@ -248,9 +258,19 @@ export function Chat() {
   const [chatSidebarItems, setChatSidebarItems] = useState<PluginFrontendPluginItem[]>([]);
   const [rightSidebarOpen, setRightSidebarOpen] = useState(false);
   const [activeSidebarPlugin, setActiveSidebarPlugin] = useState<string | null>(null);
+  const [subagentSummary, setSubagentSummary] = useState<{
+    agents: SubagentSummaryItem[];
+    shellJobs: ShellJobSummaryItem[];
+    loading: boolean;
+  }>({ agents: [], shellJobs: [], loading: false });
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<'shared' | 'worktree'>('shared');
+  const workspaceModeRef = useRef<'shared' | 'worktree'>('shared');
+  workspaceModeRef.current = workspaceMode;
   const [elapsedLabel, setElapsedLabel] = useState('');
   const turnStartedAtRef = useRef<number | null>(null);
   const refreshChatBarRef = useRef<() => void>(() => {});
+  const refreshSubagentsRef = useRef<() => void>(() => {});
   // 能力弹窗当前查看的插件名 (null = 关闭)
   const [capabilityPlugin, setCapabilityPlugin] = useState<string | null>(null);
   // 配置弹窗当前查看的插件名 (null = 关闭)
@@ -690,7 +710,9 @@ export function Chat() {
               const previous = conversation.messages.find((message) => message.role === 'assistant' && message.turnIndex === event.turn_index);
               const messages = conversation.messages.filter((message) => message.turnIndex !== event.turn_index);
               return { ...conversation, messages: [...messages, ...keepRenderKeys(conversation.messages, [{
-                id: `${event.turn_id}-u`, role: 'user', content: event.user_input, timestamp: Date.now(), turnIndex: event.turn_index,
+                id: `${event.turn_id}-u`, role: 'user', content: event.user_input, timestamp: Date.now(),
+                turnIndex: event.turn_index, turnId: event.turn_id, turnSource: event.turn_source,
+                worktreeId: event.worktree_id ?? null,
               }, {
                 id: `${event.turn_id}-a`, role: 'assistant', content: '', timestamp: Date.now(), turnIndex: event.turn_index,
                 activeVariant: event.variant_index, streaming: true, variants: previous?.variants,
@@ -713,10 +735,51 @@ export function Chat() {
               messages[assistantIndex - 1] = {
                 ...messages[assistantIndex - 1],
                 turnIndex: event.turn_index,
+                turnId: event.turn_id,
+                turnSource: event.turn_source ?? messages[assistantIndex - 1].turnSource,
+                worktreeId: event.worktree_id ?? messages[assistantIndex - 1].worktreeId ?? null,
               };
             }
             return { ...conversation, messages };
           });
+          break;
+        case 'turn_input_update':
+          updateConversation(conversationId, (conversation) => {
+            const nextInput: TurnInputItem = {
+              input_id: event.input_id,
+              turn_id: event.turn_id,
+              variant_index: event.variant_index,
+              kind: event.kind,
+              text: event.text,
+              status: event.status,
+            };
+            const messages = [...conversation.messages];
+            let targetIndex = messages.findIndex(
+              (message) => message.role === 'user' && message.turnId === event.turn_id,
+            );
+            if (targetIndex < 0) {
+              for (let i = messages.length - 1; i >= 0; i -= 1) {
+                if (messages[i].role === 'user') {
+                  targetIndex = i;
+                  break;
+                }
+              }
+            }
+            if (targetIndex >= 0) {
+              const target = messages[targetIndex];
+              const prevInputs = target.turnInputs ?? [];
+              const existingIdx = prevInputs.findIndex((item) => item.input_id === nextInput.input_id);
+              const updatedInputs = existingIdx >= 0
+                ? prevInputs.map((item, idx) => (idx === existingIdx ? nextInput : item))
+                : [...prevInputs, nextInput];
+              messages[targetIndex] = { ...target, turnId: target.turnId ?? event.turn_id, turnInputs: updatedInputs };
+            }
+            return { ...conversation, messages };
+          });
+          break;
+        case 'subagent_job_update':
+        case 'background_job_update':
+          refreshSubagentsRef.current();
           break;
         case 'thinking_delta':
           queueStreamingDelta({ type: 'thinking', delta: event.delta }, conversationId);
@@ -742,6 +805,9 @@ export function Chat() {
               segments,
             };
           }, conversationId);
+          if (event.name === 'subagent' || event.name === 'subagent_control' || event.name === 'shell' || event.name === 'shell_control') {
+            refreshSubagentsRef.current();
+          }
           break;
         case 'tool_end':
           flushStreamingDeltas();
@@ -757,6 +823,9 @@ export function Chat() {
             );
             return { ...m, toolCalls: updatedTools, segments };
           }, conversationId);
+          if (event.name === 'subagent' || event.name === 'subagent_control' || event.name === 'shell' || event.name === 'shell_control') {
+            refreshSubagentsRef.current();
+          }
           break;
         case 'ask_user':
           generatingRef.current = true;
@@ -845,6 +914,7 @@ export function Chat() {
           generatingRef.current = false;
           setGenerating(false);
           refreshChatBarRef.current();
+          refreshSubagentsRef.current();
           break;
         }
         case 'error': {
@@ -867,6 +937,7 @@ export function Chat() {
           generatingRef.current = false;
           setGenerating(false);
           refreshChatBarRef.current();
+          refreshSubagentsRef.current();
           break;
         }
         case 'variant_selected':
@@ -1692,6 +1763,11 @@ export function Chat() {
 
     try {
       const currentApprovalMode = draftApprovalModeRef.current;
+      const requestedWorkspaceMode =
+        targetConv.projectId && workspaceModeRef.current === 'worktree' ? 'worktree' : 'shared';
+      if (requestedWorkspaceMode === 'worktree') {
+        setWorkspaceMode('shared');
+      }
       const sendResult = await chatApi.send(
         realConvId,
         content,
@@ -1705,6 +1781,7 @@ export function Chat() {
             ? { approvalMode: currentApprovalMode } : {}),
         },
         targetConv.model ?? currentSettings.model,
+        requestedWorkspaceMode === 'worktree' ? { workspace_mode: 'worktree' } : undefined,
       );
       updateConversation(realConvId, (conversation) => ({
         ...conversation,
@@ -1713,7 +1790,14 @@ export function Chat() {
         preloadKey: undefined,
         messages: conversation.messages.map((message) => (
           message.id === assistantId || message.id === userMsg.id
-            ? { ...message, turnIndex: sendResult.turn_index }
+            ? {
+                ...message,
+                turnIndex: sendResult.turn_index,
+                turnId: sendResult.turn_id,
+                ...(message.id === userMsg.id && sendResult.worktree_id
+                  ? { worktreeId: sendResult.worktree_id }
+                  : {}),
+              }
             : message
         )),
       }));
@@ -2129,6 +2213,62 @@ export function Chat() {
     void refreshChatBar();
   };
 
+  const refreshSubagents = useCallback(async (targetId?: string) => {
+    const cid = targetId ?? activeIdRef.current;
+    const conv = conversationsRef.current.find((c) => c.id === cid);
+    if (!cid || cid === '__draft__' || conv?.preloaded || backendOk === false) {
+      setSubagentSummary({ agents: [], shellJobs: [], loading: false });
+      return;
+    }
+    setSubagentSummary((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await chatApi.listSubagents(cid, 30);
+      if (activeIdRef.current !== cid) return;
+      setSubagentSummary({
+        agents: res.agents || [],
+        shellJobs: res.shell_jobs || [],
+        loading: false,
+      });
+    } catch {
+      if (activeIdRef.current === cid) {
+        setSubagentSummary((prev) => ({ ...prev, loading: false }));
+      }
+    }
+  }, [backendOk]);
+
+  refreshSubagentsRef.current = () => {
+    void refreshSubagents();
+  };
+
+  useEffect(() => {
+    setSelectedSubagentId(null);
+    setWorkspaceMode('shared');
+    void refreshSubagents(activeId);
+  }, [activeId, refreshSubagents]);
+
+  const activeSubagentCount = useMemo(
+    () =>
+      subagentSummary.agents.filter(
+        (a) => a.status === 'running' || a.status === 'queued' || a.status === 'cancelling',
+      ).length,
+    [subagentSummary.agents],
+  );
+  const attentionSubagentCount = useMemo(
+    () => subagentSummary.agents.filter((a) => a.status === 'needs_attention').length,
+    [subagentSummary.agents],
+  );
+
+  useEffect(() => {
+    const cid = activeId;
+    if (!cid || cid === '__draft__' || active?.preloaded || backendOk === false) return;
+    const panelOpen = rightSidebarOpen && activeSidebarPlugin === '__host__:subagents';
+    if (!panelOpen && activeSubagentCount === 0) return;
+    const timer = window.setInterval(() => {
+      void refreshSubagents(cid);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [activeId, active?.preloaded, backendOk, rightSidebarOpen, activeSidebarPlugin, activeSubagentCount, refreshSubagents]);
+
   useEffect(() => {
     if (backendUnavailable || !pluginsLoaded || (!defaultsLoaded && !activeId)) return;
     const controller = new AbortController();
@@ -2136,14 +2276,190 @@ export function Chat() {
     return () => controller.abort();
   }, [backendUnavailable, pluginsLoaded, defaultsLoaded, activeId, refreshChatBar, plugins, pluginConfigRevision]);
 
+  const handlePauseSubagent = useCallback(async (agentId: string) => {
+    const cid = activeIdRef.current;
+    if (!cid || cid === '__draft__') return;
+    try {
+      await chatApi.pauseSubagent(cid, agentId);
+      toast('success', '已暂停子代理并通知主智能体');
+      await refreshSubagents(cid);
+    } catch (error) {
+      toast('error', `暂停子代理失败: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [refreshSubagents]);
+
+  const handleManageSubagentRun = useCallback(async (
+    runId: string,
+    action: 'resume' | 'authorize_retry',
+    opts?: { stepId?: string; agentId?: string },
+  ) => {
+    const cid = activeIdRef.current;
+    if (!cid || cid === '__draft__') return;
+    try {
+      await chatApi.manageRun(cid, runId, action, opts?.stepId, opts?.agentId);
+      toast('success', action === 'authorize_retry' ? '已授权重试，可继续恢复执行' : '已触发子代理恢复');
+      await refreshSubagents(cid);
+    } catch (error) {
+      toast('error', `操作失败: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [refreshSubagents]);
+
+  const handleOpenSubagent = useCallback((agentId?: string) => {
+    setSelectedSubagentId(agentId ?? null);
+    setActiveSidebarPlugin('__host__:subagents');
+    setRightSidebarOpen(true);
+    void refreshSubagents();
+  }, [refreshSubagents]);
+
+  const activeTurnMeta = useMemo(() => {
+    const msgs = active?.messages ?? [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const msg = msgs[i];
+      if (msg.turnId !== undefined) {
+        return {
+          turnId: msg.turnId,
+          variantIndex: msg.activeVariant ?? 0,
+        };
+      }
+    }
+    return null;
+  }, [active?.messages]);
+
+  const handleSteer = useCallback(async (text: string) => {
+    const cid = activeIdRef.current;
+    if (!cid || cid === '__draft__' || !activeTurnMeta) {
+      throw new Error('当前轮次尚未建立，无法补充指令');
+    }
+    const clientMessageId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      const res = await chatApi.steer(cid, {
+        expected_turn_id: activeTurnMeta.turnId,
+        expected_variant_index: activeTurnMeta.variantIndex,
+        client_message_id: clientMessageId,
+        text,
+      });
+      const optimistic: TurnInputItem = {
+        input_id: res.input_id,
+        turn_id: res.turn_id,
+        variant_index: res.variant_index,
+        kind: res.kind,
+        text: res.text,
+        status: res.status,
+      };
+      updateConversation(cid, (conv) => {
+        const messages = [...conv.messages];
+        let targetIdx = messages.findIndex(
+          (m) => m.role === 'user' && m.turnId === res.turn_id,
+        );
+        if (targetIdx < 0) {
+          for (let i = messages.length - 1; i >= 0; i -= 1) {
+            if (messages[i].role === 'user') {
+              targetIdx = i;
+              break;
+            }
+          }
+        }
+        if (targetIdx >= 0) {
+          const prevInputs = messages[targetIdx].turnInputs ?? [];
+          if (!prevInputs.some((inp) => inp.input_id === optimistic.input_id)) {
+            messages[targetIdx] = {
+              ...messages[targetIdx],
+              turnInputs: [...prevInputs, optimistic],
+            };
+          }
+        }
+        return { ...conv, messages };
+      });
+      toast('success', '已向当前运行轮次发送补充指令');
+    } catch (err) {
+      if (err instanceof ChatRequestError && err.code === 'turn_conflict') {
+        toast('warning', '当前轮次已结束，可直接发送新消息');
+      } else {
+        toast('error', `发送补充指令失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      throw err;
+    }
+  }, [activeTurnMeta, updateConversation]);
+
+  const hasRealConversation = Boolean(active && active.id !== '__draft__' && !active.preloaded);
+
+  const hostPanels = useMemo<HostSidebarPanel[]>(() => {
+    if (!hasRealConversation || !active) return [];
+    const badgeCount = attentionSubagentCount || activeSubagentCount;
+    const subagentsBadge = badgeCount > 0 ? String(badgeCount) : undefined;
+    return [
+      {
+        id: '__host__:subagents',
+        title: '子代理与后台任务',
+        description: '查看上下文、步骤、人工授权与安全暂停',
+        icon: 'bot',
+        badge: subagentsBadge,
+        badgeTone: attentionSubagentCount > 0 ? 'orange' : activeSubagentCount > 0 ? 'accent' : 'neutral',
+        render: () => (
+          <ChatSubagentsPanel
+            conversationId={active.id}
+            agents={subagentSummary.agents}
+            shellJobs={subagentSummary.shellJobs}
+            loading={subagentSummary.loading}
+            selectedAgentId={selectedSubagentId}
+            onSelectAgent={setSelectedSubagentId}
+            onRefresh={() => refreshSubagents(active.id)}
+            onPauseAgent={handlePauseSubagent}
+            onManageRun={handleManageSubagentRun}
+          />
+        ),
+      },
+      {
+        id: '__host__:changes',
+        title: '文件变更与审查',
+        description: '按任务查看改动、安全撤销、Git 差异与 Worktree',
+        icon: 'git-compare',
+        render: () => (
+          <ChatWorkspaceChangesPanel
+            conversationId={active.id}
+            canUseWorktree={Boolean(active.projectId)}
+            onToast={(message, tone = 'info') => toast(tone, message)}
+          />
+        ),
+      },
+    ];
+  }, [
+    hasRealConversation,
+    active,
+    attentionSubagentCount,
+    activeSubagentCount,
+    subagentSummary,
+    selectedSubagentId,
+    refreshSubagents,
+    handlePauseSubagent,
+    handleManageSubagentRun,
+  ]);
+
   useEffect(() => {
-    if (chatSidebarItems.length === 0) {
+    const validPluginKeys = new Set<string>();
+    for (const item of chatSidebarItems) {
+      if (item.sidebar_panels && item.sidebar_panels.length > 0) {
+        item.sidebar_panels.forEach((panel, idx) => {
+          validPluginKeys.add(`${item.plugin}:${panel.id || idx}`);
+        });
+      }
+      validPluginKeys.add(item.plugin);
+    }
+    const validHostKeys = new Set(hostPanels.map((panel) => panel.id));
+    if (hostPanels.length === 0 && chatSidebarItems.length === 0) {
       setRightSidebarOpen(false);
       setActiveSidebarPlugin(null);
-    } else if (activeSidebarPlugin && !chatSidebarItems.some((item) => item.plugin === activeSidebarPlugin)) {
+    } else if (
+      activeSidebarPlugin
+      && !validHostKeys.has(activeSidebarPlugin)
+      && !validPluginKeys.has(activeSidebarPlugin)
+    ) {
       setActiveSidebarPlugin(null);
     }
-  }, [chatSidebarItems, activeSidebarPlugin]);
+  }, [hostPanels, chatSidebarItems, activeSidebarPlugin]);
 
   const handlePluginFrontendAction = useCallback(
     async (
@@ -2241,6 +2557,8 @@ export function Chat() {
     setRightSidebarOpen(false);
   }, []);
   const rightSidebarBadge = useMemo(() => {
+    const subCount = attentionSubagentCount || activeSubagentCount;
+    if (subCount > 0) return String(subCount);
     for (const item of chatSidebarItems) {
       const tpl = item.sidebar?.badge;
       if (!tpl) continue;
@@ -2248,7 +2566,7 @@ export function Chat() {
       if (text) return text;
     }
     return undefined;
-  }, [chatSidebarItems]);
+  }, [attentionSubagentCount, activeSubagentCount, chatSidebarItems]);
   const handleToggleOptions = useCallback(() => setOptionsOpen((v) => !v), []);
   const handleStopAction = useCallback(() => void handleStop(), [handleStop]);
 
@@ -2338,7 +2656,7 @@ export function Chat() {
         rounds={rounds}
         listOpen={typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches ? mobileList : listOpen}
         onToggleList={toggleSidebar}
-        rightSidebarAvailable={chatSidebarItems.length > 0}
+        rightSidebarAvailable={hostPanels.length > 0 || chatSidebarItems.length > 0}
         rightSidebarOpen={rightSidebarOpen}
         rightSidebarBadge={rightSidebarBadge}
         onToggleRightSidebar={handleToggleRightSidebar}
@@ -2423,6 +2741,7 @@ export function Chat() {
                   onRetry={handleRetry}
                   onFork={handleFork}
                   onSelectVariant={handleSelectVariant}
+                  onOpenSubagent={handleOpenSubagent}
                 />
               )}
             </div>
@@ -2488,9 +2807,13 @@ export function Chat() {
                 dockItems={chatDockItems}
                 sidebarItems={chatSidebarItems}
                 rightSidebarOpen={rightSidebarOpen}
+                activeSidebarPanel={activeSidebarPlugin}
                 elapsedLabel={elapsedLabel}
                 onOpenSidebar={handleOpenRightSidebarPlugin}
                 onInvokePluginAction={handleDockPluginAction}
+                subagents={subagentSummary.agents}
+                onOpenSubagent={handleOpenSubagent}
+                onPauseSubagent={handlePauseSubagent}
               />
 
               <ChatComposer
@@ -2511,6 +2834,11 @@ export function Chat() {
                 onToggleOptions={handleToggleOptions}
                 generating={generating}
                 modelReady={modelReady}
+                steerable={generating && Boolean(activeTurnMeta)}
+                onSteer={handleSteer}
+                canUseWorktree={Boolean(active?.projectId)}
+                workspaceMode={workspaceMode}
+                onWorkspaceModeChange={setWorkspaceMode}
                 onSend={handleSend}
                 onStop={handleStopAction}
               />
@@ -2525,6 +2853,7 @@ export function Chat() {
         <ChatRightSidebar
           open={rightSidebarOpen}
           items={chatSidebarItems}
+          hostPanels={hostPanels}
           activePlugin={activeSidebarPlugin}
           elapsedLabel={elapsedLabel}
           onSelectPlugin={setActiveSidebarPlugin}

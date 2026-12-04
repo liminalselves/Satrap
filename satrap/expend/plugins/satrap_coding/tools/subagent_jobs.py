@@ -68,6 +68,10 @@ class _JobItem:
     """最近一次执行成功时的模型回答"""
     error: str | None = None
     """最近一次异常结束的原因"""
+    paused_by_user: bool = False
+    """是否由用户手动触发了可恢复暂停"""
+    pause_seq: int = 0
+    """同一子任务被用户手动暂停的序号, 用于构造唯一唤醒通知 ID"""
 
     def take_instructions(self) -> list[str]:
         """按提交顺序将尚未处理的补充指令加入正在准备的请求"""
@@ -177,6 +181,7 @@ class SubagentJobs:
         self.slots = asyncio.Semaphore(max_concurrency)
         """供前台和后台子代理共同使用的并发名额"""
         self._jobs: dict[str, _Job] = {}
+        self._foreground: dict[str, tuple[_AsyncCodingSubAgent, asyncio.Task[Any]]] = {}
         self._notify = notify
         self._report = report
         self._closed = False
@@ -271,6 +276,8 @@ class SubagentJobs:
         item.agent = cast(_AsyncCodingSubAgent, durable.make_agent(row, asynchronous=True))
         item.agent.tools_manager.tool_call_start = None
         item.agent.tools_manager.tool_call_end = None
+        item.paused_by_user = False
+        item.agent._pause_requested = False
         item.status, item.summary, item.error = "queued", None, None
         self._save(job)
         self._schedule(job, item, row["input"])
@@ -380,6 +387,47 @@ class SubagentJobs:
         - cancelled: 执行已响应取消
         - error: 执行失败时的原始异常
         """
+        if item.paused_by_user:
+            item.paused_by_user = False
+            item.agent._pause_requested = False
+            item.status, item.summary, item.error = "interrupted", None, "已由用户手动暂停"
+            row_id = ""
+            run_id = ""
+            if item.agent.persistence is not None:
+                store, row = item.agent.persistence
+                store.pause(row)
+                row_id = str(row["id"])
+                run_id = str(row["run_id"])
+            item.future = None
+            job.changed.set()
+            excerpt = item.task[:240] + ("…" if len(item.task) > 240 else "")
+            pause_summary = (
+                f"用户已手动暂停后台子代理 (agent_id={row_id or '-'}, run_id={run_id or '-'}, "
+                f"job_id={job.id}, index={item.index}, status=interrupted, paused_by_user=true)。\n"
+                f"任务内容: {excerpt}\n"
+                "说明: 该子代理已保存检查点并暂停执行，请向用户反馈当前状态并等待确认，未经用户明确指示请勿重新派发同一任务。"
+            )
+            pause_notice = BackgroundJobNotice(
+                f"{job.id}:pause:{(row_id or str(item.index))[:8]}",
+                job.execution * 100 + item.pause_seq,
+                "subagent",
+                "interrupted",
+                pause_summary,
+                wake=True,
+                worktree_id=job.worktree_id,
+            )
+            self._checkpoint(job, pause_notice if not self._closed else None)
+            if not self._closed:
+                try:
+                    if self._notify is not None:
+                        self._notify(pause_notice.job_id, "interrupted")
+                        if self._finished(job):
+                            self._notify(job.id, job.status)
+                    if self._report is not None:
+                        self._report(pause_notice)
+                except Exception:
+                    logger.error(f"[编程子代理] 发布用户暂停唤醒通知失败, job_id={job.id}\n{traceback.format_exc()}")
+            return
         if cancelled or item.status == "cancelling":
             item.status, item.summary = "cancelled", None
             if item.agent.persistence is not None:
@@ -440,6 +488,54 @@ class SubagentJobs:
             job.changed.set()
             return True
         return False
+
+    async def pause_item_by_user(self, agent_id: str) -> dict[str, Any]:
+        """
+        由用户在前端触发可恢复暂停, 保留检查点并在后台模式唤醒主智能体
+
+        参数:
+        - agent_id: 目标持久子代理标识
+
+        返回:
+        - 含 ok, agent_id, run_id, status, paused_by_user 的最新状态描述
+        """
+        owner = background_owner()
+        for job in list(self._jobs.values()):
+            if job.owner != owner:
+                continue
+            for item in job.items:
+                persistence = item.agent.persistence
+                if persistence is None or str(persistence[1]["id"]) != agent_id:
+                    continue
+                future = item.future
+                if future is None or future.done() or item.status not in ("queued", "running", "cancelling"):
+                    raise SubagentControlError("run_conflict", "该子代理当前未在运行，无需暂停")
+                item.paused_by_user = True
+                item.pause_seq += 1
+                item.agent._pause_requested = True
+                if item.status != "cancelling":
+                    item.status = "cancelling"
+                future.cancel()
+                job.changed.set()
+                await asyncio.gather(future, return_exceptions=True)
+                if item.future is future:
+                    await asyncio.sleep(0)
+                store, _row = persistence
+                latest = store.describe(store.get_by_id(agent_id))
+                return {**latest, "job_id": job.id, "paused_by_user": True}
+
+        fg_entry = self._foreground.get(agent_id)
+        if fg_entry is not None:
+            fg_agent, fg_task = fg_entry
+            if not fg_task.done() and fg_agent.persistence is not None:
+                fg_agent._pause_requested = True
+                fg_task.cancel()
+                await asyncio.gather(fg_task, return_exceptions=True)
+                store, _row = fg_agent.persistence
+                latest = store.describe(store.get_by_id(agent_id))
+                return {**latest, "paused_by_user": True}
+
+        raise SubagentControlError("run_conflict", "该子代理当前未在运行，无需暂停")
 
     async def control(
         self, operation: str, job_id: str, index: int | None, timeout_seconds: int, instructions: str,
@@ -583,6 +679,14 @@ class AsyncSubagentControlTool(AsyncTool):
         assert self._durable is not None
         self._durable.require_workspace(row)
         self._durable.store.runs(agent_id).authorize_retry(run_id, step_id, interrupted=True)
+
+    async def pause_by_user(self, agent_id: str) -> dict[str, Any]:
+        """由宿主前端触发指定运行中子代理的可恢复暂停并通知主智能体"""
+        if self._durable is None:
+            raise SubagentControlError("context_unavailable", "持久子会话不可用")
+        owner = background_owner()
+        self._durable.store.get(agent_id, owner=owner)
+        return await self._jobs.pause_item_by_user(agent_id)
 
     async def execute(
         self, operation: str, job_id: str = "", *, index: int | None = None, timeout_seconds: int = 30,

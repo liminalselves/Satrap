@@ -219,3 +219,23 @@ class AsyncWorkspaceUndoTool(_WorkspaceUndoCore, AsyncTool):
             if not allowed:
                 return reason
         return await _commit_async(partial(self._apply, journal, batch, task_id, preview_id))
+
+    async def run_for_user(
+        self, task_id: str, operation: str = "preview", preview_id: str = "",
+    ) -> dict[str, object]:
+        """
+        供前端用户直接确认后预览或执行任务撤销, 不在聊天空闲期触发模型工具审批卡
+
+        参数:
+        - task_id: 原始文件变更任务 ID
+        - operation: preview 或 apply
+        - preview_id: apply 前一次预览的 ID
+
+        返回:
+        - 与 workspace_undo 契约一致的字典结果
+        """
+        prepared = await asyncio.to_thread(self._prepare_undo, task_id, operation, preview_id)
+        if isinstance(prepared, dict):
+            return prepared
+        journal, batch = prepared
+        return await _commit_async(partial(self._apply, journal, batch, task_id, preview_id))

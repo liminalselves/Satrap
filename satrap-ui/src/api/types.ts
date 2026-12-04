@@ -452,10 +452,12 @@ export type PluginFrontendSidebarIcon =
   | 'layers';
 
 export interface PluginFrontendSidebarMeta {
+  id?: string;
   title: string;
   description?: string;
   icon: PluginFrontendSidebarIcon | string;
   badge?: string;
+  components?: PluginFrontendComponentDecl[];
 }
 
 export type PluginFrontendChecklistStatus =
@@ -540,6 +542,7 @@ export interface PluginFrontendSpec {
   slots: Partial<Record<PluginFrontendSlotName, PluginFrontendComponentDecl[]>>;
   actions: Record<string, PluginFrontendActionDecl>;
   sidebar?: PluginFrontendSidebarMeta;
+  sidebar_panels?: PluginFrontendSidebarMeta[];
 }
 
 export interface PluginFrontendPluginItem {
@@ -547,6 +550,7 @@ export interface PluginFrontendPluginItem {
   version: string;
   description: string;
   sidebar?: PluginFrontendSidebarMeta;
+  sidebar_panels?: PluginFrontendSidebarMeta[];
   components: PluginFrontendComponentDecl[];
   actions: Record<string, PluginFrontendActionDecl>;
   data: Record<string, unknown>;

@@ -464,6 +464,9 @@ class ChatService:
                                    "kind": notice.kind, "status": notice.status})
         if not notice.wake:
             return
+        if ":pause:" in notice.job_id:
+            conv.wake_paused = False
+            conv.wake_count = 0
         item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result",
                          notice.input_text())
         try:
@@ -2912,11 +2915,23 @@ class ChatService:
             if action == "authorize_retry":
                 async with self._bind_subagent_workspace(conv, row["worktree_id"], row["workspace"]):
                     await asyncio.to_thread(tool.authorize_uncertain_step, agent_id, run_id, step_id)
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": str(row.get("dispatch") or agent_id),
+                    "agent_id": agent_id,
+                    "status": "interrupted",
+                })
                 return {"ok": True, "agent_id": agent_id, "run_id": run_id}
             if action == "resume":
                 res = await tool.execute("resume", agent_id=agent_id, run_id=run_id)
                 if not res.get("ok"):
                     return {**res, "code": res.get("error_type")}
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": str(row.get("dispatch") or agent_id),
+                    "agent_id": agent_id,
+                    "status": str(res.get("status") or "running"),
+                })
                 return res
             return {"ok": False, "error": "未知子代理任务操作"}
         except SubagentControlError as error:
@@ -2952,6 +2967,358 @@ class ChatService:
                 logger.warning(f"[聊天] 无法绑定子代理工作区 worktree={worktree_id}: {error}")
                 raise SubagentControlError("workspace_unavailable", "子代理的原工作区已不可用") from error
             yield
+
+    def _ensure_conversation_exists(self, conversation_id: str) -> None:
+        """确认目标对话存在 (运行中或已持久化)"""
+        if conversation_id not in self._conversations and get_conversation_meta(conversation_id, db_path=self._display_db_path) is None:
+            raise KeyError(f"会话不存在: {conversation_id}")
+
+    async def list_subagents(self, conversation_id: str, *, limit: int = 30, cursor: str = "") -> dict[str, Any]:
+        """
+        只读列出当前会话的持久子代理摘要与最近后台 Shell 作业
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - limit: 子代理分页上限
+        - cursor: 上一页末尾 agent_id 游标
+
+        返回:
+        - 含 agents, next_cursor 与 shell_jobs 的字典
+        """
+        self._ensure_conversation_exists(conversation_id)
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentStore
+
+        def _query() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            """在工作线程中读取持久子代理及后台 Shell 快照"""
+            store = SubagentStore(self._chat_db_path, conversation_id)
+            agents_page = store.list_with_meta(None, limit, cursor)
+            shell_jobs: list[dict[str, Any]] = []
+            with store.parent.connect() as db:
+                has_table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coding_background_jobs'"
+                ).fetchone()
+                if has_table is not None:
+                    rows = db.execute(
+                        """SELECT id, status, execution, worktree_id, task_id, snapshot, updated_at
+                        FROM coding_background_jobs
+                        WHERE scope=? AND kind='shell' AND owner='null'
+                        ORDER BY updated_at DESC, id DESC LIMIT 20""",
+                        (conversation_id,),
+                    ).fetchall()
+                    for row in rows:
+                        snap_raw = store._parse_json_safe(row["snapshot"])
+                        snap = snap_raw if isinstance(snap_raw, dict) else {}
+                        stdout, _ = store._truncate_text(snap.get("stdout"), 2000)
+                        stderr, _ = store._truncate_text(snap.get("stderr"), 2000)
+                        shell_jobs.append({
+                            "job_id": str(row["id"]),
+                            "status": str(row["status"]),
+                            "execution": int(row["execution"]),
+                            "worktree_id": row["worktree_id"],
+                            "task_id": row["task_id"],
+                            "updated_at": float(row["updated_at"]),
+                            "exit_code": snap.get("exit_code"),
+                            "error": str(snap.get("error") or ""),
+                            "stdout": stdout,
+                            "stderr": stderr,
+                        })
+            return agents_page, shell_jobs
+
+        agents_page, shell_jobs = await asyncio.to_thread(_query)
+        conv = self._conversations.get(conversation_id)
+        if conv is not None:
+            shell_tool = conv.session.tools_manager.tools.get("shell_control")
+            live_jobs = getattr(getattr(shell_tool, "_jobs", None), "_jobs", None)
+            if isinstance(live_jobs, dict):
+                for entry in shell_jobs:
+                    live = live_jobs.get(entry["job_id"])
+                    if live is not None:
+                        snap = live.snapshot(output=True)
+                        entry["status"] = str(snap.get("status") or entry["status"])
+                        entry["stdout"] = str(snap.get("stdout") or "")[-2000:]
+                        entry["stderr"] = str(snap.get("stderr") or "")[-2000:]
+                        if "exit_code" in snap:
+                            entry["exit_code"] = snap["exit_code"]
+        return {**agents_page, "shell_jobs": shell_jobs}
+
+    async def get_subagent_detail(self, conversation_id: str, agent_id: str, *, run_id: str = "") -> dict[str, Any]:
+        """
+        只读读取单个持久子代理的轮次历史, 检查点步骤与完整对话上下文
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - agent_id: 子代理 ID
+        - run_id: 可选指定轮次, 留空取最新轮次
+
+        返回:
+        - 含 agent, runs, steps, messages, turn_inputs 的完整详情
+        """
+        self._ensure_conversation_exists(conversation_id)
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError, SubagentStore
+
+        def _query() -> dict[str, Any]:
+            """在工作线程读取子代理详情"""
+            store = SubagentStore(self._chat_db_path, conversation_id)
+            return store.detail(agent_id, owner=None, run_id=run_id)
+
+        try:
+            return await asyncio.to_thread(_query)
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
+
+    async def pause_subagent(self, conversation_id: str, agent_id: str) -> dict[str, Any]:
+        """
+        由用户主动暂停运行中的子代理, 保留可恢复检查点并唤醒主智能体说明情况
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - agent_id: 要暂停的持久子代理 ID
+
+        返回:
+        - 暂停后的状态描述或不可用/冲突错误
+        """
+        from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import AsyncSubagentControlTool
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        conv = self._conversations.get(conversation_id)
+        if conv is None:
+            return {"ok": False, "code": "context_unavailable", "error": "会话未在运行中，子代理已离线"}
+        manager = conv.session.tools_manager
+        tool = manager.tools.get("subagent_control")
+        guard = manager.effectiveness_guard
+        if (not isinstance(tool, AsyncSubagentControlTool) or not tool.is_enabled()
+                or (guard is not None and not guard("subagent_control"))):
+            return {"ok": False, "code": "context_unavailable", "error": "子代理控制工具当前未启用"}
+        try:
+            result = await tool.pause_by_user(agent_id)
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
+        self._broadcast(conv, {
+            "type": MSG_SUBAGENT_JOB_UPDATE,
+            "job_id": str(result.get("job_id") or agent_id),
+            "agent_id": agent_id,
+            "status": str(result.get("status") or "interrupted"),
+            "paused_by_user": True,
+        })
+        return result
+
+    async def _ensure_conversation_runtime(self, conversation_id: str) -> _Conversation | None:
+        """获取内存中的会话实例, 必要时按已持久化会话 ID 恢复"""
+        self._ensure_conversation_exists(conversation_id)
+        conv = self._conversations.get(conversation_id)
+        if conv is not None:
+            return conv
+        try:
+            return await self._resume_conversation(conversation_id)
+        except ValueError:
+            return None
+
+    async def get_workspace_changes(
+        self,
+        conversation_id: str,
+        *,
+        scope: str = "workspace",
+        task_id: str = "",
+        path: str = "",
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """
+        只读获取当前会话的 Git 工作区变更或按任务归属的文件变更清单
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - scope: 查询范围, 支持 workspace 或 task
+        - task_id: scope=task 时的目标任务 ID, 缺省取最近有变更的任务
+        - path: 可选相对路径筛选
+        - offset: scope=task 时的分页偏移
+
+        返回:
+        - 含变更列表, 任务摘要及可撤销状态的字典
+        """
+        if scope not in ("workspace", "task"):
+            return {"ok": False, "scope": scope, "error": "scope 仅支持 workspace 或 task"}
+        conv = await self._ensure_conversation_runtime(conversation_id)
+        if conv is None:
+            return {"ok": False, "scope": scope, "error": "会话暂不可用"}
+        from satrap.expend.plugins.satrap_coding.tools.paths import _tool_root
+        from satrap.expend.plugins.satrap_coding.tools.workspace_diff import AsyncWorkspaceDiffTool
+
+        manager = conv.session.tools_manager
+        diff_tool = manager.tools.get("workspace_diff")
+        if not isinstance(diff_tool, AsyncWorkspaceDiffTool) or not diff_tool.is_enabled():
+            return {"ok": False, "scope": scope, "error": "编程工作区工具未启用或当前模型未配置工作区"}
+
+        def _collect_tasks(root: Path) -> list[dict[str, Any]]:
+            """汇总当前工作区下最近的执行任务及可撤销状态"""
+            task_changes = diff_tool._task_changes
+            if task_changes is None:
+                return []
+            summaries: list[dict[str, Any]] = []
+            with store_for_session(conv.session).connect() as db:
+                has_runs = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'"
+                ).fetchone()
+                if has_runs is None:
+                    return []
+                rows = db.execute(
+                    "SELECT id, status, created_at FROM agent_runs WHERE scope=? ORDER BY created_at DESC LIMIT 30",
+                    (conv.session.ctx.conversation_id,),
+                ).fetchall()
+            for row in rows:
+                run_id = str(row["id"])
+                try:
+                    entries = task_changes.read(root, run_id)
+                except ValueError:
+                    continue
+                if not entries:
+                    continue
+                undoable = False
+                undone = False
+                try:
+                    undo_state = task_changes.undo(root, run_id).read()
+                    if undo_state is not None:
+                        undone = undo_state.get("receipt") is not None
+                        undoable = (
+                            not undone
+                            and not undo_state.get("pending")
+                            and not undo_state.get("blocked")
+                            and bool(undo_state.get("paths"))
+                        )
+                except (OSError, ValueError):
+                    pass
+                preview_paths = [str(item.get("new_path") or item.get("path") or "") for item in entries[:4]]
+                summaries.append({
+                    "task_id": run_id,
+                    "status": str(row["status"]),
+                    "created_at": float(row["created_at"]),
+                    "file_count": len(entries),
+                    "files_preview": [item for item in preview_paths if item],
+                    "undoable": undoable,
+                    "undone": undone,
+                })
+            return summaries
+
+        try:
+            root = await asyncio.to_thread(_tool_root, diff_tool)
+            tasks = await asyncio.to_thread(_collect_tasks, root)
+        except (OSError, ValueError) as error:
+            return {"ok": False, "scope": scope, "error": str(error), "tasks": []}
+
+        if scope == "task":
+            target_task = task_id.strip() or (str(tasks[0]["task_id"]) if tasks else "")
+            if not target_task:
+                return {
+                    "ok": True,
+                    "scope": "task",
+                    "task_id": "",
+                    "changes": [],
+                    "next_offset": None,
+                    "tasks": tasks,
+                    "undoable": False,
+                    "undone": False,
+                }
+            raw = await diff_tool.execute(path=path, scope="task", task_id=target_task, offset=offset)
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return {"ok": False, "scope": "task", "task_id": target_task, "error": raw, "tasks": tasks}
+            matched = next((item for item in tasks if item["task_id"] == target_task), None)
+            return {
+                "ok": True,
+                **parsed,
+                "tasks": tasks,
+                "undoable": bool(matched and matched["undoable"]),
+                "undone": bool(matched and matched["undone"]),
+            }
+
+        raw = await diff_tool.execute(path=path, scope="workspace")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "scope": "workspace", "error": raw, "tasks": tasks}
+        return {"ok": True, **parsed, "tasks": tasks}
+
+    @_exclusive_conversation_operation
+    async def undo_workspace_task(
+        self,
+        conversation_id: str,
+        task_id: str,
+        *,
+        operation: str = "preview",
+        preview_id: str = "",
+    ) -> dict[str, Any]:
+        """
+        由用户在前端触发预览或执行指定任务的文件安全撤销
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - task_id: 目标执行任务 ID
+        - operation: preview 预览或 apply 确认执行
+        - preview_id: apply 时须传入与最近预览一致的标识
+
+        返回:
+        - 含 ok, status, preview_id, files 等撤销回执的字典
+        """
+        if operation not in ("preview", "apply"):
+            return {"ok": False, "code": "invalid_request", "error": "operation 仅支持 preview 或 apply"}
+        conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
+        if conv is None:
+            return {"ok": False, "error": "会话不存在"}
+        if conv.task is not None and not conv.task.done():
+            return {"ok": False, "code": "workspace_busy", "error": "会话正在运行任务，请完成后再撤销"}
+        from satrap.expend.plugins.satrap_coding.tools.workspace_undo import AsyncWorkspaceUndoTool
+
+        undo_tool = conv.session.tools_manager.tools.get("workspace_undo")
+        if not isinstance(undo_tool, AsyncWorkspaceUndoTool) or not undo_tool.is_enabled():
+            return {"ok": False, "code": "workspace_unavailable", "error": "安全撤销工具当前未启用"}
+        return await undo_tool.run_for_user(task_id, operation=operation, preview_id=preview_id)
+
+    async def list_worktrees(self, conversation_id: str) -> dict[str, Any]:
+        """
+        列举当前会话绑定的 Git 项目下所有受管工作树状态
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+
+        返回:
+        - 含 supported 与 worktrees 列表的字典
+        """
+        conv = await self._ensure_conversation_runtime(conversation_id)
+        if conv is None:
+            return {"ok": True, "supported": False, "worktrees": []}
+        try:
+            store, source = self._worktree_store(conv)
+        except ValueError:
+            return {"ok": True, "supported": False, "worktrees": []}
+
+        records = await asyncio.to_thread(store.list_records, source)
+
+        def _active_worktrees() -> set[str]:
+            """查询仍被未终结任务或运行中 Shell 引用的工作树 ID"""
+            active_ids: set[str] = set()
+            with store_for_session(conv.session).connect() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'").fetchone():
+                    rows = db.execute(
+                        """SELECT DISTINCT json_extract(payload, '$.origin.worktree_id') AS wid
+                        FROM agent_runs WHERE scope=? AND status NOT IN ('completed','cancelled')""",
+                        (conv.session.ctx.conversation_id,),
+                    ).fetchall()
+                    active_ids.update(str(row["wid"]) for row in rows if row["wid"])
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coding_background_jobs'").fetchone():
+                    rows = db.execute(
+                        """SELECT DISTINCT worktree_id FROM coding_background_jobs
+                        WHERE scope=? AND worktree_id IS NOT NULL AND status IN ('starting','running','cancelling','interrupted')""",
+                        (conv.session.ctx.conversation_id,),
+                    ).fetchall()
+                    active_ids.update(str(row["worktree_id"]) for row in rows if row["worktree_id"])
+            return active_ids
+
+        in_use_ids = await asyncio.to_thread(_active_worktrees)
+        worktrees = [
+            {**item, "in_use": str(item["worktree_id"]) in in_use_ids}
+            for item in records
+        ]
+        return {"ok": True, "supported": True, "worktrees": worktrees}
 
     @_exclusive_conversation_operation
     async def retry(self, conversation_id: str, think: str | None = None, *, expected_model: str | None = None) -> dict[str, Any]:
@@ -4267,14 +4634,19 @@ class ChatService:
 
         def subagent_job_notifier(job_id: str, status: str) -> None:
             """
-            在宿主循环广播当前会话的后台探索终态, 任务正文仍通过控制工具读取
+            在宿主循环广播当前会话的后台探索终态或用户暂停通知
 
             参数:
             - job_id: 会话内的后台任务标识
-            - status: 整批任务的终态
+            - status: 当前批次终态或暂停状态
             """
             if self._conversations.get(conv.conversation_id) is conv:
-                self._broadcast(conv, {"type": MSG_SUBAGENT_JOB_UPDATE, "job_id": job_id, "status": status})
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": job_id,
+                    "status": status,
+                    **({"paused_by_user": True} if ":pause:" in job_id else {}),
+                })
 
         conv.session.subagent_job_notifier = subagent_job_notifier
         conv.session.background_job_notifier = lambda notice: self._receive_background_job(conv, notice)
@@ -4374,11 +4746,14 @@ class ChatService:
                 config=config,
                 plugin_host=host,
             )
+            sidebar_panels = entry.frontend.sidebar_panels
+            has_multi_panels = len(sidebar_panels) > 1 or any(panel.id for panel in sidebar_panels)
             items.append({
                 "plugin": entry.name,
                 "version": entry.version,
                 "description": entry.description,
                 **({"sidebar": entry.frontend.sidebar.to_payload()} if entry.frontend.sidebar is not None else {}),
+                **({"sidebar_panels": [panel.to_payload() for panel in sidebar_panels]} if has_multi_panels else {}),
                 "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
                 "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
                 "data": state_result.get("data", {}),

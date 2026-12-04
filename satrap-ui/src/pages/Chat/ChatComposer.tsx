@@ -9,7 +9,7 @@ import {
   type ChangeEvent,
   type KeyboardEvent,
 } from 'react';
-import { ArrowUp, ChevronDown, Cpu, Paperclip, Square } from 'lucide-react';
+import { ArrowUp, ChevronDown, Cpu, GitBranch, Paperclip, Send, Square } from 'lucide-react';
 import type { PluginFrontendPluginItem } from '@/api/types';
 import { PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
 import { cn } from '@/utils/cn';
@@ -39,6 +39,11 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
   onToggleOptions: () => void;
   generating: boolean;
   modelReady: boolean;
+  steerable?: boolean;
+  onSteer?: (rawContent: string) => void | Promise<void>;
+  canUseWorktree?: boolean;
+  workspaceMode?: 'shared' | 'worktree';
+  onWorkspaceModeChange?: (mode: 'shared' | 'worktree') => void;
   onSend: (rawContent: string) => void | Promise<void>;
   onStop: () => void;
 }>(function ChatComposer({
@@ -58,6 +63,11 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
   onToggleOptions,
   generating,
   modelReady,
+  steerable = false,
+  onSteer,
+  canUseWorktree = false,
+  workspaceMode = 'shared',
+  onWorkspaceModeChange,
   onSend,
   onStop,
 }, ref) {
@@ -79,19 +89,25 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [input]);
 
-  // 键盘发送: Enter 发送, Shift+Enter 换行 (中文 IME 组合输入态下回车不误发送)
+  // 键盘发送: Enter 发送 (或生成中提交补充指令), Shift+Enter 换行 (中文 IME 组合输入态下回车不误发送)
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (isImeComposing(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        if (!hasPendingUserInput) void onSend(input);
+        if (hasPendingUserInput) return;
+        if (generating) {
+          if (steerable && onSteer && input.trim()) void onSteer(input);
+        } else {
+          void onSend(input);
+        }
       }
     },
-    [hasPendingUserInput, onSend, input],
+    [hasPendingUserInput, generating, steerable, onSteer, onSend, input],
   );
 
   const canSend = input.trim().length > 0 || pendingAttachmentsCount > 0;
+  const canSteer = generating && steerable && Boolean(onSteer) && input.trim().length > 0 && !hasPendingUserInput;
 
   return (
     <div className="surface surface-strong !rounded-[22px] p-2 transition-shadow duration-300 focus-within:!shadow-[var(--shadow-2),0_0_0_4px_rgb(var(--rgb-accent)/0.12)]">
@@ -110,8 +126,10 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
         onKeyDown={handleKeyDown}
         placeholder={hasPendingUserInput
           ? '请先回答上方的工具问题'
-          : '输入消息, Enter 发送, Shift+Enter 换行'}
-        disabled={hasPendingUserInput}
+          : generating
+            ? (steerable ? '生成中 · 输入补充指令, Enter 追加到下一模型请求' : '正在生成回复, 请稍候或点击停止…')
+            : '输入消息, Enter 发送, Shift+Enter 换行'}
+        disabled={hasPendingUserInput || (generating && !steerable)}
         rows={1}
         className="scroll block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14.5px] leading-7 text-fg outline-none placeholder:text-fg-4 disabled:opacity-50"
       />
@@ -136,6 +154,23 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
           <Cpu className="h-3 w-3 shrink-0" />
           <span className="truncate">{modelName}</span>
         </span>
+        {canUseWorktree && onWorkspaceModeChange && !generating && (
+          <button
+            type="button"
+            title={workspaceMode === 'worktree' ? '本轮将在独立 Git Worktree 中执行 (点击切回项目工作区)' : '本轮将直接在项目共享工作区执行 (点击切换为独立 Git Worktree)'}
+            aria-pressed={workspaceMode === 'worktree'}
+            onClick={() => onWorkspaceModeChange(workspaceMode === 'worktree' ? 'shared' : 'worktree')}
+            className={cn(
+              'chip inline-flex cursor-pointer items-center gap-1 transition-colors',
+              workspaceMode === 'worktree'
+                ? 'border-[rgb(var(--rgb-teal)/0.45)] bg-[rgb(var(--rgb-teal)/0.14)] text-teal'
+                : 'text-fg-2 hover:bg-glass-hover',
+            )}
+          >
+            <GitBranch className="h-3 w-3 shrink-0" />
+            <span>{workspaceMode === 'worktree' ? '独立 Worktree' : '项目工作区'}</span>
+          </button>
+        )}
         <PluginFrontendSlot
           items={chatBarItems}
           displayFilter="inline"
@@ -154,15 +189,34 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, {
             <ChevronDown className={cn('h-4 w-4 transition-transform duration-300', optionsOpen && 'rotate-180')} />
           </button>
           {generating ? (
-            <button
-              type="button"
-              title="停止生成"
-              aria-label="停止生成"
-              onClick={onStop}
-              className="grid h-9 w-9 place-items-center rounded-full border border-[var(--glass-border-strong)] bg-glass-hover text-fg transition hover:scale-105 active:scale-95"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              {steerable && onSteer && (
+                <button
+                  type="button"
+                  title="补充指令"
+                  aria-label="补充指令"
+                  disabled={!canSteer}
+                  onClick={() => void onSteer(input)}
+                  className={cn(
+                    'grid h-9 w-9 place-items-center rounded-full transition-all duration-300',
+                    canSteer
+                      ? 'bg-[rgb(var(--rgb-accent))] text-white shadow-[0_6px_20px_-4px_rgb(var(--rgb-accent)/0.8)] hover:scale-105 active:scale-95'
+                      : 'bg-glass-hover text-fg-4 opacity-50',
+                  )}
+                >
+                  <Send className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                title="停止生成"
+                aria-label="停止生成"
+                onClick={onStop}
+                className="grid h-9 w-9 place-items-center rounded-full border border-[var(--glass-border-strong)] bg-glass-hover text-fg transition hover:scale-105 active:scale-95"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </button>
+            </div>
           ) : (
             <button
               type="button"

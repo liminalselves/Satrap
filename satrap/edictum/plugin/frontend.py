@@ -31,6 +31,7 @@ from satrap.core.type.plugin.frontend import (
     POPOVER_MAX_ITEMS,
     SECTION_MAX_CHILDREN,
     SIDEBAR_ICONS,
+    SIDEBAR_MAX_PANELS,
     SLOT_MAX_ITEMS,
     TABLE_COLUMN_KINDS,
     VALID_TONES,
@@ -67,22 +68,94 @@ def _parse_non_negative_int(raw: object, field_name: str) -> int:
     return raw
 
 
-def _parse_sidebar(raw: object) -> FrontendSidebarMeta | None:
-    """解析并校验 frontend.sidebar 侧栏元数据"""
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError("frontend.sidebar 必须是字典")
-    spec = cast(dict[str, Any], raw)
+def _parse_single_sidebar_panel(
+    spec: dict[str, Any],
+    *,
+    actions: dict[str, FrontendActionDecl],
+    path_label: str,
+    require_id: bool,
+) -> FrontendSidebarMeta:
+    """解析单个侧栏目录面板声明"""
+    panel_id = str(spec.get("id") or "").strip()
+    if require_id:
+        if _ACTION_NAME_RE.fullmatch(panel_id) is None:
+            raise ValueError(f"{path_label}.id 不能为空且必须符合标识规范: {panel_id!r}")
+    elif panel_id and _ACTION_NAME_RE.fullmatch(panel_id) is None:
+        raise ValueError(f"{path_label}.id 非法: {panel_id!r}")
     title = str(spec.get("title") or "").strip()
     if not title:
-        raise ValueError("frontend.sidebar.title 不能为空")
+        raise ValueError(f"{path_label}.title 不能为空")
     description = str(spec.get("description") or "").strip()
     icon = str(spec.get("icon") or "puzzle").strip()
     if icon not in SIDEBAR_ICONS:
-        raise ValueError(f"frontend.sidebar.icon 非法: {icon!r}")
+        raise ValueError(f"{path_label}.icon 非法: {icon!r}")
     badge = str(spec.get("badge") or "").strip()
-    return FrontendSidebarMeta(title=title, description=description, icon=icon, badge=badge)
+    components: tuple[FrontendComponentDecl, ...] = ()
+    raw_components = spec.get("components")
+    if raw_components is not None:
+        if not isinstance(raw_components, list):
+            raise ValueError(f"{path_label}.components 必须是数组")
+        limit = SLOT_MAX_ITEMS["chat-sidebar"]
+        parsed_components = [
+            _parse_component(
+                comp,
+                slot="chat-sidebar",
+                actions=actions,
+                in_popover=False,
+                in_section=False,
+                path_label=f"{path_label}.components[{idx}]",
+            )
+            for idx, comp in enumerate(cast(list[object], raw_components))
+        ]
+        if len(parsed_components) > limit:
+            raise ValueError(f"{path_label}.components 最多允许 {limit} 项")
+        components = tuple(parsed_components)
+    return FrontendSidebarMeta(
+        id=panel_id,
+        title=title,
+        description=description,
+        icon=icon,
+        badge=badge,
+        components=components,
+    )
+
+
+def _parse_sidebar(
+    raw: object,
+    *,
+    actions: dict[str, FrontendActionDecl] | None = None,
+) -> tuple[FrontendSidebarMeta | None, tuple[FrontendSidebarMeta, ...]]:
+    """解析并校验 frontend.sidebar 单面板或多面板元信息"""
+    if raw is None:
+        return None, ()
+    if not isinstance(raw, dict):
+        raise ValueError("frontend.sidebar 必须是字典")
+    spec = cast(dict[str, Any], raw)
+    action_map = actions or {}
+    if "panels" not in spec:
+        meta = _parse_single_sidebar_panel(spec, actions=action_map, path_label="frontend.sidebar", require_id=False)
+        return meta, (meta,)
+    raw_panels = spec.get("panels")
+    if not isinstance(raw_panels, list) or not raw_panels:
+        raise ValueError("frontend.sidebar.panels 必须是非空数组")
+    if len(raw_panels) > SIDEBAR_MAX_PANELS:
+        raise ValueError(f"frontend.sidebar.panels 最多允许 {SIDEBAR_MAX_PANELS} 个面板")
+    panels: list[FrontendSidebarMeta] = []
+    seen_ids: set[str] = set()
+    for idx, raw_panel in enumerate(cast(list[object], raw_panels)):
+        if not isinstance(raw_panel, dict):
+            raise ValueError(f"frontend.sidebar.panels[{idx}] 必须是对象")
+        panel = _parse_single_sidebar_panel(
+            cast(dict[str, Any], raw_panel),
+            actions=action_map,
+            path_label=f"frontend.sidebar.panels[{idx}]",
+            require_id=True,
+        )
+        if panel.id in seen_ids:
+            raise ValueError(f"frontend.sidebar.panels 包含重复 id: {panel.id!r}")
+        seen_ids.add(panel.id)
+        panels.append(panel)
+    return panels[0], tuple(panels)
 
 
 def _parse_actions(raw: object) -> dict[str, FrontendActionDecl]:
@@ -313,11 +386,15 @@ def parse_frontend_spec(meta: Mapping[str, Any]) -> FrontendSpec | None:
     if frontend.get("enabled") is False:
         return None
 
-    sidebar = _parse_sidebar(frontend.get("sidebar"))
     actions = _parse_actions(frontend.get("actions"))
+    sidebar, sidebar_panels = _parse_sidebar(frontend.get("sidebar"), actions=actions)
     raw_slots = frontend.get("slots")
     if raw_slots is None:
-        return FrontendSpec(slots={}, actions=actions, sidebar=sidebar) if (actions or sidebar) else None
+        return (
+            FrontendSpec(slots={}, actions=actions, sidebar=sidebar, sidebar_panels=sidebar_panels)
+            if (actions or sidebar)
+            else None
+        )
     if not isinstance(raw_slots, dict):
         raise ValueError("frontend.slots 必须是字典")
 
@@ -354,8 +431,9 @@ def parse_frontend_spec(meta: Mapping[str, Any]) -> FrontendSpec | None:
     if "chat-sidebar" in slots and sidebar is None:
         fallback_title = str(meta.get("name") or "插件面板").strip() or "插件面板"
         sidebar = FrontendSidebarMeta(title=fallback_title)
+        sidebar_panels = (sidebar,)
 
-    return FrontendSpec(slots=slots, actions=actions, sidebar=sidebar)
+    return FrontendSpec(slots=slots, actions=actions, sidebar=sidebar, sidebar_panels=sidebar_panels)
 
 
 class PluginFrontendRuntime:

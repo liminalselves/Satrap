@@ -524,3 +524,110 @@ def test_plugin_host_ui_and_interaction_capabilities() -> None:
     assert standalone.environment_snapshot() is env
     assert standalone.interaction.available is False
     assert standalone.interaction.ask_sync("q") is None
+
+
+def test_multi_panel_sidebar_parsing_and_slot_payload(tmp_path: Path, monkeypatch: Any) -> None:
+    """frontend.sidebar.panels 多面板解析、图标白名单、去重校验及槽位透传"""
+    monkeypatch.setattr(control_server, "CONFIG_PATH", tmp_path / "satrap_cfg.json")
+    valid = parse_frontend_spec({
+        "name": "multi_panel",
+        "frontend": {
+            "actions": {"refresh": {"label": "刷新"}},
+            "sidebar": {
+                "panels": [
+                    {
+                        "id": "agents",
+                        "title": "子代理",
+                        "icon": "bot",
+                        "badge": "{active_count}",
+                        "components": [{"type": "line-item", "label": "运行中", "value": "{active_count}"}],
+                    },
+                    {
+                        "id": "changes",
+                        "title": "文件变更",
+                        "icon": "git-compare",
+                        "components": [{"type": "button", "label": "刷新", "action": "refresh"}],
+                    },
+                ],
+            },
+            "slots": {
+                "chat-sidebar": [{"type": "line-item", "label": "默认面板", "value": "ok"}],
+            },
+        },
+    })
+    assert valid is not None
+    assert valid.sidebar is not None and valid.sidebar.title == "子代理"
+    assert len(valid.sidebar_panels) == 2
+    assert valid.sidebar_panels[1].id == "changes"
+    assert valid.sidebar_panels[1].icon == "git-compare"
+    payload = valid.to_payload()
+    assert payload["sidebar"]["title"] == "子代理"
+    assert len(payload["sidebar_panels"]) == 2
+
+    with pytest.raises(ValueError, match="重复 id"):
+        parse_frontend_spec({
+            "frontend": {
+                "sidebar": {
+                    "panels": [
+                        {"id": "dup", "title": "A"},
+                        {"id": "dup", "title": "B"},
+                    ],
+                },
+            },
+        })
+
+    with pytest.raises(ValueError, match="非空数组"):
+        parse_frontend_spec({"frontend": {"sidebar": {"panels": []}}})
+
+    with pytest.raises(ValueError, match="icon"):
+        parse_frontend_spec({"frontend": {"sidebar": {"panels": [{"id": "p1", "title": "A", "icon": "evil"}]}}})
+
+    plugin_dir = tmp_path / "plugins"
+    _write_demo_plugin(
+        plugin_dir,
+        name="multi_ui",
+        meta_extra="""
+  sidebar:
+    panels:
+      - id: one
+        title: 面板一
+        icon: bot
+        components:
+          - type: line-item
+            label: 指标
+            value: "{val}"
+      - id: two
+        title: 面板二
+        icon: git-branch
+        components:
+          - type: badge
+            label: 状态
+            value: "就绪"
+  slots:
+    chat-sidebar:
+      - type: line-item
+        label: 默认
+        value: "{val}"
+""",
+        frontend_py="def get_frontend_data(context, config, *, plugin_host=None):\n    return {'val': '42'}\n",
+    )
+    catalog = PluginCatalog(preset_dir=plugin_dir, user_dir=tmp_path / "user_plugins")
+    registry = ChatPluginRegistry(state_path=tmp_path / "chat_plugins.json")
+    registry.catalog = catalog
+    registry.set_enabled("multi_ui", True)
+    model_mgr = ModelConfigManager(storage_path=tmp_path / "models.json")
+    model_mgr.set_llm_config(LLMConfig(name="deepseek", model="deepseek-chat", api_key="k"))
+    service = ChatService(
+        model_mgr,
+        registry,
+        chat_db_path=str(tmp_path / "chat.db"),
+        display_db_path=str(tmp_path / "display.db"),
+        storage_layout=StorageLayout(tmp_path / "data"),
+        settings=ChatSettingsStore(tmp_path / "chat_settings.json"),
+    )
+    slot_res = asyncio.run(service.get_plugin_frontend_slot("chat-sidebar"))
+    assert len(slot_res["items"]) == 1
+    item = slot_res["items"][0]
+    assert item["sidebar"]["title"] == "面板一"
+    assert len(item["sidebar_panels"]) == 2
+    assert [panel["id"] for panel in item["sidebar_panels"]] == ["one", "two"]

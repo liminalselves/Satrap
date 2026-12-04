@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 
+from satrap.core.log import logger
 from satrap.core.storage.file_lock import FileLock
 from satrap.core.storage.persist import atomic_write_text
 from satrap.core.file_access.paths import protection_reason
@@ -231,3 +232,47 @@ class WorktreeStore:
                 raise ValueError("工作树有修改、未跟踪文件或独立提交, 请先交付")
             self._git(Path(record.repository), "worktree", "remove", str(checkout))
             record_path.unlink()
+
+    def list_records(self, source: Path) -> list[dict[str, object]]:
+        """
+        列举当前会话针对 source 登记的受管工作树及其脏状态与独立提交摘要
+
+        参数:
+        - source: 原项目绑定目录
+
+        返回:
+        - 按最近更新时间倒序排列的工作树记录字典列表
+        """
+        if not self.directory.exists():
+            return []
+        files = sorted(self.directory.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        items: list[dict[str, object]] = []
+        for path in files:
+            worktree_id = path.stem
+            if re.fullmatch(r"[0-9a-f]{32}", worktree_id) is None:
+                continue
+            try:
+                record, _ = self.load(worktree_id, source)
+                checkout = self._checkout(worktree_id)
+                exists = checkout.exists()
+                changed_count = 0
+                dirty = False
+                has_commits = False
+                if exists:
+                    status_raw = self._git(checkout, "status", "--porcelain=v1", "--untracked-files=all")
+                    changed_lines = [line for line in status_raw.decode("utf-8", errors="replace").splitlines() if line.strip()]
+                    changed_count = len(changed_lines)
+                    dirty = changed_count > 0
+                    head = self._git(checkout, "rev-parse", "HEAD").decode("ascii").strip()
+                    has_commits = head != record.base_commit
+                items.append({
+                    **asdict(record),
+                    "exists": exists,
+                    "dirty": dirty,
+                    "changed_count": changed_count,
+                    "has_commits": has_commits,
+                    "updated_at": path.stat().st_mtime,
+                })
+            except (OSError, ValueError) as error:
+                logger.warning(f"[工作树] 跳过无效或不可用记录 {worktree_id}: {error}")
+        return items

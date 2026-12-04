@@ -302,9 +302,29 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
                 return self._jobs.start(request.tasks, agents, request.max_turns, request.timeout_seconds)
             if self._durable is not None:
                 async def run(index: int, text: str, agent: _AsyncCodingSubAgent) -> _ExploreResult:
-                    """为持久化前台任务获取会话共享名额"""
-                    async with self._slots:
-                        return await agent.run_persistent(index, text, request.max_turns, request.timeout_seconds)
+                    """为持久化前台任务获取会话共享名额并支持用户可恢复暂停"""
+                    assert agent.persistence is not None
+                    agent_id = str(agent.persistence[1]["id"])
+                    current_task = asyncio.current_task()
+                    if current_task is not None:
+                        self._jobs._foreground[agent_id] = (agent, current_task)
+                    try:
+                        async with self._slots:
+                            return await agent.run_persistent(index, text, request.max_turns, request.timeout_seconds)
+                    except asyncio.CancelledError:
+                        if agent._pause_requested:
+                            agent._pause_requested = False
+                            res = agent.persistent_result(index, text)
+                            res["paused_by_user"] = True
+                            res["error"] = (
+                                "已由用户手动暂停，状态已保存为可恢复检查点；"
+                                "请向用户说明当前进展，未经用户确认请勿重新委派。"
+                            )
+                            return res
+                        raise
+                    finally:
+                        if current_task is not None and self._jobs._foreground.get(agent_id) == (agent, current_task):
+                            self._jobs._foreground.pop(agent_id, None)
 
                 results = await asyncio.gather(*(
                     run(index, text, agent)

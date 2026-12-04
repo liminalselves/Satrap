@@ -564,6 +564,95 @@ class ChatHTTPServer(MiniHTTPServer):
             return 404, {"error": f"unknown plugin action: {action}"}
         return None
 
+    async def _route_workspace(self, method: str, path: str, clean: str, body: bytes) -> tuple[int, dict[str, Any]] | None:
+        """处理工作区变更、安全撤销、受管 Worktree 与子代理只读/暂停路由"""
+        svc = self.service
+        if method == "POST" and clean == "/api/chat/worktree":
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) or not payload[key]
+                                                    for key in ("conversation", "worktree_id", "operation")):
+                return 400, {"ok": False, "code": "invalid_request", "error": "缺少会话、工作树或操作"}
+            result = await svc.manage_worktree(payload["conversation"], payload["worktree_id"], payload["operation"])
+            return (200 if result.get("ok") else 400), result
+
+        if method == "GET" and clean == "/api/chat/worktrees":
+            conv = self._query_param(path, "conversation")
+            if not conv:
+                return 400, {"ok": False, "error": "缺少 conversation 参数"}
+            try:
+                return 200, await svc.list_worktrees(conv)
+            except KeyError as error:
+                return 404, {"ok": False, "error": str(error)}
+
+        if method == "GET" and clean == "/api/chat/workspace/changes":
+            conv = self._query_param(path, "conversation")
+            if not conv:
+                return 400, {"ok": False, "error": "缺少 conversation 参数"}
+            scope = self._query_param(path, "scope") or "workspace"
+            task_id = self._query_param(path, "task_id") or ""
+            rel_path = self._query_param(path, "path") or ""
+            try:
+                offset = max(0, int(self._query_param(path, "offset") or 0))
+            except ValueError:
+                return 400, {"ok": False, "error": "offset 参数无效"}
+            try:
+                return 200, await svc.get_workspace_changes(
+                    conv, scope=scope, task_id=task_id, path=rel_path, offset=offset,
+                )
+            except KeyError as error:
+                return 404, {"ok": False, "error": str(error)}
+
+        if method == "POST" and clean == "/api/chat/workspace/undo":
+            payload = json.loads(body or b"{}")
+            conv = str(payload.get("conversation") or "").strip() if isinstance(payload, dict) else ""
+            task_id = str(payload.get("task_id") or "").strip() if isinstance(payload, dict) else ""
+            operation = str(payload.get("operation") or "preview").strip() if isinstance(payload, dict) else "preview"
+            preview_id = str(payload.get("preview_id") or "").strip() if isinstance(payload, dict) else ""
+            if not conv or not task_id:
+                return 400, {"ok": False, "code": "invalid_request", "error": "缺少 conversation 或 task_id 参数"}
+            result = await svc.undo_workspace_task(conv, task_id, operation=operation, preview_id=preview_id)
+            code = str(result.get("code") or result.get("error_type") or "")
+            status = 200 if result.get("ok") else (409 if code in {
+                "workspace_busy", "stale_preview", "undo_conflict", "not_undoable", "task_busy",
+            } else 400)
+            return status, result
+
+        if method == "GET" and clean == "/api/chat/subagents":
+            conv = self._query_param(path, "conversation")
+            if not conv:
+                return 400, {"ok": False, "error": "缺少 conversation 参数"}
+            try:
+                limit = max(1, min(100, int(self._query_param(path, "limit") or 30)))
+            except ValueError:
+                return 400, {"ok": False, "error": "limit 参数无效"}
+            cursor = self._query_param(path, "cursor")
+            try:
+                return 200, await svc.list_subagents(conv, limit=limit, cursor=cursor)
+            except KeyError as error:
+                return 404, {"ok": False, "error": str(error)}
+
+        if method == "POST" and clean == "/api/chat/subagents/pause":
+            payload = json.loads(body or b"{}")
+            conv = str(payload.get("conversation") or "").strip() if isinstance(payload, dict) else ""
+            agent_id = str(payload.get("agent_id") or "").strip() if isinstance(payload, dict) else ""
+            if not conv or not agent_id:
+                return 400, {"ok": False, "error": "缺少 conversation 或 agent_id 参数"}
+            result = await svc.pause_subagent(conv, agent_id)
+            return (200 if result.get("ok") else 409), result
+
+        if method == "GET" and clean.startswith("/api/chat/subagents/"):
+            agent_id = unquote(clean.removeprefix("/api/chat/subagents/")).strip()
+            conv = self._query_param(path, "conversation")
+            if not conv or not agent_id:
+                return 400, {"ok": False, "error": "缺少 conversation 或 agent_id 参数"}
+            run_id = self._query_param(path, "run_id")
+            try:
+                result = await svc.get_subagent_detail(conv, agent_id, run_id=run_id)
+            except KeyError as error:
+                return 404, {"ok": False, "error": str(error)}
+            return (200 if result.get("ok") else 404), result
+        return None
+
     async def _route(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]]:
         svc = self.service
         operation_status = self.application_status(method, path)
@@ -942,14 +1031,6 @@ class ChatHTTPServer(MiniHTTPServer):
             )
             return (200 if result.get("ok") else 400), result
 
-        if method == "POST" and clean == "/api/chat/worktree":
-            payload = json.loads(body or b"{}")
-            if not isinstance(payload, dict) or any(not isinstance(payload.get(key), str) or not payload[key]
-                                                    for key in ("conversation", "worktree_id", "operation")):
-                return 400, {"ok": False, "code": "invalid_request", "error": "缺少会话、工作树或操作"}
-            result = await svc.manage_worktree(payload["conversation"], payload["worktree_id"], payload["operation"])
-            return (200 if result.get("ok") else 400), result
-
         if method == "POST" and clean == "/api/chat/steer":
             payload = json.loads(body or b"{}")
             steer_fields = ("conversation", "client_message_id", "text")
@@ -960,6 +1041,10 @@ class ChatHTTPServer(MiniHTTPServer):
             result = svc.steer(payload["conversation"].strip(), payload["expected_turn_id"],
                                payload["expected_variant_index"], payload["client_message_id"], payload["text"])
             return (200 if result.get("ok") else 400 if result.get("code") == "invalid_request" else 409), result
+
+        workspace_route = await self._route_workspace(method, path, clean, body)
+        if workspace_route is not None:
+            return workspace_route
 
         if method == "POST" and clean == "/api/chat/ask-user/answer":
             payload = json.loads(body or b"{}")

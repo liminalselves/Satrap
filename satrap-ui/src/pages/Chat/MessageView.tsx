@@ -6,7 +6,9 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   Gauge,
+  GitBranch,
   GitFork,
   Loader2,
   RotateCcw,
@@ -65,19 +67,38 @@ function ToolStatusIcon({ success }: { success: boolean | null }) {
   return <XCircle className="h-3 w-3 text-red" />;
 }
 
-function ToolChipRow({ tools }: { tools: ToolCall[] }) {
+function ToolChipRow({
+  tools,
+  onOpenSubagent,
+}: {
+  tools: ToolCall[];
+  onOpenSubagent?: (agentId?: string) => void;
+}) {
   return (
     <div className="flex w-full max-w-full flex-wrap gap-1.5">
-      {tools.map((tool, index) => (
-        <div
-          key={tool.call_id || `${tool.seq}-${index}`}
-          className="tint-teal inline-flex max-w-full items-center gap-2 rounded-full border border-[rgb(var(--tint)/0.2)] bg-[rgb(var(--tint)/0.08)] py-1 pl-1.5 pr-2.5 text-xs"
-        >
-          <span className="grid h-5 w-5 flex-none place-items-center rounded-full bg-[rgb(var(--tint)/0.16)] text-tint"><Wrench className="h-3 w-3" /></span>
-          <span className="truncate font-mono font-medium text-fg">{tool.name}</span>
-          <ToolStatusIcon success={tool.success} />
-        </div>
-      ))}
+      {tools.map((tool, index) => {
+        const isSubagent = tool.name === 'subagent' || tool.name === 'subagent_control';
+        return (
+          <div
+            key={tool.call_id || `${tool.seq}-${index}`}
+            className="tint-teal inline-flex max-w-full items-center gap-2 rounded-full border border-[rgb(var(--tint)/0.2)] bg-[rgb(var(--tint)/0.08)] py-1 pl-1.5 pr-2.5 text-xs"
+          >
+            <span className="grid h-5 w-5 flex-none place-items-center rounded-full bg-[rgb(var(--tint)/0.16)] text-tint"><Wrench className="h-3 w-3" /></span>
+            <span className="truncate font-mono font-medium text-fg">{tool.name}</span>
+            <ToolStatusIcon success={tool.success} />
+            {isSubagent && onOpenSubagent && (
+              <button
+                type="button"
+                onClick={() => onOpenSubagent()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[rgb(var(--rgb-accent)/0.14)] px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-[rgb(var(--rgb-accent)/0.24)]"
+              >
+                <Cpu className="h-3 w-3" />
+                查看子代理
+              </button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -202,6 +223,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry,
   onFork,
   onSelectVariant,
+  onOpenSubagent,
 }: {
   message: ChatMessage;
   conversationId: string;
@@ -209,6 +231,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry?: () => void;
   onFork?: (turnIndex: number) => void;
   onSelectVariant?: (turnIndex: number, variantIndex: number) => void;
+  onOpenSubagent?: (agentId?: string) => void;
 }) {
   const isUser = message.role === 'user';
   const variants = useMemo(
@@ -267,7 +290,33 @@ export const MessageBubble = memo(function MessageBubble({
     </div>
   );
 
+  if (isUser && message.turnSource === 'background') {
+    return (
+      <div
+        data-message-id={message.id}
+        data-turn-source="background"
+        className="chat-message-item flex justify-center py-0.5"
+      >
+        <div className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-full border border-line/70 bg-glass px-3 py-1 text-[11px] text-fg-2">
+          <Cpu className="h-3.5 w-3.5 text-teal" />
+          <span>后台任务已完成 · 自动续跑</span>
+          {message.worktreeId && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-fg-3">
+              <GitBranch className="h-2.5 w-2.5" />
+              {message.worktreeId.slice(0, 8)}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (isUser) {
+    const steerStatusLabel: Record<string, { text: string; cls: string }> = {
+      queued: { text: '排队中', cls: 'bg-[rgb(var(--rgb-accent)/0.14)] text-accent border-[rgb(var(--rgb-accent)/0.3)]' },
+      applied: { text: '已应用', cls: 'bg-[rgb(var(--rgb-teal)/0.14)] text-teal border-[rgb(var(--rgb-teal)/0.3)]' },
+      discarded: { text: '已忽略', cls: 'bg-surface-2 text-fg-4 border-line/60' },
+    };
     return (
       <div data-message-id={message.id} className="chat-message-item group flex justify-end">
         <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5 sm:max-w-[78%]">
@@ -282,6 +331,31 @@ export const MessageBubble = memo(function MessageBubble({
             <div className="rounded-[20px] rounded-br-md border border-[rgb(var(--rgb-accent)/0.35)] bg-[linear-gradient(135deg,rgb(var(--rgb-accent)/0.88),rgb(var(--rgb-accent)/0.66))] px-4 py-2.5 text-[14.5px] leading-7 text-white whitespace-pre-wrap break-words shadow-[0_10px_30px_-12px_rgb(var(--rgb-accent)/0.8),inset_0_1px_0_rgba(255,255,255,0.25)]">
               {message.content}
               {message.streaming && <span className="chat-caret" aria-hidden />}
+            </div>
+          )}
+          {message.worktreeId && (
+            <div className="inline-flex items-center gap-1 rounded-full border border-line/70 bg-glass px-2 py-0.5 text-[10.5px] text-fg-3">
+              <GitBranch className="h-3 w-3 text-teal" />
+              <span>独立 Worktree</span>
+              <span className="font-mono">{message.worktreeId.slice(0, 8)}</span>
+            </div>
+          )}
+          {message.turnInputs && message.turnInputs.length > 0 && (
+            <div className="flex max-w-full flex-col items-end gap-1" data-turn-inputs>
+              {message.turnInputs.map((input) => {
+                const badge = steerStatusLabel[input.status] ?? steerStatusLabel.queued;
+                return (
+                  <div
+                    key={input.input_id}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-line/70 bg-glass px-2.5 py-1 text-[11.5px] text-fg-2"
+                  >
+                    <span className={cn('shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] leading-none', badge.cls)}>
+                      {badge.text}
+                    </span>
+                    <span className="truncate">{input.text}</span>
+                  </div>
+                );
+              })}
             </div>
           )}
           {actions}
@@ -312,7 +386,7 @@ export const MessageBubble = memo(function MessageBubble({
                 return <ThinkingBlock key={`thinking-${group.index}`} thinking={group.content} live={message.streaming && group.index === message.segments!.length - 1} />;
               }
               if (group.type === 'tools') {
-                return <ToolChipRow key={`tools-${group.index}`} tools={group.tools} />;
+                return <ToolChipRow key={`tools-${group.index}`} tools={group.tools} onOpenSubagent={onOpenSubagent} />;
               }
               const isLastGroup = group.index === message.segments!.length - 1;
               return (
@@ -330,7 +404,7 @@ export const MessageBubble = memo(function MessageBubble({
               <ThinkingBlock thinking={message.thinking} live={message.streaming && !message.content} />
             )}
             {message.toolCalls && message.toolCalls.length > 0 && (
-              <ToolChipRow tools={message.toolCalls} />
+              <ToolChipRow tools={message.toolCalls} onOpenSubagent={onOpenSubagent} />
             )}
             {hasContent && (
               <div className="min-w-0 max-w-full text-[14.5px] leading-7 text-fg break-words">
@@ -370,6 +444,7 @@ export const ChatMessageList = memo(function ChatMessageList({
   onRetry,
   onFork,
   onSelectVariant,
+  onOpenSubagent,
 }: {
   messages: ChatMessage[];
   conversationId: string;
@@ -378,6 +453,7 @@ export const ChatMessageList = memo(function ChatMessageList({
   onRetry: () => void;
   onFork: (turnIndex: number) => void;
   onSelectVariant: (turnIndex: number, variantIndex: number) => void;
+  onOpenSubagent?: (agentId?: string) => void;
 }) {
   return (
     <div className="flex flex-col gap-6 md:gap-7">
@@ -395,6 +471,7 @@ export const ChatMessageList = memo(function ChatMessageList({
           onRetry={onRetry}
           onFork={onFork}
           onSelectVariant={onSelectVariant}
+          onOpenSubagent={onOpenSubagent}
         />
       ))}
     </div>

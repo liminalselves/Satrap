@@ -1,10 +1,13 @@
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import {
   Activity,
   ArrowLeft,
+  Bot,
   ChevronRight,
   Cpu,
   Folder,
+  GitBranch,
+  GitCompare,
   Layers,
   ListTodo,
   Puzzle,
@@ -13,24 +16,64 @@ import {
   X,
 } from 'lucide-react';
 import { interpolateTemplate, PluginFrontendSlot } from '@/components/common/PluginFrontendSlot';
-import { Badge } from '@/components/kit/Badge';
+import { Badge, type Tone } from '@/components/kit/Badge';
 import { cn } from '@/utils/cn';
-import type { PluginFrontendPluginItem } from '@/api/types';
+import type { PluginFrontendPluginItem, PluginFrontendSidebarMeta } from '@/api/types';
 
-const SIDEBAR_ICON_MAP = {
+export const SIDEBAR_ICON_MAP = {
   'list-todo': ListTodo,
   activity: Activity,
+  bot: Bot,
   cpu: Cpu,
   folder: Folder,
+  'git-branch': GitBranch,
+  'git-compare': GitCompare,
   terminal: Terminal,
   puzzle: Puzzle,
   sparkles: Sparkles,
   layers: Layers,
 } as const;
 
+export interface HostSidebarPanel {
+  id: string;
+  title: string;
+  description?: string;
+  icon: keyof typeof SIDEBAR_ICON_MAP;
+  badge?: string;
+  badgeTone?: Tone;
+  render: () => ReactNode;
+}
+
+interface PluginSidebarEntry {
+  key: string;
+  item: PluginFrontendPluginItem;
+  meta?: PluginFrontendSidebarMeta;
+}
+
+function buildPluginSidebarEntries(items: PluginFrontendPluginItem[]): PluginSidebarEntry[] {
+  const entries: PluginSidebarEntry[] = [];
+  for (const item of items) {
+    const panels = item.sidebar_panels;
+    if (panels && panels.length > 0) {
+      panels.forEach((panel, idx) => {
+        const key = `${item.plugin}:${panel.id || idx}`;
+        const scopedItem: PluginFrontendPluginItem =
+          panel.components && panel.components.length > 0
+            ? { ...item, sidebar: panel, components: panel.components }
+            : { ...item, sidebar: panel };
+        entries.push({ key, item: scopedItem, meta: panel });
+      });
+    } else {
+      entries.push({ key: item.plugin, item, meta: item.sidebar });
+    }
+  }
+  return entries;
+}
+
 export interface ChatRightSidebarProps {
   open: boolean;
   items: PluginFrontendPluginItem[];
+  hostPanels?: HostSidebarPanel[];
   activePlugin: string | null;
   elapsedLabel?: string;
   onSelectPlugin: (pluginName: string | null) => void;
@@ -42,25 +85,39 @@ export interface ChatRightSidebarProps {
   ) => Promise<void> | void;
 }
 
-/** 聊天右侧可伸缩插件工作区侧栏 (固定顶层工作区目录, 点击条目进入插件详情) */
+/** 聊天右侧可伸缩工作区侧栏 (固定顶层工作区目录, 混合宿主工作区面板与声明式插件详情) */
 export const ChatRightSidebar = memo(function ChatRightSidebar({
   open,
   items,
+  hostPanels = [],
   activePlugin,
   elapsedLabel,
   onSelectPlugin,
   onClose,
   onInvokeAction,
 }: ChatRightSidebarProps) {
-  if (items.length === 0) {
+  const pluginEntries = buildPluginSidebarEntries(items);
+  if (hostPanels.length === 0 && pluginEntries.length === 0) {
     return null;
   }
 
-  const selectedPlugin = activePlugin ? items.find((item) => item.plugin === activePlugin) ?? null : null;
-  const selectedTitle = selectedPlugin?.sidebar?.title || selectedPlugin?.plugin || '工作区';
-  const selectedBadge = selectedPlugin?.sidebar?.badge
-    ? interpolateTemplate(selectedPlugin.sidebar.badge, selectedPlugin.data)
-    : '';
+  const selectedHost = activePlugin ? hostPanels.find((panel) => panel.id === activePlugin) ?? null : null;
+  const selectedPluginEntry =
+    !selectedHost && activePlugin
+      ? pluginEntries.find((entry) => entry.key === activePlugin || entry.item.plugin === activePlugin) ?? null
+      : null;
+  const hasSelection = Boolean(selectedHost || selectedPluginEntry);
+  const selectedTitle =
+    selectedHost?.title ||
+    selectedPluginEntry?.meta?.title ||
+    selectedPluginEntry?.item.plugin ||
+    '工作区';
+  const selectedBadge = selectedHost
+    ? selectedHost.badge || ''
+    : selectedPluginEntry?.meta?.badge
+      ? interpolateTemplate(selectedPluginEntry.meta.badge, selectedPluginEntry.item.data)
+      : '';
+  const selectedBadgeTone: Tone = selectedHost?.badgeTone ?? 'accent';
 
   return (
     <>
@@ -83,7 +140,7 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
         <div className="flex h-full min-h-0 w-[320px] max-w-full flex-col">
           <div className="flex h-12 flex-none items-center justify-between gap-2 border-b border-line px-3">
             <div className="flex min-w-0 items-center gap-2">
-              {selectedPlugin && (
+              {hasSelection && (
                 <button
                   type="button"
                   title="返回侧栏目录"
@@ -95,10 +152,10 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
                 </button>
               )}
               <span className="truncate text-[13px] font-semibold text-fg">
-                {selectedPlugin ? selectedTitle : '工作区'}
+                {hasSelection ? selectedTitle : '工作区'}
               </span>
-              {selectedPlugin && selectedBadge && (
-                <Badge tone="accent" className="num flex-none text-[10px]">
+              {hasSelection && selectedBadge && (
+                <Badge tone={selectedBadgeTone} className="num flex-none text-[10px]">
                   {selectedBadge}
                 </Badge>
               )}
@@ -115,17 +172,47 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
           </div>
 
           <div className="scroll min-h-0 flex-1 overflow-y-auto p-3 custom-scrollbar">
-            {selectedPlugin ? (
+            {selectedHost ? (
+              selectedHost.render()
+            ) : selectedPluginEntry ? (
               <PluginFrontendSlot
-                items={[selectedPlugin]}
+                items={[selectedPluginEntry.item]}
                 compact
                 elapsedLabel={elapsedLabel}
                 onInvokeAction={onInvokeAction}
               />
             ) : (
               <div className="space-y-1.5">
-                {items.map((item) => {
-                  const meta = item.sidebar;
+                {hostPanels.map((panel) => {
+                  const Icon = SIDEBAR_ICON_MAP[panel.icon] ?? Puzzle;
+                  return (
+                    <button
+                      key={panel.id}
+                      type="button"
+                      onClick={() => onSelectPlugin(panel.id)}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <Icon className="h-4 w-4 shrink-0 text-accent" />
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-medium text-fg">{panel.title}</div>
+                          {panel.description && (
+                            <div className="truncate text-[11px] text-fg-3">{panel.description}</div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {panel.badge && (
+                          <Badge tone={panel.badgeTone ?? 'neutral'} className="num text-[10px]">
+                            {panel.badge}
+                          </Badge>
+                        )}
+                        <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
+                      </div>
+                    </button>
+                  );
+                })}
+                {pluginEntries.map(({ key, item, meta }) => {
                   const iconKey = (meta?.icon || 'puzzle') as keyof typeof SIDEBAR_ICON_MAP;
                   const Icon = SIDEBAR_ICON_MAP[iconKey] ?? Puzzle;
                   const title = meta?.title || item.plugin;
@@ -133,9 +220,9 @@ export const ChatRightSidebar = memo(function ChatRightSidebar({
                   const badge = meta?.badge ? interpolateTemplate(meta.badge, item.data) : '';
                   return (
                     <button
-                      key={item.plugin}
+                      key={key}
                       type="button"
-                      onClick={() => onSelectPlugin(item.plugin)}
+                      onClick={() => onSelectPlugin(key)}
                       className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-line/60 bg-glass px-3 py-2.5 text-left transition-colors hover:bg-glass-hover"
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
