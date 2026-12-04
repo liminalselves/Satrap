@@ -176,7 +176,7 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 
 | 分类 | 内容 |
 | --- | --- |
-| 对话 | 当前会话模型选择、思考强度、温度、系统提示词 |
+| 对话 | 当前会话模型选择、思考强度、最大工具迭代、温度、系统提示词 |
 | 模型管理 | 模型配置的新增 / 编辑 / 删除 |
 | 插件 | 插件清单与启停, 能力清单弹窗 (`PluginCapabilitiesModal`, 双层启停), 配置弹窗 (`PluginConfigModal`, 按 schema 渲染表单, 可跳转 `SessionPluginSettingsModal` 配置当前会话参数) |
 | 数据管理 | RAG 知识库 (`RagManager`)、长期记忆 (`MemoryPanel`)、会话历史 (`ChatHistoryManager`) 三个入口, 均叠层打开不关闭设置弹窗 |
@@ -188,3 +188,5 @@ Chat 使用保留平台实例 `chat` 的唯一 `platform.db`, 展示层和上下
 对话设置中的“使用内置 Agent 提示”默认关闭, 可与自定义系统提示词同时使用。开关只作用于当前会话, 首次发送前生效, 重启后恢复, Fork 继承后独立修改。生成期间不能切换。
 
 `GET/PUT /api/chat/default-agent-prompt?conversation=<id>` 读写 `default_agent_prompt_enabled` 布尔值; 新建、预加载和首次发送也接受同名字段。它不改变技能目录或迭代上限的收尾要求, 不将内置提示写入历史。
+
+“最大工具迭代”限制主 Agent 每轮对话的工具调用轮数。Chat 默认不限轮数，填 `0` 显式保存无限制，留空清除会话覆盖。设置在会话空闲时保存，重启后恢复，Fork 继承后可独立修改。恢复执行时沿用原任务保存的轮数。

@@ -827,30 +827,36 @@ async def test_default_agent_prompt_preload_isolation_restart_and_fork(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_max_iterations_setting_survives_preload_restart_fork_and_clear(tmp_path, monkeypatch):
-    """Chat 最大迭代在首条消息前生效, 持久化/重启/分支继承, null 还原定义默认, HTTP 拒绝非法值"""
+@pytest.mark.parametrize("initial_limit", [0, 3])
+async def test_max_iterations_setting_survives_preload_restart_fork_and_clear(tmp_path, monkeypatch, initial_limit):
+    """Chat 默认不限迭代, 首次发送支持零与正数, 会话覆盖可恢复与清除"""
     service = _make_service(tmp_path, monkeypatch)
     server = ChatHTTPServer(service)
     cid = await service.preload_conversation()
-    result = await service.send(cid, "hi", preload_settings={"max_iterations": 3})
+    assert (await service.get_max_iterations(cid))["max_iterations"] == 0
+    result = await service.send(cid, "hi", preload_settings={"max_iterations": initial_limit})
     assert result["ok"] is True
     await _wait_conversation_task(service, cid)
     session = _must_conversation(service, cid).session
-    assert session.default_max_iterations == 3 and session.configured_max_iterations == 10
-    assert (await service.get_max_iterations(cid))["max_iterations"] == 3
+    assert session.default_max_iterations == initial_limit and session.configured_max_iterations == 0
+    assert (await service.get_max_iterations(cid))["max_iterations"] == initial_limit
     assert (await service.set_max_iterations(cid, 5))["max_iterations"] == 5
     fork = await service.fork(cid, 1)
     assert fork["ok"] is True
     assert (await service.get_max_iterations(fork["conversation_id"]))["max_iterations"] == 5
-    status, _ = await server._route("PUT", f"/api/chat/max-iterations?conversation={cid}", b'{"max_iterations":"5"}')
-    assert status == 400
+    endpoint = f"/api/chat/max-iterations?conversation={cid}"
+    for invalid in (b'"5"', b'-1', b'false'):
+        status, _ = await server._route("PUT", endpoint, b'{"max_iterations":' + invalid + b'}')
+        assert status == 400
+    status, body = await server._route("PUT", endpoint, b'{"max_iterations":0}')
+    assert status == 200 and body["max_iterations"] == 0
     await service.close()
     resumed = _make_service(tmp_path, monkeypatch)
     try:
-        assert (await resumed.get_max_iterations(cid))["max_iterations"] == 5
-        assert (await resumed.get_max_iterations(fork["conversation_id"]))["max_iterations"] == 5
-        assert (await resumed.set_max_iterations(cid, None))["ok"] is True
-        assert (await resumed.get_max_iterations(cid))["max_iterations"] == 10
+        assert (await resumed.get_max_iterations(cid))["max_iterations"] == 0
+        fork_id = fork["conversation_id"]
+        assert (await resumed.get_max_iterations(fork_id))["max_iterations"] == 5
+        assert (await resumed.set_max_iterations(fork_id, None))["max_iterations"] == 0
     finally:
         await resumed.close()
 

@@ -107,14 +107,15 @@ async def test_request_environment_survives_tools_but_never_enters_history(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-async def test_request_environment_recovery_uses_original_snapshot(tmp_path: Path, asynchronous: bool, stream: bool) -> None:
+@pytest.mark.parametrize("iterations", [0, 1])
+async def test_request_environment_recovery_uses_original_snapshot(tmp_path: Path, asynchronous: bool, stream: bool, iterations: int) -> None:
     """中断后不接受新来源资料覆盖原轮快照, 执行记录保留快照但历史不保留"""
     from satrap.core.framework.Base.execution.engine import run_async, run_sync
     script = Script([TOOLS, RuntimeError("临时失败"), ANSWER])
     wf, _ = await make_workflow(tmp_path, script, asynchronous, True)
     blocks = (RequestContextBlock("environment", "group_chat", "原轮发言人甲"),)
     with pytest.raises(RuntimeError, match="临时失败"):
-        await invoke(wf, stream, 2, blocks)
+        await invoke(wf, stream, iterations, blocks)
     assert wf.last_run_id is not None
     restored = (RequestContextBlock("environment", "group_chat", "后来发言人乙"),)
     if isinstance(wf, AsyncModelWorkflowFramework):
@@ -122,6 +123,7 @@ async def test_request_environment_recovery_uses_original_snapshot(tmp_path: Pat
     else:
         assert run_sync(wf, run_id=wf.last_run_id, request_blocks=restored) == "完成"
     assert script.requests[1]["messages"] == script.requests[2]["messages"]
+    assert (script.requests[-1]["tools"] is None) == (iterations > 0)
     assert "原轮发言人甲" in str(script.requests[-1]) and "后来发言人乙" not in str(script.requests[-1])
     assert "原轮发言人甲" not in str(stored_history(wf))
 
@@ -280,10 +282,10 @@ def stored_history(wf: Workflow) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("recoverable", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("iterations", [1, 2])
+@pytest.mark.parametrize("iterations", [0, 1, 2])
 async def test_iterations_thinking_and_atomic_history(tmp_path: Path, asynchronous: bool, recoverable: bool, stream: bool, iterations: int) -> None:
-    """验证各入口共用轮数上限, 思考参数与整轮提交约定"""
-    rounds = iterations
+    """验证各入口共用有限和无限轮数约定, 以及思考参数与整轮提交"""
+    rounds = iterations or 12
     script = Script([TOOLS] * rounds + [ANSWER])
     wf, events = await make_workflow(tmp_path, script, asynchronous, recoverable)
     original = copy.deepcopy(wf.ctx.get_context())
@@ -291,9 +293,10 @@ async def test_iterations_thinking_and_atomic_history(tmp_path: Path, asynchrono
     assert len(script.requests) == rounds + 1
     assert all(request["thinking"] == "high" for request in script.requests)
     assert all(request["tools"] for request in script.requests[:-1])
-    assert script.requests[-1]["tools"] is None
+    assert (script.requests[-1]["tools"] is None) == (iterations > 0)
     final_messages = script.requests[-1]["messages"]
-    assert FINAL_RESPONSE_PROMPT in next(message["content"] for message in final_messages if message["role"] == "system")
+    has_final_prompt = any(message["role"] == "system" and FINAL_RESPONSE_PROMPT in message["content"] for message in final_messages)
+    assert has_final_prompt == (iterations > 0)
     assert all("已达到最大工具调用尝试次数" not in str(message) for message in final_messages)
     assert all(history == original for history in script.histories)
     assert [text for role, text in stored_history(wf) if role == "user"].count("新输入") == 1

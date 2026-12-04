@@ -471,18 +471,18 @@ export function ChatSettingsModal({
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <div className="text-sm font-medium text-fg">最大工具迭代</div>
-                    <div className="text-xs text-fg-3">单轮对话中模型最多调用工具的次数, 留空沿用会话配置默认</div>
+                    <div className="text-xs text-fg-3">单轮对话中主 Agent 的工具调用轮数上限，填 0 或留空均为无限制</div>
                   </div>
                   <NumericInput
                     allowEmpty
-                    min={1}
+                    min={0}
                     step={1}
                     placeholder="默认"
                     aria-label="最大工具迭代"
                     value={settings.maxIterations ?? ''}
                     onValueChange={(next) => {
                       if (next === undefined) { onChange('maxIterations', undefined); return; }
-                      if (!Number.isInteger(next) || next < 1) return;
+                      if (!Number.isInteger(next) || next < 0) return;
                       onChange('maxIterations', next);
                     }}
                     className="!h-8 w-20 flex-none text-right"

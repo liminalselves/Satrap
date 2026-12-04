@@ -27,8 +27,8 @@ def normalize_session_settings(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("command_history_enabled 必须是布尔值")
     if "max_iterations" in normalized:
         value = normalized["max_iterations"]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValueError("max_iterations 必须是正整数")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("max_iterations 必须是非负整数")
     thinking = normalized.get("thinking", "default")
     if not isinstance(thinking, str) or thinking not in THINKING_LEVELS:
         raise ValueError("thinking 必须是 default/off/minimal/low/medium/high/xhigh/max/ultra")

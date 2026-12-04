@@ -238,7 +238,7 @@ def create_default_edictum_type_registry() -> EdictumTypeRegistry:
             "default_agent_prompt_enabled": {"type": "boolean", "default": False},
             "thinking": {"type": "string", "enum": ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
             "command_history_enabled": {"type": "boolean"},
-            "max_iterations": {"type": "integer", "minimum": 1},
+            "max_iterations": {"type": "integer", "minimum": 0},
             "model_params": {
                 "type": "object", "additionalProperties": False,
                 "properties": {

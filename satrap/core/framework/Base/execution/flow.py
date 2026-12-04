@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
+from itertools import count
 from typing import Any, Callable, Generator
 
 from satrap.core.utils.context import add_bot_message, add_tools_call_flow, clear_reasoning_content
@@ -41,7 +42,7 @@ def agent_flow(
 
     参数:
     - user_input: 本轮用户输入, None 表示兼容执行器的用户消息已在历史中
-    - max_iterations: 最大工具调用轮数, 非正数按 1 处理
+    - max_iterations: 最大工具调用轮数, 0 表示不限轮数, 负数按 1 处理
     - take_followups: 每次请求模型前取走排队的补充输入, None 表示没有额外输入
     - continue_after_reply: 有剩余预算时决定是否继续, 参数为下一个模型步骤键
 
@@ -49,10 +50,12 @@ def agent_flow(
     - 接收步骤结果的生成器, 完成时返回本轮消息和最终回答, 最终阶段仍调用工具时抛出 ModelProtocolError
     """
     messages: list[dict[str, Any]] = [] if user_input is None else [{"role": "user", "content": user_input}]
-    for iteration in range(max(1, max_iterations) + 1):
+    limit = None if max_iterations == 0 else max(1, max_iterations)
+    iterations = count() if limit is None else range(limit + 1)
+    for iteration in iterations:
         if take_followups is not None:
             messages.extend({"role": "user", "content": text} for text in take_followups())
-        final = iteration >= max(1, max_iterations)
+        final = iteration == limit
         response = yield ModelStep(f"model:{iteration}", messages, final)
         if response.get("type") == "tools_call" and response.get("finish_reason") == "length":
             raise ModelProtocolError(

@@ -179,7 +179,7 @@ class ModelWorkflowFramework(_WorkflowCore):
         参数:
         - model_response: 已获取的首次模型响应, 用户消息由调用方预先写入上下文
         - callback: 是否回传模型内容, 默认 False
-        - max_iterations: 最大工具轮数, 默认 10, 非正数按 1 处理
+        - max_iterations: 最大工具轮数, 默认 10, 0 表示不限轮数, 负数按 1 处理
         - img_urls: 附加图片地址, 默认 None
         - thinking: 后续模型请求的思考强度, 默认 default 不发送思考参数
         - video_urls: 视频来源列表, 默认 None
@@ -238,7 +238,7 @@ class ModelWorkflowFramework(_WorkflowCore):
         参数:
         - user_input: 本轮用户输入
         - callback: 是否回传模型内容, 默认 True
-        - max_iterations: 最大工具轮数, 默认 10, 非正数按 1 处理
+        - max_iterations: 最大工具轮数, 默认 10, 0 表示不限轮数, 负数按 1 处理
         - img_urls: 附加图片地址, 默认 None, 保留既有位置参数调用
         - thinking: 模型思考强度, 默认 default 不发送思考参数, 仅可通过关键字传入
 
@@ -319,7 +319,7 @@ class ModelWorkflowFramework(_WorkflowCore):
         参数:
         - user_input: 本轮用户输入
         - callback: 是否回传模型内容, 默认 True
-        - max_iterations: 最大工具轮数, 默认 10, 非正数按 1 处理
+        - max_iterations: 最大工具轮数, 默认 10, 0 表示不限轮数, 负数按 1 处理
         - thinking: 模型思考强度, 默认 default 不发送思考参数
         - img_urls: 附加图片地址, 默认 None
 
@@ -350,7 +350,7 @@ class ModelWorkflowFramework(_WorkflowCore):
         参数:
         - user_input: 用户输入
         - callback: 回调函数
-        - max_iterations: 最大迭代次数
+        - max_iterations: 最大迭代次数, 0 表示不限轮数
         - img_urls: 图片 URL 列表
         - video_urls: 视频来源列表, 默认 None
 
@@ -392,7 +392,7 @@ class ModelWorkflowFramework(_WorkflowCore):
         参数:
         - user_input: 用户输入
         - callback: 是否回调回复, 默认开启
-        - max_iterations: 最大迭代次数, 默认 10
+        - max_iterations: 最大迭代次数, 默认 10, 0 表示不限轮数
         - thinking: 模型思考强度, 默认 default 不发送思考参数
         - img_urls: 随请求发送的图片 URL 列表
         - video_urls: 视频来源列表, 默认 None

@@ -120,6 +120,8 @@ from satrap.core.config.conversation_data import ConversationDataConflict
 from satrap.core.config.conversation_runtime import perform_data_operation
 
 _ACTIVE_CATALOG_SNAPSHOT: ContextVar[PluginCatalog | None] = ContextVar("chat_active_catalog_snapshot", default=None)
+_DEFAULT_CHAT_MAX_ITERATIONS = 0
+"""Chat 主智能体没有会话覆盖时不限工具调用轮数"""
 
 
 def build_llm(cfg: LLMConfig) -> AsyncLLM:
@@ -836,13 +838,13 @@ class ChatService:
 
         参数:
         - conversation_id: 当前 Chat 会话 ID
-        - value: 正整数上限, None 清除覆盖还原会话定义默认
+        - value: 非负整数上限, 0 表示不限轮数, None 清除覆盖还原默认
 
         返回:
         - 已保存或还原后的最大迭代次数
         """
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
-            raise ValueError("max_iterations 必须是正整数或 null")
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError("max_iterations 必须是非负整数或 null")
         conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
         if conv is None:
             raise ValueError("会话不存在")
@@ -1537,6 +1539,7 @@ class ChatService:
             "thinking_callback": on_thinking,
             "enable_checkpoint": False,
             "recoverable": True,
+            "max_iterations": _DEFAULT_CHAT_MAX_ITERATIONS,
             "default_agent_prompt_enabled": default_agent_prompt_enabled,
         }
         if system_prompt:
@@ -2170,6 +2173,7 @@ class ChatService:
             "thinking_callback": on_thinking,
             "enable_checkpoint": False,
             "recoverable": True,
+            "max_iterations": _DEFAULT_CHAT_MAX_ITERATIONS,
         }
         if self._chat_db_path:
             session_kwargs["db_path"] = self._chat_db_path
@@ -2347,8 +2351,8 @@ class ChatService:
 
             if "max_iterations" in settings:
                 value = settings["max_iterations"]
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise ValueError("max_iterations 必须是正整数")
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError("max_iterations 必须是非负整数")
                 store = conv.session.plugin_override_store
                 if store is None:
                     raise ValueError("会话覆盖存储尚未就绪")
@@ -3337,8 +3341,9 @@ class ChatService:
         session.command_history_enabled = session.plugin_override_store.read(session.session_id, "session.commands")["overrides"].get("command_history_enabled", False)
         session.default_agent_prompt_enabled = session.plugin_override_store.read(session.session_id, "session.agent_prompt")["overrides"].get("default_agent_prompt_enabled", session.default_agent_prompt_enabled)
         engine_overrides = session.plugin_override_store.read(session.session_id, "session.engine")["overrides"]
-        if type(engine_overrides.get("max_iterations")) is int and engine_overrides["max_iterations"] >= 1:
-            session.default_max_iterations = engine_overrides["max_iterations"]
+        max_iterations = engine_overrides.get("max_iterations")
+        if type(max_iterations) is int and max_iterations >= 0:
+            session.default_max_iterations = max_iterations
         session.plugin_model_manager = self._model_cfg
         session.storage_layout = self._storage
         session.storage_platform_id = self._platform_id

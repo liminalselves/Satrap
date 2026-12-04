@@ -83,7 +83,7 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         - thinking: 默认思考强度, 默认 default 不发送思考参数; run 可逐次覆盖
         - command_history_enabled: 是否记录命令及回复到模型上下文, 默认 False
         - model_params: temperature/top_p/max_tokens 的会话覆盖, 默认 None 继承模型配置
-        - max_iterations: 默认最大工具迭代次数, 默认 10; run 可逐次覆盖
+        - max_iterations: 默认最大工具迭代次数, 默认 10, 0 表示不限轮数; run 可逐次覆盖
         - tools: 初始工具列表, 默认 None 表示不预注册工具
         - content_callback: 内容回调, 用于模型与命令输出, 默认 None 表示不回调
         - db_path: 上下文, 检查点与执行记录数据库路径, 默认使用 get_db_path() 返回的路径
@@ -264,7 +264,7 @@ class AsyncSimpleSession(AsyncSession, _SessionFeatures):
         - user_input: 用户输入
         - img_urls: 图片 URL 列表 (多模态)
         - thinking: 模型思考强度, 默认 None 使用会话配置, 流式和非流式均支持
-        - max_iterations: 最大工具调用迭代次数, 默认 None 使用会话配置
+        - max_iterations: 最大工具调用迭代次数, 0 表示不限轮数, 默认 None 使用会话配置
         - video_urls: 视频来源列表, 默认 None
 
         处理器语义 (与同步版一致): 短路/改写/隔离/超时/finally, 见 SimpleSession.run

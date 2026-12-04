@@ -215,7 +215,7 @@ def execute(
     - thinking: 模型思考强度, 默认 default 不发送思考参数
     - img_urls: 附加图片地址, 默认 None
     - video_urls: 附加视频地址, 默认 None
-    - max_iterations: 最大工具轮数, 默认 10, 非正数按 1 处理
+    - max_iterations: 最大工具轮数, 默认 10, 0 表示不限轮数, 负数按 1 处理
     - recoverable: 是否记录执行步骤, 默认 True; workflow 入口显式传入自身配置
     - initial_response: 已取得的首次模型响应, 默认 None, 仅用于非持久化兼容执行
     - request_blocks: 本轮固定资料, 默认空元组, 恢复时使用任务保存的快照
