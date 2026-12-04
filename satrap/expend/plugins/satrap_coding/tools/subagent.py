@@ -27,13 +27,13 @@ from .sync_read import GlobFilesTool, GrepFilesTool, ListDirTool, ReadFileTool
 from .code_nav import AsyncCodeNavTool, CodeNavTool
 from .approval import _parse_integer_argument
 from .constants import _SUBAGENT_PROMPT
+from .subagent_models import SubagentModels, SubagentRole
 from .subagent_store import SubagentControlError, SubagentStore
 
 from satrap.core.log import logger
 
 _LLMT = TypeVar("_LLMT", LLM, AsyncLLM)
 _ManagerT = TypeVar("_ManagerT", ToolsManager, AsyncToolsManager)
-_SubagentRole = Literal["explore", "worker"]
 _MAX_TASKS = 32
 _EXPLORE_TIMEOUT_SECONDS = 120
 _MAX_EXPLORE_TIMEOUT_SECONDS = 3 * 60 * 60
@@ -58,7 +58,7 @@ class _SubagentRequest:
     """任务正文, 顺序与调用者输入一致"""
     batch: bool
     """是否以数组传入, 决定返回结构"""
-    role: _SubagentRole
+    role: SubagentRole
     """解析默认值后的工具范围和执行角色"""
     max_turns: int
     """单项任务的工具迭代轮数上限"""
@@ -83,6 +83,14 @@ class _ExploreResult(TypedDict):
     """持久化子会话的标识"""
     run_id: NotRequired[str]
     """负责生成本项结果的执行轮次"""
+    messages: NotRequired[list[dict[str, str]]]
+    """本轮收到的补充指令标识及其处理状态"""
+    step_id: NotRequired[str]
+    """结果未知且需要用户确认的工具检查点标识"""
+    model_config: NotRequired[str]
+    """持久子会话显式选择的模型配置名称"""
+    model: NotRequired[str]
+    """建立子会话时实际使用的上游模型标识"""
 
 
 class _SubAgentToolCore(_ToolBase):
@@ -111,6 +119,25 @@ class _SubAgentToolCore(_ToolBase):
     }
     """向模型公开的角色选择, 工具白名单和执行限制"""
 
+    def __init__(self, *, role_models: SubagentModels | None = None) -> None:
+        """
+        初始化当前安装代次可见的委派角色
+
+        参数:
+        - role_models: 当前插件模型设置, 独立工具省略时沿用父模型
+        """
+        super().__init__()
+        self._role_models = role_models or SubagentModels({}, None)
+        """为每个委派角色解析可用模型"""
+        if self._role_models.expose_advance_worker:
+            self.params_dict = {
+                **self.params_dict,
+                "role": {"type": "string", "enum": ["explore", "worker", "advance_worker"],
+                         "description": "explore 只读调研, worker 和 advance_worker 均为单项执行并沿用父会话审批, "
+                                        "省略时单项用 worker, 数组用 explore"},
+            }
+            self.description = f"{self.description} advance_worker 同样用于单项实现并沿用父会话审批。"
+
     @staticmethod
     def _prepare_request(
         task: str | list[str], role: str, max_turns: int | float | str, timeout_seconds: int | None,
@@ -120,7 +147,7 @@ class _SubAgentToolCore(_ToolBase):
 
         参数:
         - task: 单项任务文本或按顺序提供的独立任务数组
-        - role: 指定 explore 或 worker, 空字符串表示按输入形态选择
+        - role: 指定 explore、worker 或 advance_worker, 空字符串表示按输入形态选择
         - max_turns: 单项工具迭代轮数限制
         - timeout_seconds: 可选探索时限, 省略时使用默认秒数
 
@@ -137,10 +164,10 @@ class _SubAgentToolCore(_ToolBase):
         if not 1 <= len(tasks) <= _MAX_TASKS or any(not isinstance(text, str) or not text.strip() for text in tasks):
             raise ValueError(f"task 必须包含 1 至 {_MAX_TASKS} 项非空任务文本")
         selected = role or ("explore" if batch else "worker")
-        if selected not in ("explore", "worker"):
-            raise ValueError("role 必须是 explore 或 worker")
-        if selected == "worker" and (batch or timeout_seconds is not None):
-            raise ValueError("worker 仅支持单项任务, timeout_seconds 仅用于 explore")
+        if selected not in ("explore", "worker", "advance_worker"):
+            raise ValueError("未知子代理角色")
+        if selected != "explore" and (batch or timeout_seconds is not None):
+            raise ValueError("执行角色仅支持单项任务, timeout_seconds 仅用于 explore")
         if selected == "explore":
             if timeout_seconds is None:
                 timeout_seconds = _EXPLORE_TIMEOUT_SECONDS
@@ -221,8 +248,9 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         system_prompt: str,
         tools: list[str] | None = None,
         *,
-        role: _SubagentRole = "worker",
+        role: SubagentRole = "worker",
         restrict_current: bool = False,
+        model_config_name: str = "",
     ):
         """
         初始化 _CodingSubAgent
@@ -234,13 +262,14 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         - tools: 可选工具白名单, None 表示继承角色和父会话共同允许的工具
         - role: 决定子代理的工具范围, 默认 worker
         - restrict_current: 接续时取原白名单和当前授权的交集, 新委派仍拒绝无效名称
+        - model_config_name: 本子会话选定的命名模型配置, 空值表示继承父模型
         """
         parent_tools = dict(tools_manager.tools)
         parent_guard = tools_manager.effectiveness_guard
         allowed = {
             name: tool for name, tool in parent_tools.items()
             if name not in _DELEGATION_TOOLS and (
-                role == "worker" or (type(tool) in _READ_ONLY_TOOLS
+                role != "explore" or (type(tool) in _READ_ONLY_TOOLS
                                      and (not isinstance(tool, (CodeNavTool, AsyncCodeNavTool)) or tool.configured))
             )
             and tool.assert_tool() and tool.is_enabled() and (parent_guard is None or parent_guard(name))
@@ -275,6 +304,8 @@ class _SubAgentCore(Generic[_LLMT, _ManagerT]):
         sub_manager.tool_call_start = tools_manager.tool_call_start
         sub_manager.tool_call_end = tools_manager.tool_call_end
         self.llm = llm
+        self.model_config_name = model_config_name
+        """供持久化与恢复使用的逻辑模型配置名称"""
         self.tools_manager = sub_manager
         self.role = role
         """执行开始时确定的工具范围与流程"""

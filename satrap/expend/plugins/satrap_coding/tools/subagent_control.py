@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Callable, cast
 import json
 import sqlite3
 
+from satrap.core.APICall.LLMCall import AsyncLLM, LLM
 from satrap.core.log import logger
 from satrap.core.plugin_interop.environment import current_worktree_id, environment_snapshot
 from satrap.core.utils.TCBuilder import Tool, tool_error
 
 from .background import background_owner
 from .subagent import _CodingSubAgent, _AsyncCodingSubAgent, _SubagentRequest
-from .subagent_store import SubagentControlError, SubagentStore
+from .subagent_models import SubagentModels
+from .subagent_store import SubagentControlError, SubagentStartRequired, SubagentStore
 
 
 CONTROL_PARAMS: dict[str, Any] = {
@@ -34,10 +38,24 @@ CONTROL_PARAMS: dict[str, Any] = {
 _Agent = _CodingSubAgent | _AsyncCodingSubAgent
 
 
+def has_pending_messages(status: dict[str, Any]) -> bool:
+    """
+    判断已完成轮次是否留有需要单独接续的补充消息
+
+    参数:
+    - status: 子会话目录返回的轮次状态
+
+    返回:
+    - 至少有一条尚未绑定到模型步骤的消息时为 True
+    """
+    return any(entry["status"] == "queued" for entry in status.get("messages", ()))
+
+
 class DurableSubagents:
     """当前会话内的持久化子代理目录及工作流构造器"""
 
-    def __init__(self, session: Any, workspace: Path, store: SubagentStore):
+    def __init__(self, session: Any, workspace: Path, store: SubagentStore, *,
+                 role_models: SubagentModels | None = None):
         """
         绑定会话和持久子会话目录
 
@@ -45,6 +63,7 @@ class DurableSubagents:
         - session: 提供当前模型、工具和宿主环境的父会话
         - workspace: 宿主未绑定工作区时采用的插件配置工作区
         - store: 父会话拥有的子会话目录
+        - role_models: 当前安装的托管模型资源, 用于恢复历史模型
         """
         self.session = session
         """提供本次操作有效配置的父会话"""
@@ -52,6 +71,8 @@ class DurableSubagents:
         """插件默认工作区, 任务工作树绑定优先"""
         self.store = store
         """父会话所属的子会话目录"""
+        self._role_models = role_models or SubagentModels({}, None)
+        """按存档的配置名称重建历史子会话模型"""
 
     def _workspace(self) -> Path:
         """读取当前实际绑定的规范工作区"""
@@ -74,7 +95,9 @@ class DurableSubagents:
         options = {"role": request.role, "tools": sorted(agents[0].tools_manager.tools),
                    "system_prompt": system_prompt, "max_turns": request.max_turns,
                    "timeout_seconds": request.timeout_seconds, "background": background,
-                   "model": getattr(self.session.llm, "model", None)}
+                   "model": getattr(agents[0].llm, "model", None)}
+        if agents[0].model_config_name:
+            options["model_config"] = agents[0].model_config_name
         _, rows = self.store.register(request.tasks, options, self._workspace(), current_worktree_id(),
                                       before_create=before_create)
         for agent, row in zip(agents, rows, strict=True):
@@ -82,20 +105,59 @@ class DurableSubagents:
 
     def require_workspace(self, row: dict[str, Any]) -> None:
         """校验执行使用原工作区及未被释放的工作树"""
-        workspace = self._workspace()
-        if (str(workspace) != row["workspace"] or current_worktree_id() != row["worktree_id"]
-                or not workspace.is_dir()):
+        try:
+            workspace = self._workspace()
+            available = (str(workspace) == row["workspace"] and current_worktree_id() == row["worktree_id"]
+                         and workspace.is_dir())
+        except (OSError, RuntimeError) as error:
+            raise SubagentControlError("workspace_unavailable", "子代理的原工作区已不可用") from error
+        if not available:
             raise SubagentControlError("workspace_unavailable", "请在该子代理的原工作区或工作树执行")
+
+    @asynccontextmanager
+    async def scoped_workspace(self, row: dict[str, Any]) -> AsyncIterator[None]:
+        """
+        通过宿主临时绑定子代理原工作区, 并在期间持有工作树租约
+
+        参数:
+        - row: 已通过父会话和调用者归属核验的子会话记录
+        """
+        binder = getattr(self.session, "bind_subagent_workspace", None)
+        if binder is None:
+            self.require_workspace(row)
+            yield
+            return
+        async with binder(row["worktree_id"], row["workspace"]):
+            self.require_workspace(row)
+            yield
 
     def make_agent(self, row: dict[str, Any], *, asynchronous: bool) -> _Agent:
         """从当前有效工具重新构造存量子会话, 范围不超出原授权"""
         self.require_workspace(row)
         options = json.loads(row["options"])
-        factory = _AsyncCodingSubAgent if asynchronous else _CodingSubAgent
-        agent = factory(self.session.llm, self.session.tools_manager, options["system_prompt"],
-                        options["tools"], role=options["role"], restrict_current=True)
+        llm = self.saved_model(options)
+        args = (self.session.tools_manager, options["system_prompt"], options["tools"])
+        settings = {"role": options["role"], "restrict_current": True, "model_config_name": options.get("model_config") or ""}
+        agent: _Agent
+        if asynchronous:
+            agent = _AsyncCodingSubAgent(cast(AsyncLLM, llm), *args, **settings)
+        else:
+            agent = _CodingSubAgent(cast(LLM, llm), *args, **settings)
         agent.bind_persistence(self.store, row)
         return agent
+
+    def saved_model(self, options: dict[str, Any]) -> LLM | AsyncLLM:
+        """
+        重建或预检旧子会话的命名模型, 在排队前发现模型引用已失效
+
+        参数:
+        - options: 已通过归属校验的持久子会话选项
+
+        返回:
+        - 已选定的实际模型客户端
+        """
+        return self._role_models.restore(options.get("model_config") or "", self.session.llm,
+                                         reader=getattr(self.session, "plugin_model_manager", None))
 
     def target(
         self, agent_id: str, job_id: str, index: int | None, run_id: str,
@@ -180,16 +242,21 @@ class SubagentControlTool(Tool):
             row, status = durable.target(agent_id, job_id, index, run_id)
             if operation == "status":
                 return status
-            durable.require_workspace(row)
             if operation == "message":
                 if run_id or not instructions.strip():
                     raise ValueError("message 需要非空 instructions, 目标为同一子代理的最新轮次")
-                row, message_id, fresh = durable.store.message(row, instructions)
+                try:
+                    row, message_id, fresh = durable.store.message(row, instructions, allow_start=False)
+                except SubagentStartRequired:
+                    durable.require_workspace(row)
+                    durable.saved_model(json.loads(row["options"]))
+                    row, message_id, fresh = durable.store.message(row, instructions)
                 if not fresh:
                     return {**durable.store.describe(row), "message": {"message_id": message_id, "status": "queued"}}
                 return {**self._run(row), "message": {"message_id": message_id, "status": "applied"}}
             if operation == "resume":
-                if status["status"] == "completed" and run_id == row["run_id"]:
+                if status["status"] == "completed" and run_id == row["run_id"] and has_pending_messages(status):
+                    durable.require_workspace(row)
                     successor = durable.store.continue_pending(row)
                     if successor is not None:
                         return self._run(successor)

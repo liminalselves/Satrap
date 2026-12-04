@@ -13,7 +13,7 @@
 - DisplayRecorder 内部 RLock + 独立连接, 多会话并发安全
 """
 from __future__ import annotations
-from satrap.core.plugin_interop.environment import EnvironmentSnapshot, acquire_worktree_lease, bind_environment, bind_task_worktree, environment_snapshot
+from satrap.core.plugin_interop.environment import EnvironmentSnapshot, acquire_worktree_lease, bind_default_workspace, bind_environment, bind_task_worktree, environment_snapshot
 from satrap.core.file_access.artifacts import FileArtifact, artifact_lease, artifact_from_metadata, bind_file_receiver, copy_artifact
 from satrap.core.storage.file_lock import FileLease
 from typing import BinaryIO
@@ -24,11 +24,11 @@ from satrap.core.type.plugin.compatibility import PluginEnvironment
 from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import asyncio
 import hashlib
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Coroutine, Mapping, TypeVar, cast, Iterable
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, TypeVar, cast, Iterable
 import copy
 import traceback
 import os
@@ -2909,26 +2909,49 @@ class ChatService:
             return {"ok": False, "code": "context_unavailable", "error": "子代理控制工具当前未启用"}
         try:
             row, _ = tool.host_target(agent_id, run_id)
-            with ExitStack() as stack:
-                if row["worktree_id"] is not None:
-                    try:
-                        worktrees, source = self._worktree_store(conv)
-                        _, workspace = await asyncio.to_thread(worktrees.load, row["worktree_id"], source)
-                        stack.enter_context(bind_task_worktree(conv.session, source, workspace, row["worktree_id"]))
-                        lease = acquire_worktree_lease()
-                        if lease is not None:
-                            stack.enter_context(lease)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        logger.warning(f"[聊天] 子代理 {agent_id} 的工作区不可用: {error}")
-                        return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
-                if action == "authorize_retry":
+            if action == "authorize_retry":
+                async with self._bind_subagent_workspace(conv, row["worktree_id"], row["workspace"]):
                     await asyncio.to_thread(tool.authorize_uncertain_step, agent_id, run_id, step_id)
-                    return {"ok": True, "agent_id": agent_id, "run_id": run_id}
-                if action == "resume":
-                    return await tool.execute("resume", agent_id=agent_id, run_id=run_id)
-                return {"ok": False, "error": "未知子代理任务操作"}
+                return {"ok": True, "agent_id": agent_id, "run_id": run_id}
+            if action == "resume":
+                res = await tool.execute("resume", agent_id=agent_id, run_id=run_id)
+                if not res.get("ok"):
+                    return {**res, "code": res.get("error_type")}
+                return res
+            return {"ok": False, "error": "未知子代理任务操作"}
         except SubagentControlError as error:
             return {"ok": False, "code": error.code, "error": str(error)}
+
+    @asynccontextmanager
+    async def _bind_subagent_workspace(
+        self, conv: _Conversation, worktree_id: str | None, expected_root: str,
+    ) -> AsyncIterator[None]:
+        """
+        从当前会话私有登记重新绑定子会话的项目或受管工作树
+
+        参数:
+        - conv: 当前工具所属的宿主会话
+        - worktree_id: 已核验归属的子会话记录中的工作树 ID, None 表示原项目
+        - expected_root: 已保存的子会话工作区, 只用于确认受管目录
+        """
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        with bind_default_workspace(), ExitStack() as stack:
+            try:
+                env = environment_snapshot(conv.session)
+                if worktree_id is not None:
+                    worktrees, source = self._worktree_store(conv)
+                    _, workspace = await asyncio.to_thread(worktrees.load, worktree_id, source)
+                    stack.enter_context(bind_task_worktree(conv.session, source, workspace, worktree_id))
+                    lease = acquire_worktree_lease()
+                    if lease is not None:
+                        stack.enter_context(lease)
+                elif not env.project and env.sandbox_root is not None and expected_root == str(env.sandbox_root):
+                    await asyncio.to_thread(env.sandbox_root.mkdir, parents=True, exist_ok=True)
+            except (OSError, RuntimeError, ValueError) as error:
+                logger.warning(f"[聊天] 无法绑定子代理工作区 worktree={worktree_id}: {error}")
+                raise SubagentControlError("workspace_unavailable", "子代理的原工作区已不可用") from error
+            yield
 
     @_exclusive_conversation_operation
     async def retry(self, conversation_id: str, think: str | None = None, *, expected_model: str | None = None) -> dict[str, Any]:
@@ -4255,6 +4278,7 @@ class ChatService:
 
         conv.session.subagent_job_notifier = subagent_job_notifier
         conv.session.background_job_notifier = lambda notice: self._receive_background_job(conv, notice)
+        setattr(conv.session, "bind_subagent_workspace", lambda worktree_id, root: self._bind_subagent_workspace(conv, worktree_id, root))
 
     def _plugin_frontend_host(
         self,

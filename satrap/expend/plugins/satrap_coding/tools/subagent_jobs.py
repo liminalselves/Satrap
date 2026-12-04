@@ -22,8 +22,8 @@ from .background import BackgroundOwner, background_owner
 from .job_store import BackgroundJobStore, subagent_summary
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, _MAX_TASKS, _AsyncCodingSubAgent, _explore_error
 from .subagent_context import background_exploration
-from .subagent_control import CONTROL_PARAMS, DurableSubagents, control_error
-from .subagent_store import SubagentControlError
+from .subagent_control import CONTROL_PARAMS, DurableSubagents, control_error, has_pending_messages
+from .subagent_store import SubagentControlError, SubagentStartRequired
 
 _Status = Literal["queued", "running", "cancelling", "completed", "failed", "timed_out", "cancelled",
                   "interrupted", "needs_attention"]
@@ -97,8 +97,8 @@ class _JobItem:
             if include_messages:
                 saved = self.agent.persistent_result(self.index, self.task)
                 for field_name in ("messages", "step_id"):
-                    if field_name in saved:
-                        result[field_name] = saved[field_name]
+                    if (value := saved.get(field_name)) is not None:
+                        result[field_name] = value
         return result
 
 
@@ -422,19 +422,24 @@ class SubagentJobs:
         return item.status in _TERMINAL if item is not None else all(entry.status in _TERMINAL for entry in job.items)
 
     @staticmethod
-    def _cancel(job: _Job, item: _JobItem) -> None:
+    def _cancel(job: _Job, item: _JobItem) -> bool:
         """
         请求取消执行, 保留状态直到底层协程退出
 
         参数:
         - job: 需要唤醒等待者的委派任务
         - item: 接收取消请求的子任务
+
+        返回:
+        - 本次已发出取消请求时为 True
         """
         future = item.future
         if future is not None and not future.done() and item.status != "cancelling":
             item.status = "cancelling"
             future.cancel()
             job.changed.set()
+            return True
+        return False
 
     async def control(
         self, operation: str, job_id: str, index: int | None, timeout_seconds: int, instructions: str,
@@ -469,7 +474,11 @@ class SubagentJobs:
                     if not 1 <= index <= len(results):
                         raise ValueError("index 超出任务批次范围")
                     item = results[index - 1]
-                    return {**saved, "results": [item], "status": item["status"]}
+                    saved = {**saved, "results": [item], "status": item["status"]}
+                if operation == "cancel":
+                    return {**saved, "cancel_requested": False, "reason": "already_terminal" if
+                            all(entry["status"] in _TERMINAL for entry in cast(list[dict[str, Any]], saved["results"]))
+                            else "not_running"}
                 return saved
         if self._closed or job is None or job.owner != owner:
             raise ValueError("当前调用方的后台任务不存在或会话已关闭")
@@ -488,9 +497,15 @@ class SubagentJobs:
             if item is None or len(job.items) == 1:
                 collect_background_result(job.notice().input_id)
         elif operation == "cancel":
-            for entry in job.items if item is None else [item]:
-                self._cancel(job, entry)
-            self._checkpoint(job)
+            if self._finished(job, item):
+                return {**job.snapshot(item), "cancel_requested": False, "reason": "already_terminal"}
+            targets = job.items if item is None else [item]
+            requested = sum(self._cancel(job, entry) for entry in targets)
+            if requested:
+                self._checkpoint(job)
+                return {**job.snapshot(item), "cancel_requested": True}
+            reason = "already_cancelling" if any(entry.status == "cancelling" for entry in targets) else "not_running"
+            return {**job.snapshot(item), "cancel_requested": False, "reason": reason}
         elif operation == "message":
             if item is None and len(job.items) == 1:
                 item = job.items[0]
@@ -625,14 +640,16 @@ class AsyncSubagentControlTool(AsyncTool):
             if not options["background"] or run_id and run_id != row["run_id"]:
                 raise ValueError("wait 或 cancel 仅用于当前后台执行")
             return await self._jobs.control(operation, row["dispatch"], row["position"], timeout, "")
-        durable.require_workspace(row)
         message_id = ""
         if operation == "message":
             if run_id or not instructions.strip():
                 raise ValueError("message 需要非空 instructions 并定位到最新轮次")
-            async with durable.store.async_lock:
-                row, message_id, fresh = durable.store.message(row, instructions)
-            if not fresh:
+            try:
+                async with durable.store.async_lock:
+                    row, message_id, _ = durable.store.message(row, instructions, allow_start=False)
+            except SubagentStartRequired:
+                pass
+            else:
                 current = durable.store.describe(row)
                 message = next((entry for entry in current.get("messages", []) if entry["message_id"] == message_id),
                                {"message_id": message_id, "status": "queued"})
@@ -644,21 +661,33 @@ class AsyncSubagentControlTool(AsyncTool):
         elif operation == "resume":
             async with durable.store.async_lock:
                 pending = durable.resume_target(row, status, run_id, lambda: {})
-                if pending:
-                    successor = durable.store.continue_pending(row) if pending["status"] == "completed" else None
-                    if successor is None:
-                        return pending
-                    row = successor
+                if pending and (pending["status"] != "completed" or not has_pending_messages(pending)):
+                    return pending
         else:
             raise ValueError("不支持的子代理控制操作")
-        if options["background"]:
+        execution: _AsyncCodingSubAgent | dict[str, Any]
+        async with durable.scoped_workspace(row):
+            durable.saved_model(options)
             async with durable.store.async_lock:
-                result = self._jobs.continue_durable(durable, row)
-        else:
-            agent = cast(_AsyncCodingSubAgent, durable.make_agent(row, asynchronous=True))
-            async with self._jobs.slots:
-                result = dict(await agent.run_persistent(row["position"], row["task"],
-                                                         options["max_turns"], options["timeout_seconds"]))
+                if operation == "message":
+                    row, message_id, fresh = durable.store.message(row, instructions)
+                    if not fresh:
+                        return {**durable.store.describe(row), "message": {"message_id": message_id, "status": "queued"}}
+                elif status["status"] == "completed":
+                    successor = durable.store.continue_pending(row)
+                    if successor is None:
+                        return status
+                    row = successor
+                if options["background"]:
+                    execution = self._jobs.continue_durable(durable, row)
+                else:
+                    execution = cast(_AsyncCodingSubAgent, durable.make_agent(row, asynchronous=True))
+            if isinstance(execution, _AsyncCodingSubAgent):
+                async with self._jobs.slots:
+                    result = dict(await execution.run_persistent(row["position"], row["task"],
+                                                                 options["max_turns"], options["timeout_seconds"]))
+            else:
+                result = execution
         if message_id:
             latest = durable.store.describe(durable.store.get_by_id(row["id"]))
             result["message"] = next((entry for entry in latest.get("messages", []) if entry["message_id"] == message_id),

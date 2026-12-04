@@ -25,7 +25,7 @@ from satrap.core.log import logger
 from satrap.core.utils.media import user_media_content, freeze_tool_result, project_messages
 from .errors import ModelCallError
 from satrap.core.call_context import bind_tool_workflow
-from .store import RunStore, RunConflictError, RunNeedsAttention, fingerprint
+from .store import RunStore, RunConflictError, RunNeedsAttention, async_storage_lock, fingerprint
 from .flow import ModelStep, agent_flow
 from .inbox import TurnInputStore, capture_job_result_collection, lease_for_run
 from .tool_protocol import ToolProtocolFilter, filter_model_response
@@ -464,9 +464,8 @@ async def _run_async_scoped(
             if isinstance(action, FreezeInput):
                 value = await asyncio.to_thread(user_media_content, action.text, action.images, action.videos, wf.llm)
             elif isinstance(action, Prepare):
-                async with storage:
-                    value = await wf.ctx.prepare_model_context(llm=wf.llm, pending_messages=action.step.messages,
-                                                               tools=action.tools, img_urls=action.images, request_blocks=action.request_blocks, system_suffix=action.system_suffix)
+                value = await wf.ctx.prepare_model_context(llm=wf.llm, pending_messages=action.step.messages,
+                                                           tools=action.tools, img_urls=action.images, request_blocks=action.request_blocks, system_suffix=action.system_suffix)
                 from satrap.core.log.debug.hooks import record_debug
 
                 record_debug("context_preparation", "end", metadata={"context_id": wf.ctx.conversation_id, **prepared_metadata(value)})
@@ -475,9 +474,11 @@ async def _run_async_scoped(
                     tool_message, tool_result = await wf.tools_manager.execute_tool_call(action.call)
                 value = (tool_message, await asyncio.to_thread(freeze_tool_result, tool_result, wf.llm))
             elif isinstance(action, Commit):
-                value = await wf.ctx._commit_turn_messages(action.messages)
+                async with storage:
+                    value = await wf.ctx._commit_turn_messages(action.messages)
             elif isinstance(action, ReplaceHistory):
-                value = await wf.ctx.replace_messages(action.messages)
+                async with storage:
+                    value = await wf.ctx.replace_messages(action.messages)
             elif isinstance(action, Reload):
                 async with storage:
                     value = await wf.ctx.load_context()
@@ -654,6 +655,8 @@ async def run_async(wf: AsyncModelWorkflowFramework, *, storage_lock: asyncio.Lo
     """
     from satrap.core.utils.media_store import media_scope
     from satrap.core.utils.media_frames import cancellable_media
+    if storage_lock is None and wf.ctx.persistent and str(wf.ctx.db_path) != ":memory:":
+        storage_lock = async_storage_lock(wf.ctx.db_path)
     with media_scope(wf.ctx.db_path, wf.ctx.conversation_id), cancellable_media():
         return await _run_async_scoped(wf, storage_lock=storage_lock, **kwargs)
 

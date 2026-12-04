@@ -78,7 +78,9 @@ Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `
 
 ### 子代理
 
-`subagent` 传入单条 `task` 时默认使用 `worker`。持久会话中的单项结果包含 `agent_id`、`run_id`、`status` 和 `summary` 或错误说明。`worker` 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files` 和已配置语言服务器的 `code_nav`。`tools` 可进一步收窄两种角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
+`subagent` 传入单条 `task` 时默认使用 `worker`。持久会话中的单项结果包含 `agent_id`、`run_id`、`status` 和 `summary` 或错误说明。`worker` 和 `advance_worker` 都执行单项任务, 可以调用父会话中有效的工具, 文件写入、Shell 和其他受限操作继续使用宿主审批。`task` 数组默认使用 `explore`, 仅开放本插件的 `read_file`、`list_dir`、`glob_files`、`grep_files` 和已配置语言服务器的 `code_nav`。`tools` 可进一步收窄各角色的范围, 指定当前不可用的工具时委派失败。委派与后台控制工具由父代理调用。
+
+在插件设置里可为三个角色分别选择命名模型。`explore` 和 `worker` 留空时沿用父会话模型。`advance_worker` 默认隐藏, 开启暴露开关并选定模型后, 主代理可以显式委派该角色。指定过命名模型的子会话会保存 `model_config` 和实际模型 `model`, 改配后追问与恢复仍按原配置名称查找。原模型配置不可用时返回 `model_unavailable`。
 
 ```json
 {"task": ["梳理插件注册入口", "找出覆盖该入口的测试"], "role": "explore"}
@@ -90,13 +92,15 @@ Chat 的 `POST /api/chat/send` 接受 `workspace_mode="worktree"` 与可选的 `
 
 自动续跑通知按原顺序附带整批的逐项状态和摘要, 单项超过 480 字符时标记截断。可通过 `subagent_control` 查询完整结果。
 
-调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
+调用 `subagent_control` 时提供 `job_id` 和 `operation`。`status` 立即查询, `wait` 最多等待 `timeout_seconds` 秒, `cancel` 请求取消并在执行退出前显示 `cancelling`。加上从 1 开始的 `index` 可操作单项。`cancel_requested` 表示这次调用是否发出了取消请求。目标已结束时返回原终态及 `cancel_requested: false`、`reason: "already_terminal"`。`wait` 超时会返回当前状态和 `wait_timed_out: true`, 任务继续执行。整批到达终态时, Chat 实时流发送带 `job_id` 和 `status` 的 `subagent_job_update`。任务结果也进入主会话, 可在当前轮次消费或唤起后台续跑轮次。主代理已经通过 `wait` 收到整批终态时, 不重复投递。
 
 `list` 默认列出后台作业, 设置 `scope: "agents"` 分页列出当前调用者的子会话, 使用返回的 `next_cursor` 继续查询。`status` 可按 `agent_id` 查询最近一轮, 或加 `run_id` 查询某一轮。异步后台仍可用 `job_id` 和 `index` 寻址。子会话与历史随父会话保留, 后台作业记录的七天清理后仍可按 `agent_id` 查询。
 
 `message` 使用 `instructions` 向子任务补充指令, 可通过 `agent_id` 或后台作业的 `job_id` 与 `index` 寻址。返回的 `message_id` 可在子任务的 `messages` 中查询 `queued`、`applied` 或 `discarded`。运行中在下一次尚未冻结的模型请求前处理补充指令。已完成的子代理在原会话上开启新 `run_id`。同步和前台异步的接续等待本轮结束, 异步后台接续立即返回状态。
 
 服务重启后, 原执行标为 `interrupted` 时可用 `resume` 加 `agent_id` 与原 `run_id` 继续。已确认完成的步骤直接使用原结果。工具步骤的结果未知时显示 `needs_attention` 和 `step_id`, 用户可通过 `POST /api/chat/runs/action` 提交 `conversation`、`agent_id`、`run_id`、`step_id` 与 `action: "authorize_retry"` 确认一次重试, 随后用 `resume` 恢复。模型、工具配置或工作树发生变化时返回相应错误。卸载插件会取消未结束的后台探索。只有作业摘要的旧记录仍可查询。
+
+Chat 在后续普通轮次中也可以接续之前 worktree 上的子会话。运行中的补充消息直接进入原轮次; 启动新轮次或恢复中断轮次时, 宿主临时加载并锁住子会话原工作树。原目录已不可用时返回 `workspace_unavailable`。`resume` 查询已完成且无待处理消息的轮次时直接返回原状态。
 
 ### Shell 平台选择与生命周期
 
@@ -246,6 +250,10 @@ meta.yaml 声明 `config_schema`, 支持以下配置项 (全局默认 + 按会�
 | sandbox_root | path | 项目根/.satrap/sandbox | 文件免审批目录; 宿主会话路径优先, 内部敏感路径和计划模式仍受保护 |
 | shell_timeout | number | 120 | 1-3600 的整数秒; 按工具实例保存; 模型调用可省略 timeout, 单次调用可覆盖; 工厂拒绝超出范围或非整数的生效值 |
 | subagent_max_concurrency | number | 3 | 1-32 的整数, 异步会话的前台和后台子代理共用, 安装插件时生效 |
+| subagent_explore_model | llm | 父会话模型 | 只读探索角色的命名模型配置 |
+| subagent_worker_model | llm | 父会话模型 | 普通执行角色的命名模型配置 |
+| subagent_advance_worker_model | llm | - | 高级执行角色的命名模型配置 |
+| subagent_advance_worker_enabled | boolean | false | 已选定高级模型时, 向主 Agent 暴露高级执行角色 |
 | protected_dirs | string | - | 额外保护目录名 (逗号分隔, 忽略大小写); 按工具实例保存, 空配置仅保留内置保护 |
 | allowed_env_vars | string | - | Shell 子进程显式放行的环境变量名 (逗号分隔); 其他密钥类变量默认剥离 |
 

@@ -16,6 +16,7 @@ from satrap.edictum import SimpleSession
 from .validation import require_bound_session
 from .subagent import _CodingSubAgent, _ExploreResult, _SubAgentToolCore, _explore_error, _explore_output
 from .subagent_control import DurableSubagents, control_error
+from .subagent_models import SubagentModels
 from .subagent_store import SubagentControlError
 from .approval import _parse_integer_argument, _ask_user_sync, _approve_sync
 from .paths import _tool_root, _resolve_path, _execution_guard, _full_access
@@ -205,7 +206,8 @@ class ShellTool(Tool):
 class SubAgentTool(_SubAgentToolCore, Tool):
     """同步委派单项任务或按顺序完成一批只读探索"""
 
-    def __init__(self, llm: LLM, tools_manager: ToolsManager, *, durable: DurableSubagents | None = None) -> None:
+    def __init__(self, llm: LLM, tools_manager: ToolsManager, *, durable: DurableSubagents | None = None,
+                 role_models: SubagentModels | None = None) -> None:
         """
         初始化 SubAgentTool
 
@@ -213,8 +215,9 @@ class SubAgentTool(_SubAgentToolCore, Tool):
         - llm: 模型实例
         - tools_manager: 工具管理器实例
         - durable: 宿主共享的子会话目录, 独立内存实例省略
+        - role_models: 当前安装的角色模型设置, 省略时普通角色继承父模型
         """
-        super().__init__()
+        super().__init__(role_models=role_models)
         self.llm = llm
         self.tools_manager = tools_manager
         self._durable = durable
@@ -240,7 +243,7 @@ class SubAgentTool(_SubAgentToolCore, Tool):
         - tools: 可选工具白名单, 省略时使用父会话和角色共同允许的工具
         - system_prompt: 可选角色指令, 省略时使用角色默认提示
         - max_turns: 最大工具迭代轮数, 范围 1-100, 默认 20
-        - role: explore 或 worker, 省略时按任务输入形态选择
+        - role: explore、worker 或已启用的 advance_worker, 省略时按任务输入形态选择
         - timeout_seconds: 可选探索时限秒数, 默认 120, 在同步执行步骤边界检查
 
         返回:
@@ -250,7 +253,10 @@ class SubAgentTool(_SubAgentToolCore, Tool):
             request = self._prepare_request(task, role, max_turns, timeout_seconds)
             if isinstance(request, str):
                 return request
-            agents = [_CodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
+            parent = self._durable.session.llm if self._durable is not None else self.llm
+            llm, model_name = self._role_models.select(request.role, parent)
+            agents = [_CodingSubAgent(llm, self.tools_manager, system_prompt, tools, role=request.role,
+                                      model_config_name=model_name)
                       for _ in request.tasks]
             if self._durable is not None:
                 self._durable.register(request, list(agents), system_prompt)

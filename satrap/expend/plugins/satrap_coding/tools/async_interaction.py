@@ -21,6 +21,7 @@ from .subagent import (
 )
 from .subagent_jobs import SubagentJobs
 from .subagent_control import DurableSubagents, control_error
+from .subagent_models import SubagentModels
 from .subagent_store import SubagentControlError
 from .shell_jobs import ShellJobs
 from .approval import _parse_integer_argument, _ask_user_async, _approve_async
@@ -228,7 +229,7 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
     }
 
     def __init__(self, llm: AsyncLLM, tools_manager: AsyncToolsManager, *, jobs: SubagentJobs | None = None,
-                 durable: DurableSubagents | None = None) -> None:
+                 durable: DurableSubagents | None = None, role_models: SubagentModels | None = None) -> None:
         """
         初始化 AsyncSubAgentTool
 
@@ -237,8 +238,9 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
         - tools_manager: 工具管理器实例
         - jobs: 与控制工具共享的会话任务表, 独立构造时创建自己的任务表
         - durable: 宿主共享的子会话目录, 独立内存实例省略
+        - role_models: 当前安装的角色模型设置, 省略时普通角色继承父模型
         """
-        super().__init__()
+        super().__init__(role_models=role_models)
         self.llm = llm
         self.tools_manager = tools_manager
         self._jobs = jobs if jobs is not None else SubagentJobs()
@@ -268,7 +270,7 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
         - tools: 可选工具白名单, 省略时使用父会话和角色共同允许的工具
         - system_prompt: 可选角色指令, 省略时使用角色默认提示
         - max_turns: 最大工具迭代轮数, 范围 1-100, 默认 20
-        - role: explore 或 worker, 省略时按任务输入形态选择
+        - role: explore、worker 或已启用的 advance_worker, 省略时按任务输入形态选择
         - timeout_seconds: 可选探索时限秒数, 默认 120, 从取得并发名额开始计时
         - background: 是否脱离父轮次执行只读探索, 启用时默认选择 explore
 
@@ -285,7 +287,10 @@ class AsyncSubAgentTool(_SubAgentToolCore, AsyncTool):
             request = self._prepare_request(task, role, max_turns, timeout_seconds)
             if isinstance(request, str):
                 return request
-            agents = [_AsyncCodingSubAgent(self.llm, self.tools_manager, system_prompt, tools, role=request.role)
+            parent = self._durable.session.llm if self._durable is not None else self.llm
+            llm, model_name = self._role_models.select(request.role, parent)
+            agents = [_AsyncCodingSubAgent(llm, self.tools_manager, system_prompt, tools, role=request.role,
+                                           model_config_name=model_name)
                       for _ in request.tasks]
             if self._durable is not None:
                 async with self._durable.store.async_lock:

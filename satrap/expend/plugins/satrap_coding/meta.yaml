@@ -39,6 +39,26 @@ config_schema:
     maximum: 32
     integer: true
     description: "异步会话内前后台子代理共享的并发上限 (1-32 整数)"
+  subagent_explore_model:
+    type: llm
+    default: ""
+    label: "探索子代理模型"
+    description: "explore 使用的模型配置, 留空沿用父会话模型"
+  subagent_worker_model:
+    type: llm
+    default: ""
+    label: "执行子代理模型"
+    description: "worker 使用的模型配置, 留空沿用父会话模型"
+  subagent_advance_worker_model:
+    type: llm
+    default: ""
+    label: "高级执行子代理模型"
+    description: "为 advance_worker 选择更高能力的模型配置, 配置后可启用该角色"
+  subagent_advance_worker_enabled:
+    type: boolean
+    default: false
+    label: "向主 Agent 暴露高级执行角色"
+    description: "启用并选择高级执行模型后, 主 Agent 可委派 advance_worker"
   protected_dirs:
     type: string
     default: ""
@@ -62,7 +82,7 @@ tools:
   ask_user: 向用户提问并等待回复, 用于获取缺失信息或确认意图; 需要宿主通过 session.user_input_provider 特殊适配提问展示和回答回填
   shell: 在本机执行 shell 命令 (Windows PowerShell/cmd, POSIX bash/sh), 默认按系统选择, 按三档模式审批, 计划模式禁用
   shell_control: 查询、读取、等待或取消已审批的异步后台命令
-  subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, worker 支持单项执行
+  subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, 执行角色支持单项执行
   subagent_control: 查询、等待或取消异步后台探索, 也可向指定任务补充指令
   read_file: 分页读取单个文件并返回行号、编辑版本和适用的子目录 AGENTS.md, 外部文件按宿主三档模式审批
   write_file: 新建文件, 或在读取已有文件后覆盖或追加

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import hashlib
 import inspect
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 import json
 
 from satrap.core.framework.BackGroundManager import ConfigTarget
@@ -123,9 +123,13 @@ class PluginResources:
         self, manager: ModelConfigReader | None, schema: dict[str, ConfigField], config: dict[str, Any], *, async_: bool,
     ) -> None:
         self.async_ = async_
+        self._model_reader = manager
+        """安装时的只读模型来源, 供受控的持久会话恢复使用"""
         self._configs: dict[str, tuple[str, ModelConfig]] = {}
         self._model_names: dict[str, str] = {}
-        self._clients: dict[str, ModelClient] = {}
+        self._clients: dict[str | tuple[str, str], ModelClient] = {}
+        self._saved_llm_configs: dict[str, LLMConfig] = {}
+        """已经恢复的命名模型配置, 参与同一资源生命周期及回滚快照"""
         for key, definition in schema.items():
             value = config.get(key)
             if definition.required and (value is None or value == "" or value == []):
@@ -146,6 +150,7 @@ class PluginResources:
         values: dict[str, dict[str, ModelConfig]] = {target: {} for target in MODEL_TYPES.values()}
         for key, (kind, config) in self._configs.items():
             values[MODEL_TYPES[kind]][self._model_names[key]] = config
+        values["llm"].update(self._saved_llm_configs)
         return ModelConfigSnapshot(None, values)
 
     @overload
@@ -168,6 +173,33 @@ class PluginResources:
         if client is None:
             raise KeyError(key)
         return client
+
+    def restore_llm(self, name: str, *, fallback: ModelConfigReader | None = None) -> LLM | AsyncLLM:
+        """
+        按持久会话中已保存的配置名称取得受插件生命周期管理的 LLM
+
+        参数:
+        - name: 由宿主持久化的历史模型配置名称
+        - fallback: 安装回滚快照未包含该模型时使用的只读模型来源
+
+        返回:
+        - 与安装执行方式一致的客户端; 配置已不存在或无效时抛出 ValueError
+        """
+        for key, configured in self._model_names.items():
+            if configured == name and self._configs[key][0] == "llm":
+                return cast("LLM | AsyncLLM", self[key])
+        cache_key = ("llm", name)
+        if cache_key not in self._clients:
+            reader = self._model_reader
+            if reader is None or not reader.has_config("llm", name):
+                reader = fallback
+            if reader is None:
+                raise ValueError(f"无法读取历史模型配置: llm/{name}")
+            config = named_model_config(reader, "llm", name)
+            client = build_model_client("llm", config, async_=self.async_)
+            self._saved_llm_configs[name] = config
+            self._clients[cache_key] = client
+        return cast("LLM | AsyncLLM", self._clients[cache_key])
 
     def close(self) -> None:
         """关闭同步客户端, 调用方必须使用匹配的生命周期"""

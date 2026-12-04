@@ -11,7 +11,7 @@ import asyncio
 import json, re, weakref
 
 from satrap.core.framework.Base.execution.inbox import TurnInput, TurnInputStore
-from satrap.core.framework.Base.execution.store import RunStore, encode, fingerprint
+from satrap.core.framework.Base.execution.store import RunStore, async_storage_lock, encode, fingerprint
 from satrap.core.storage.subagent_schema import SUBAGENT_SCHEMA
 from satrap.core.storage.context_catalog import CATALOG_WRITE
 from satrap.core.storage.file_lock import FileLease, FileLock
@@ -22,6 +22,10 @@ from .background import BackgroundOwner, background_owner
 
 _BOOT = uuid4().hex
 """用于辨别服务重启前预留而未开跑的任务"""
+
+
+class SubagentStartRequired(Exception):
+    """补充消息需要在原工作区中创建新轮次, 当前事务没有写入"""
 
 
 class SubagentControlError(ValueError):
@@ -53,8 +57,6 @@ class SubagentStore:
         """
         self.parent = RunStore(database, scope)
         """共享数据库及父会话作用域"""
-        self.async_lock = asyncio.Lock()
-        """协调同一会话的并发异步子工作流存储, 模型与工具阶段可并行"""
         self._boot_locks = self.parent.database.parent / "locks" / "coding-subagents" / fingerprint([
             str(self.parent.database), scope,
         ])
@@ -64,6 +66,11 @@ class SubagentStore:
         """子会话目录失效后释放进程租约"""
         with self.parent.connect() as db:
             db.executescript(SUBAGENT_SCHEMA)
+
+    @property
+    def async_lock(self) -> asyncio.Lock:
+        """与父工作流共用该数据库的短事务协调锁"""
+        return async_storage_lock(self.parent.database)
 
     def runs(self, agent_id: str) -> RunStore:
         """
@@ -234,8 +241,11 @@ class SubagentStore:
                 status = "queued" if self._boot_alive(row["boot"]) else "interrupted"
             elif status in {"queued", "running"} and not self._boot_alive(row["boot"]):
                 status = "interrupted"
+        options = json.loads(row["options"])
         result = {"ok": True, "agent_id": agent_id, "run_id": run_id, "task": row["task"],
-                  "role": json.loads(row["options"])["role"], "status": status, "worktree_id": row["worktree_id"]}
+                  "role": options["role"], "status": status, "worktree_id": row["worktree_id"]}
+        if options.get("model_config"):
+            result.update(model_config=options["model_config"], model=options["model"])
         if run is not None and status == "completed":
             result["summary"] = run["result"] or ""
         if step is not None and status in {"interrupted", "failed", "needs_attention"}:
@@ -307,13 +317,14 @@ class SubagentStore:
         """生成随父会话一起归档的子工作流作用域"""
         return f"{self.parent.scope}_coding_sub_{agent_id}"
 
-    def message(self, row: dict[str, Any], text: str) -> tuple[dict[str, Any], str, bool]:
+    def message(self, row: dict[str, Any], text: str, *, allow_start: bool = True) -> tuple[dict[str, Any], str, bool]:
         """
         原子接收补充消息, 必要时为已完成子会话预留下一轮
 
         参数:
         - row: 已完成调用者校验的子会话记录
         - text: 父代理提交的补充指令
+        - allow_start: 调用方已验证原工作区时允许创建下一轮, 否则只接受已有活跃轮次
 
         返回:
         - 最新记录, 消息标识及是否创建了新轮次
@@ -338,6 +349,8 @@ class SubagentStore:
                 status = "queued"
             fresh = status == "completed"
             if fresh:
+                if not allow_start:
+                    raise SubagentStartRequired()
                 row = self._next_run(db, row)
             elif status not in {"running", "queued"} or not self._boot_alive(row["boot"]):
                 raise SubagentControlError("resume_required", "请先恢复该子代理的中断执行")

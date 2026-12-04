@@ -78,6 +78,16 @@ def current_worktree_id() -> str | None:
     return task[3] if task is not None else None
 
 
+@contextmanager
+def bind_default_workspace() -> Iterator[None]:
+    """临时回到会话原项目, 退出后恢复调用方原先的任务工作树"""
+    token = _WORKTREE.set(None)
+    try:
+        yield
+    finally:
+        _WORKTREE.reset(token)
+
+
 def _base_environment(session: object | None) -> EnvironmentSnapshot:
     """读取 session 的持久宿主快照, 不受当前任务的工作区覆盖影响"""
     snapshot: object = getattr(session, "_plugin_environment", None)

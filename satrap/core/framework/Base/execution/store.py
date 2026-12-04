@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import asyncio
 import threading
 import hashlib
 from pathlib import Path
@@ -15,6 +16,7 @@ import base64
 from typing import Any, Iterator
 import math
 import json
+import os
 import time
 from uuid import uuid4
 
@@ -24,6 +26,27 @@ from .inbox import INBOX_SCHEMA, TurnInput, TurnInputLease
 
 from satrap.core.utils.context.utils import _message_content_json, _protocol_payload_json
 from satrap.core.utils.vision import content_text_projection
+
+
+def async_storage_lock(database: str | Path) -> asyncio.Lock:
+    """
+    取得本事件循环中同一 SQLite 文件的短事务协调锁
+
+    参数:
+    - database: 工作流与上下文实际共用的数据库文件
+
+    返回:
+    - 供并行工作流协调同步检查点和异步 SQLite 操作的锁
+    """
+    loop = asyncio.get_running_loop()
+    locks: dict[str, asyncio.Lock] | None = getattr(loop, "_satrap_storage_locks", None)
+    if locks is None:
+        locks = {}
+        setattr(loop, "_satrap_storage_locks", locks)
+    key = os.path.normcase(str(Path(database).resolve()))
+    if key not in locks:
+        locks[key] = asyncio.Lock()
+    return locks[key]
 
 
 class RunConflictError(RuntimeError):

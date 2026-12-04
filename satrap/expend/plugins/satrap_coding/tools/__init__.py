@@ -78,6 +78,7 @@ from .approval import (
 from .subagent import DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, _CodingSubAgent, _AsyncCodingSubAgent
 from .subagent_jobs import AsyncSubagentControlTool, SubagentJobs
 from .subagent_control import DurableSubagents, SubagentControlTool
+from .subagent_models import SubagentModels
 from .subagent_store import SubagentStore
 from .shell_jobs import AsyncShellControlTool, ShellJobs
 from .job_store import BackgroundJobStore
@@ -116,7 +117,7 @@ def parse_allowed_env_vars(config: dict[str, Any]) -> frozenset[str]:
 
 def get_tools(
     session: SimpleSession | AsyncSimpleSession, config: dict[str, Any] | None = None,
-    *, plugin_host: PluginHost | None = None,
+    resources: PluginResources | None = None, *, plugin_host: PluginHost | None = None,
 ) -> list[Any]:
     """
     按会话形态构建全部工具 (注入 llm / 权限引擎 / 会话引用 + 应用插件配置)
@@ -124,6 +125,7 @@ def get_tools(
     参数:
     - session: 会话
     - config: 配置信息
+    - resources: 宿主管理的命名模型资源, 未配置独立子代理模型时可省略
     - plugin_host: 可选的受控宿主入口, 独立构造时使用统一会话环境
 
     注: search/fetch_page 由 base_take 提供, memory 由独立记忆插件提供, 本插件只保留 coding 专属能力
@@ -168,13 +170,14 @@ def get_tools(
         task_changes = TaskChangeStore(Path(data_root) / "task-changes", f"{database_path}\0{session.session_id}")
     todos = cast(dict[str, Any], state["todos"])
     todos_path = cast("Path | None", state.get("todos_path"))
+    role_models = SubagentModels(cfg, resources)
     durable = None
     if str(session.ctx.db_path) != ":memory:":
         subagent_store = state.get("subagent_store")
         if not isinstance(subagent_store, SubagentStore):
             subagent_store = SubagentStore(session.ctx.db_path, session.session_id)
             state["subagent_store"] = subagent_store
-        durable = DurableSubagents(session, workspace_root, subagent_store)
+        durable = DurableSubagents(session, workspace_root, subagent_store, role_models=role_models)
 
     if isinstance(session, AsyncSimpleSession):
         job_store = state.get("job_store")
@@ -222,7 +225,7 @@ def get_tools(
             AsyncAskUserTool(),
             AsyncShellTool(engine, allowed_env, shell_timeout, jobs=shell_jobs),
             AsyncShellControlTool(shell_jobs),
-            AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs, durable=durable),
+            AsyncSubAgentTool(session.llm, session.tools_manager, jobs=jobs, durable=durable, role_models=role_models),
             AsyncSubagentControlTool(jobs, durable=durable),
             AsyncReadFileTool(),
             AsyncWriteFileTool(engine, task_changes=task_changes),
@@ -241,7 +244,7 @@ def get_tools(
         tools = [
             AskUserTool(),
             ShellTool(engine, allowed_env, shell_timeout),
-            SubAgentTool(session.llm, session.tools_manager, durable=durable),
+            SubAgentTool(session.llm, session.tools_manager, durable=durable, role_models=role_models),
             ReadFileTool(),
             WriteFileTool(engine, task_changes=task_changes),
             EditFileTool(engine, task_changes=task_changes),

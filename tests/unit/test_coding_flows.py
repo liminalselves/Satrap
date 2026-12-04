@@ -1930,6 +1930,99 @@ async def test_subagent_accepts_32_tasks_and_three_hour_timeout(tmp_path: Path, 
     assert {item["status"] for item in result["results"]} == {"completed"}
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_subagent_role_models_and_advance_worker_exposure(tmp_path: Path, monkeypatch, asynchronous: bool) -> None:
+    """从真实插件安装校验三种角色的模型、工具范围和重装后的历史模型"""
+    from inspect import isawaitable
+    from satrap.core.framework.BackGroundManager import ModelConfigManager
+    from satrap.core.type.model_config import LLMConfig
+
+    parent = _FakeAsyncLLM() if asynchronous else _FakeLLM()
+    parent.model = "parent"
+    kind = AsyncSimpleSession if asynchronous else SimpleSession
+    session = kind("role-models", parent, db_path=str(tmp_path / "chat.db"))
+    if isinstance(session, AsyncSimpleSession):
+        await session.initialize()
+    models = ModelConfigManager(tmp_path / "models.json", auto_create=False)
+    for name in ("explore", "worker", "advance"):
+        models.set_llm_config(LLMConfig(model=f"{name}-llm", api_key="fixture"), name)
+    session.plugin_model_manager = models
+    clients = {}
+
+    def build_client(model_kind, config, *, async_):
+        """记录宿主实际构造的模型客户端并返回离线替身"""
+        assert model_kind == "llm" and async_ == asynchronous
+        client = _FakeAsyncLLM() if async_ else _FakeLLM()
+        client.model = config.model
+        clients[config.model] = client
+        return client
+
+    monkeypatch.setattr("satrap.edictum.plugin.resources.build_model_client", build_client)
+    plugin_dir = Path(__file__).resolve().parents[2] / "satrap" / "expend" / "plugins" / "satrap_coding"
+    config = {
+        "workspace_root": str(tmp_path), "subagent_explore_model": "explore", "subagent_worker_model": "worker",
+        "subagent_advance_worker_model": "advance", "subagent_advance_worker_enabled": True,
+    }
+
+    async def finish(value):
+        """在同一验收中调用同步与异步的正常工具入口"""
+        return await value if isawaitable(value) else value
+
+    def roles():
+        """读取主代理实际看到的工具定义"""
+        tool = next(row["function"] for row in session.tools_manager.get_tools_definitions()
+                    if row["function"]["name"] == "subagent")
+        return tool["parameters"]["properties"]["role"]["enum"]
+
+    await finish(session.install_plugin(str(plugin_dir), config))
+    assert roles() == ["explore", "worker", "advance_worker"]
+    results = {}
+    for role, name in (("explore", "explore"), ("worker", "worker"), ("advance_worker", "advance")):
+        result = await finish(session.tools_manager.execute_tool("subagent", {"role": role, "task": "检查角色模型"}))
+        assert (result["role"], result["model_config"], result["model"]) == (role, name, f"{name}-llm"), result
+        results[role] = result
+    assert not parent.calls
+    role_tools = {name: {row["function"]["name"] for row in client.calls[-1]["tools"]}
+                  for name, client in clients.items()}
+    assert role_tools["worker-llm"] == role_tools["advance-llm"]
+    assert "write_file" in role_tools["worker-llm"] and "write_file" not in role_tools["explore-llm"]
+    invalid = await finish(session.tools_manager.execute_tool("subagent", {"role": "advance_worker", "task": ["执行"]}))
+    assert invalid["error_type"] == "invalid_arguments"
+    if asynchronous:
+        invalid = await session.tools_manager.execute_tool("subagent", {
+            "role": "advance_worker", "task": "执行", "background": True,
+        })
+        assert invalid["error_type"] == "invalid_arguments"
+
+    assert await finish(session.uninstall_plugin("satrap_coding"))
+    clients.clear()
+    assert models.remove_llm_config("advance")
+    await finish(session.install_plugin(str(plugin_dir), {
+        **config, "subagent_advance_worker_enabled": False,
+        "subagent_advance_worker_model": "worker", "subagent_worker_model": "",
+    }))
+    assert roles() == ["explore", "worker"]
+    invalid = await finish(session.tools_manager.execute_tool("subagent", {"role": "advance_worker", "task": "执行"}))
+    assert invalid["error_type"] == "invalid_arguments"
+    old = results["advance_worker"]
+    followup_args = {
+        "operation": "message", "agent_id": old["agent_id"], "instructions": "继续这项工作",
+    }
+    missing = await finish(session.tools_manager.execute_tool("subagent_control", followup_args))
+    assert missing["error_type"] == "model_unavailable", missing
+    before = await finish(session.tools_manager.execute_tool("subagent_control", {
+        "operation": "status", "agent_id": old["agent_id"],
+    }))
+    assert before["status"] == "completed" and before["run_id"] == old["run_id"]
+    models.set_llm_config(LLMConfig(model="advance-llm", api_key="fixture"), "advance")
+    followup = await finish(session.tools_manager.execute_tool("subagent_control", followup_args))
+    assert followup["model_config"] == "advance" and followup["run_id"] != old["run_id"]
+    assert clients["advance-llm"].calls
+    await finish(session.tools_manager.execute_tool("subagent", {"role": "worker", "task": "沿用父会话模型"}))
+    assert parent.calls
+    assert await finish(session.uninstall_plugin("satrap_coding"))
+
+
 @pytest.mark.parametrize("configured_limit", [None, 2, 4], ids=["default", "lower", "higher"])
 async def test_async_subagent_batches_share_slots_and_preserve_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_limit: int | None,
@@ -2118,8 +2211,11 @@ async def test_background_subagent_outlives_parent_and_controls_batch(tmp_path: 
 
     waited = await control("wait", timeout_seconds=1)
     assert waited["wait_timed_out"] is True and waited["status"] == "running"
-    assert (await control("cancel", index=2))["status"] == "cancelling"
+    requested = await control("cancel", index=2)
+    assert requested["status"] == "cancelling" and requested["cancel_requested"] is True
     await asyncio.wait_for(cancelling.wait(), 5)
+    repeated = await control("cancel", index=2)
+    assert repeated["cancel_requested"] is False and repeated["reason"] == "already_cancelling"
     assert (await control("status", index=2))["status"] == "cancelling"
     release.set()
     assert (await control("wait", index=1))["results"][0]["summary"] == "调研结果"
