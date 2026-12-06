@@ -1939,19 +1939,43 @@ class ChatService:
         )
         for item in cast(list[dict[str, Any]], result["items"]):
             conversation_id = str(item["conversation_id"])
-            runtime = self._conversations.get(conversation_id)
-            item["active"] = runtime is not None
-            item["generating"] = bool(
-                runtime is not None
-                and runtime.task is not None
-                and not runtime.task.done()
-            )
-            item["waiting_user"] = bool(
-                runtime is not None and runtime.pending_user_inputs
-            )
+            item["active"] = conversation_id in self._conversations
+        self.attach_runtime_states(cast(list[dict[str, Any]], result["items"]))
         result.update(StorageMaintenanceService(self._storage).session_size_snapshot(self._platform_id))
         result["mode"] = "hot"
         return result
+
+    @staticmethod
+    def _is_runtime_generating(runtime: Any) -> bool:
+        return bool(
+            runtime is not None
+            and runtime.task is not None
+            and not runtime.task.done()
+        )
+
+    @staticmethod
+    def _is_runtime_waiting_user(runtime: Any) -> bool:
+        return bool(runtime is not None and runtime.pending_user_inputs)
+
+    def attach_runtime_states(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """为会话目录列表补充内存中实时生成与等待确认状态"""
+        for item in items:
+            conversation_id = str(item.get("conversation_id", ""))
+            runtime = self._conversations.get(conversation_id)
+            item["generating"] = self._is_runtime_generating(runtime)
+            item["waiting_user"] = self._is_runtime_waiting_user(runtime)
+        return items
+
+    def list_conversation_states(self) -> dict[str, list[str]]:
+        """返回内存中正在生成或等待用户确认的会话 ID 列表"""
+        generating: list[str] = []
+        waiting_user: list[str] = []
+        for conversation_id, runtime in self._conversations.items():
+            if self._is_runtime_generating(runtime):
+                generating.append(conversation_id)
+            if self._is_runtime_waiting_user(runtime):
+                waiting_user.append(conversation_id)
+        return {"generating": generating, "waiting_user": waiting_user}
 
     def list_history_archives(self) -> dict[str, Any]:
         """返回 Chat 会话回收站内容"""

@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { chatApi, type ChatPreloadSettings, type ModelConfigItem } from './chat';
+import {
+  chatApi,
+  resetConversationStatesEndpointCache,
+  type ChatPreloadSettings,
+  type ModelConfigItem,
+} from './chat';
 vi.mock('./auth', () => ({ ensureApiSession: vi.fn().mockResolvedValue(undefined), establishApiSession: vi.fn().mockResolvedValue(undefined) }));
 
 const SETTINGS: ChatPreloadSettings = {
@@ -35,6 +40,10 @@ describe('chatApi conversation preload', () => {
     await chatApi.retry('conv & a', 'off', 'fast');
     expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ conversation: 'conv & a', think: 'off', expected_model: 'fast' });
   });
+  beforeEach(() => {
+    resetConversationStatesEndpointCache();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -182,5 +191,63 @@ describe('chatApi conversation preload', () => {
     const [url, request] = fetchSpy.mock.calls[0];
     expect(String(url)).toContain('/api/chat/models');
     expect(JSON.parse(String(request?.body))).toEqual(config);
+  });
+
+  it('lists conversation states directly when endpoint is supported', async () => {
+    const fetchSpy = mockFetch({ generating: ['conv-1'], waiting_user: ['conv-2'] });
+
+    const states = await chatApi.listConversationStates();
+
+    expect(states).toEqual({ generating: ['conv-1'], waiting_user: ['conv-2'] });
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/chat/conversations/states');
+  });
+
+  it('falls back to chat history when states endpoint returns 404 and caches fallback', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: async () => { throw new SyntaxError('Unexpected token'); },
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { conversation_id: 'conv-1', generating: true, waiting_user: false },
+            { conversation_id: 'conv-2', generating: true, waiting_user: true },
+            { conversation_id: 'conv-3', generating: false, waiting_user: false },
+          ],
+          total: 3,
+          page: 1,
+          page_size: 100,
+          storage_size_bytes: 0,
+          mode: 'hot',
+        }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { conversation_id: 'conv-2', generating: false, waiting_user: true },
+          ],
+          total: 1,
+          page: 1,
+          page_size: 100,
+          storage_size_bytes: 0,
+          mode: 'hot',
+        }),
+      } as unknown as Response);
+
+    const first = await chatApi.listConversationStates();
+    expect(first).toEqual({ generating: ['conv-1', 'conv-2'], waiting_user: ['conv-2'] });
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/chat/conversations/states');
+    expect(String(fetchSpy.mock.calls[1][0])).toContain('/api/chat/history?page=1&page_size=100');
+
+    const second = await chatApi.listConversationStates();
+    expect(second).toEqual({ generating: [], waiting_user: ['conv-2'] });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(String(fetchSpy.mock.calls[2][0])).toContain('/api/chat/history?page=1&page_size=100');
   });
 });

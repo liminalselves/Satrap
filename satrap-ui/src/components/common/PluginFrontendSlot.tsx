@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Circle, Pause, SkipForward, XCircle } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { Badge, Button, Card, Collapse, Modal, Switch, type Tone } from '@/components/kit';
 import { Select as KitSelect, type SelectOption } from '@/components/kit/Select';
 import { PluginConfigFields } from './PluginConfigFields';
@@ -632,6 +633,8 @@ function ComponentNode({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [sectionCollapsed, setSectionCollapsed] = useState(Boolean(comp.default_collapsed));
   const popoverRef = useRef<HTMLDivElement>(null);
+  const popoverScrollRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(popoverScrollRef, [popoverOpen]);
   const selectId = useId();
 
   useEffect(() => {
@@ -788,20 +791,22 @@ function ComponentNode({
           <div
             role="dialog"
             aria-label={labelText || '插件浮层'}
-            className="surface surface-strong fade-edges fade-edges-sm absolute bottom-full left-0 z-50 mb-2 max-h-[70vh] w-80 max-w-[90vw] space-y-2.5 overflow-y-auto !rounded-2xl p-3 shadow-xl animate-pop"
+            className="surface surface-strong absolute bottom-full left-0 z-50 mb-2 w-80 max-w-[90vw] overflow-hidden !rounded-2xl shadow-xl animate-pop"
           >
-            {comp.popover!.map((child, idx) => (
-              <ComponentNode
-                key={`${child.id || child.type}-${idx}`}
-                pluginName={pluginName}
-                comp={child}
-                data={data}
-                actions={actions}
-                compact
-                busyAction={busyAction}
-                onTrigger={onTrigger}
-              />
-            ))}
+            <div ref={popoverScrollRef} className="scroll fade-edges fade-edges-sm max-h-[70vh] space-y-2.5 p-3">
+              {comp.popover!.map((child, idx) => (
+                <ComponentNode
+                  key={`${child.id || child.type}-${idx}`}
+                  pluginName={pluginName}
+                  comp={child}
+                  data={data}
+                  actions={actions}
+                  compact
+                  busyAction={busyAction}
+                  onTrigger={onTrigger}
+                />
+              ))}
+            </div>
           </div>
         )}
       </div>

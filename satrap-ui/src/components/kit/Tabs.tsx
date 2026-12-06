@@ -42,45 +42,47 @@ export function Tabs<T extends string>({ items, value, onChange, size = 'md', cl
   };
 
   return (
-    <div
-      ref={listRef}
-      role="tablist"
-      aria-label={label}
-      onKeyDown={onKeyDown}
-      className={cn('fade-edges-x fade-edges-sm relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden', className)}
-    >
-      {indicator && (
-        <span
-          aria-hidden
-          className="absolute top-1 bottom-1 rounded-[9px] border border-[rgb(var(--rgb-accent)/0.28)] bg-[rgb(var(--rgb-accent)/0.14)] shadow-[0_4px_16px_-4px_rgb(var(--rgb-accent)/0.45),inset_0_1px_0_var(--glass-highlight)]"
-          style={{ left: indicator.left, width: indicator.width, transition: 'left 380ms var(--ease-out), width 380ms var(--ease-out)' }}
-        />
-      )}
-      {items.map((item) => {
-        const selected = item.value === value;
-        return (
-          <button
-            key={item.value}
-            type="button"
-            role="tab"
-            data-value={item.value}
-            aria-selected={selected}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => onChange(item.value)}
-            className={cn(
-              'relative z-[1] inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[9px] font-medium transition-colors duration-200',
-              size === 'sm' ? 'h-7 px-2.5 text-[12.5px]' : 'h-8 px-3.5 text-sm',
-              selected ? 'text-accent' : 'text-fg-3 hover:text-fg',
-            )}
-          >
-            {item.icon}
-            {item.label}
-            {item.count !== undefined && (
-              <span className={cn('num rounded-full px-1.5 text-[11px] leading-[18px]', selected ? 'bg-[rgb(var(--rgb-accent)/0.2)]' : 'bg-glass-hover text-fg-3')}>{item.count}</span>
-            )}
-          </button>
-        );
-      })}
+    <div className={cn('inline-flex max-w-full overflow-hidden rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md', className)}>
+      <div
+        ref={listRef}
+        role="tablist"
+        aria-label={label}
+        onKeyDown={onKeyDown}
+        className="fade-edges-x fade-edges-sm relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {indicator && (
+          <span
+            aria-hidden
+            className="absolute inset-y-0 rounded-[9px] border border-[rgb(var(--rgb-accent)/0.28)] bg-[rgb(var(--rgb-accent)/0.14)] shadow-[0_4px_16px_-4px_rgb(var(--rgb-accent)/0.45),inset_0_1px_0_var(--glass-highlight)]"
+            style={{ left: indicator.left, width: indicator.width, transition: 'left 380ms var(--ease-out), width 380ms var(--ease-out)' }}
+          />
+        )}
+        {items.map((item) => {
+          const selected = item.value === value;
+          return (
+            <button
+              key={item.value}
+              type="button"
+              role="tab"
+              data-value={item.value}
+              aria-selected={selected}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => onChange(item.value)}
+              className={cn(
+                'relative z-[1] inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[9px] font-medium transition-colors duration-200',
+                size === 'sm' ? 'h-7 px-2.5 text-[12.5px]' : 'h-8 px-3.5 text-sm',
+                selected ? 'text-accent' : 'text-fg-3 hover:text-fg',
+              )}
+            >
+              {item.icon}
+              {item.label}
+              {item.count !== undefined && (
+                <span className={cn('num rounded-full px-1.5 text-[11px] leading-[18px]', selected ? 'bg-[rgb(var(--rgb-accent)/0.2)]' : 'bg-glass-hover text-fg-3')}>{item.count}</span>
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

@@ -258,7 +258,7 @@ export function GroupEvents() {
       </div>
       <div className="scroll fade-edges min-h-0 flex-1 p-5">
         <div className="mb-2 flex gap-2"><CopyValue value={JSON.stringify(detail, null, 2)} label="复制明细" /><Badge tone="pink">只读</Badge></div>
-        <pre className="scroll fade-edges fade-edges-sm whitespace-pre-wrap rounded-xl border border-line bg-[rgb(0_0_0/0.22)] p-3.5 font-mono text-[12px] leading-[1.7] text-fg-2 [[data-theme=light]_&]:bg-[rgb(15_23_42/0.04)]">{JSON.stringify(detail, null, 2)}</pre>
+        <pre className="scroll whitespace-pre-wrap rounded-xl border border-line bg-[rgb(0_0_0/0.22)] p-3.5 font-mono text-[12px] leading-[1.7] text-fg-2 [[data-theme=light]_&]:bg-[rgb(15_23_42/0.04)]">{JSON.stringify(detail, null, 2)}</pre>
       </div>
     </Drawer>
   </div>;

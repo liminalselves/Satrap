@@ -285,7 +285,8 @@ export function PluginManager({
       </>}
     >
       <div className="flex min-h-[440px] flex-col gap-3 sm:flex-row sm:gap-4">
-        <nav aria-label="插件列表" className="scroll fade-edges fade-edges-sm flex max-h-44 w-full shrink-0 flex-col gap-0.5 overflow-y-auto rounded-xl border border-line bg-glass p-1.5 sm:max-h-none sm:w-48 sm:border-0 sm:bg-transparent sm:p-0">
+        <div className="w-full shrink-0 overflow-hidden rounded-xl border border-line bg-glass sm:w-48 sm:rounded-none sm:border-0 sm:bg-transparent">
+          <nav aria-label="插件列表" className="scroll fade-edges fade-edges-sm flex max-h-44 flex-col gap-0.5 overflow-y-auto p-1.5 sm:max-h-none sm:p-0">
           {presentNames.length > 0 && (
             <>
               <p className="px-2.5 pb-0.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-4">已配置</p>
@@ -307,7 +308,8 @@ export function PluginManager({
           {presentNames.length === 0 && addableNames.length === 0 && unknownPluginNames.length === 0 && (
             <p className="px-2.5 py-3 text-xs text-fg-3">没有扫描到可用插件</p>
           )}
-        </nav>
+          </nav>
+        </div>
 
         <div className="scroll fade-edges min-h-0 min-w-0 flex-1 overflow-y-auto border-t border-line pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
           {!selected && <p className="text-sm text-fg-3">从左侧选择一个插件</p>}

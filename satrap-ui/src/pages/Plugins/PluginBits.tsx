@@ -174,15 +174,18 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
   };
   return (
     <div
-      ref={listRef}
-      role="group"
-      aria-label={label}
-      onKeyDown={onKeyDown}
       className={cn(
-        'fade-edges-x fade-edges-sm tint-teal inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        'tint-teal inline-flex max-w-full overflow-hidden rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md',
         className,
       )}
     >
+      <div
+        ref={listRef}
+        role="group"
+        aria-label={label}
+        onKeyDown={onKeyDown}
+        className="fade-edges-x fade-edges-sm inline-flex max-w-full items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
       {items.map((item) => {
         const selected = item.value === value;
         return (
@@ -211,6 +214,7 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
           </button>
         );
       })}
+      </div>
     </div>
   );
 }

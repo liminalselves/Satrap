@@ -584,7 +584,11 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
         )}
 
         <div className="flex min-h-0 flex-1 gap-3">
-          <aside className="surface scroll fade-edges w-[188px] flex-none !p-3"><Palette meta={meta} counts={counts} onAdd={(type) => addNode(type)} /></aside>
+          <aside className="surface flex min-h-0 w-[188px] flex-none flex-col overflow-hidden !p-0">
+            <div className="scroll fade-edges min-h-0 flex-1 p-3">
+              <Palette meta={meta} counts={counts} onAdd={(type) => addNode(type)} />
+            </div>
+          </aside>
           <main
             className="surface relative min-w-0 flex-1 overflow-hidden !p-0" aria-label="流程画布"
             onDragOver={(event) => {
@@ -640,7 +644,8 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
               </div>
             )}
           </main>
-          <aside className="surface scroll fade-edges w-[360px] flex-none !p-4" aria-label="检查器">
+          <aside className="surface flex min-h-0 w-[360px] flex-none flex-col overflow-hidden !p-0" aria-label="检查器">
+            <div className="scroll fade-edges min-h-0 flex-1 p-4">
             {saveErrors.length > 0 && !selectedNode && !edgeSel && (
               <div role="alert" className="mb-4 rounded-lg border border-[rgb(var(--rgb-red)/0.35)] bg-[rgb(var(--rgb-red)/0.08)] px-3 py-2 text-[12px] text-red">
                 保存被阻止: {saveErrors.length} 个错误需要修复
@@ -656,6 +661,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
               onEdgeLabel={setEdgeLabel} onEdgeDelete={deleteEdge} onPatch={patchNode} onConfig={setConfig} onReset={resetConfig}
               onDelete={deleteNode} onSelect={(id) => focusNode(id)} onFocusIssue={focusIssue} onPromote={promote}
             />
+            </div>
           </aside>
         </div>
       </div>

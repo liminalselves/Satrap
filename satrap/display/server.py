@@ -14,6 +14,7 @@ API (前缀 /api/chat/):
 - POST /api/chat/conversations              新建会话 {model, think, system_prompt} -> {conversation_id}
 - POST /api/chat/conversations/preload      预分配 ID 并加载 Session 与插件, 不持久化空会话
 - GET  /api/chat/conversations              会话列表 (display db)
+- GET  /api/chat/conversations/states       实时生成与待确认状态 {generating, waiting_user}
 - GET  /api/chat/history                    历史分页、过滤和统计
 - POST /api/chat/history/delete             批量回收历史
 - GET  /api/chat/history/trash              历史回收站
@@ -848,7 +849,11 @@ class ChatHTTPServer(MiniHTTPServer):
             return model_management
 
         if method == "GET" and clean == "/api/chat/conversations":
-            return 200, {"conversations": await CHAT_READ_WORKERS.run(list_conversations, db_path=svc._display_db_path)}
+            conversations = await CHAT_READ_WORKERS.run(list_conversations, db_path=svc._display_db_path)
+            return 200, {"conversations": svc.attach_runtime_states(conversations)}
+
+        if method == "GET" and clean == "/api/chat/conversations/states":
+            return 200, svc.list_conversation_states()
 
         if method == 'GET' and clean == '/api/chat/conversations/page':
             try:
@@ -860,7 +865,7 @@ class ChatHTTPServer(MiniHTTPServer):
                 before = (float(cursor[0]), cursor[1]) if cursor is not None else None
                 result = await CHAT_READ_WORKERS.run(query_conversations, db_path=svc._display_db_path, search=self._query_param(path, 'search'), project_id=self._query_param(path, 'project_id') or None, page_size=limit + 1, before=before, identity=self._query_param(path, 'conversation_id'))
                 rows = result['items']
-                selected = [{**row, 'title': str(row['title'])[:100]} for row in rows[:limit]]
+                selected = svc.attach_runtime_states([{**row, 'title': str(row['title'])[:100]} for row in rows[:limit]])
                 next_cursor = json.dumps([selected[-1]['last_at'], selected[-1]['conversation_id']]) if len(rows) > limit else None
                 return 200, {'conversations': selected, 'has_more': next_cursor is not None, 'next_cursor': next_cursor}
             except (TypeError, ValueError, json.JSONDecodeError) as error:

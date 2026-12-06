@@ -1,5 +1,6 @@
 import { memo, useRef } from 'react';
 import { useScrollEdges } from '@/hooks/useScrollEdges';
+import { useChatActivityStore } from '@/stores/useChatActivityStore';
 import { ChevronDown, Folder, FolderInput, FolderPlus, MessageSquarePlus, Plus, Search, Trash2 } from 'lucide-react';
 import type { ProjectItem } from '@/api/chat';
 import { cn } from '@/utils/cn';
@@ -49,6 +50,9 @@ const ConversationRow = memo(function ConversationRow({
   onDelete: (id: string) => void;
   onMove: (id: string) => void;
 }) {
+  const isGenerating = useChatActivityStore((state) => Boolean(state.generatingIds[conversation.id]));
+  const isWaitingUser = useChatActivityStore((state) => Boolean(state.waitingUserIds[conversation.id]));
+  const hasUnreadReply = useChatActivityStore((state) => Boolean(state.unreadReplyIds[conversation.id]));
   return (
     <div
       onClick={() => onSelect(conversation.id)}
@@ -61,7 +65,30 @@ const ConversationRow = memo(function ConversationRow({
       {active && <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-accent" />}
       <div className={cn('flex min-w-0 flex-1 items-center gap-2', allowMove ? 'group-focus-within:pr-12 group-hover:pr-12' : 'group-focus-within:pr-6 group-hover:pr-6')}>
         <div className="min-w-0 flex-1 truncate text-sm !text-[13px]">{conversation.title}</div>
-        <span className="num flex-none text-[11px] text-fg-4 group-hover:hidden group-focus-within:hidden">{formatShortTime(conversation.updatedAt)}</span>
+        {isWaitingUser ? (
+          <span
+            role="status"
+            aria-label="等待确认"
+            title="等待确认"
+            className="inline-block h-2 w-2 flex-none rounded-full bg-orange shadow-[0_0_8px_rgb(var(--rgb-orange)/0.65)] animate-pulse group-hover:hidden group-focus-within:hidden"
+          />
+        ) : isGenerating ? (
+          <span
+            role="status"
+            aria-label="正在回复"
+            title="正在回复"
+            className="inline-block h-3.5 w-3.5 flex-none animate-spin rounded-full border-[1.75px] border-[rgb(var(--rgb-neutral)/0.16)] border-t-fg-2 group-hover:hidden group-focus-within:hidden"
+          />
+        ) : hasUnreadReply ? (
+          <span
+            role="status"
+            aria-label="有新回复"
+            title="已回复"
+            className="inline-block h-2 w-2 flex-none rounded-full bg-accent shadow-[0_0_8px_rgb(var(--rgb-accent)/0.55)] animate-pop group-hover:hidden group-focus-within:hidden"
+          />
+        ) : (
+          <span className="num flex-none text-[11px] text-fg-4 group-hover:hidden group-focus-within:hidden">{formatShortTime(conversation.updatedAt)}</span>
+        )}
       </div>
       <span className="pointer-events-none absolute inset-y-0 right-1.5 z-10 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
         {allowMove && (
@@ -126,7 +153,6 @@ const ProjectGroup = memo(function ProjectGroup({
         <span className="flex-1 truncate text-left text-[13px] font-medium text-fg-2" title={project.root_path}>
           {project.name}
         </span>
-        <span className="num flex-none text-[11px] text-fg-4 group-hover:hidden">{conversations.length}</span>
         <button
           type="button"
           onClick={(event) => { event.stopPropagation(); onNewConversation(project.project_id); }}

@@ -247,6 +247,8 @@ export interface ConversationItem {
   model?: string;
   think?: string;
   created_at?: number;
+  generating?: boolean;
+  waiting_user?: boolean;
 }
 
 export interface ChatHistoryItem extends ConversationItem {
@@ -549,11 +551,39 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     await establishApiSession(baseUrl);
     resp = await send();
   }
-  const data = (await resp.json()) as T & { error?: string; code?: string };
+  let data = {} as T & { error?: string; code?: string };
+  try {
+    data = (await resp.json()) as T & { error?: string; code?: string };
+  } catch (error) {
+    if (!resp.ok) {
+      throw new ChatRequestError(`请求失败: ${resp.status}`, resp.status);
+    }
+    throw error;
+  }
   if (!resp.ok) {
     throw new ChatRequestError(data.error || `请求失败: ${resp.status}`, resp.status, data.code);
   }
   return data;
+}
+
+let conversationStatesEndpointSupported = true;
+
+/** 仅用于测试: 重置对话运行态接口 404 降级标记 */
+export function resetConversationStatesEndpointCache(): void {
+  conversationStatesEndpointSupported = true;
+}
+
+async function fetchConversationStatesFromHistory(
+  signal?: AbortSignal,
+): Promise<{ generating: string[]; waiting_user: string[] }> {
+  const result = await request<ChatHistoryResult>('GET', '/api/chat/history?page=1&page_size=100', undefined, signal);
+  const generating: string[] = [];
+  const waiting_user: string[] = [];
+  for (const item of result.items || []) {
+    if (item.generating) generating.push(item.conversation_id);
+    if (item.waiting_user) waiting_user.push(item.conversation_id);
+  }
+  return { generating, waiting_user };
 }
 
 function historyQueryString(query: ChatHistoryQuery = {}): string {
@@ -677,6 +707,22 @@ export const chatApi = {
   listConversationPage: (cursor?: string, filters: { search?: string; project_id?: string } = {}, signal?: AbortSignal) =>
     request<{ conversations: ConversationItem[]; has_more: boolean; next_cursor: string | null }>(
       'GET', '/api/chat/conversations/page?' + new URLSearchParams({ limit: '50', ...filters, ...(cursor ? { cursor } : {}) }), undefined, signal),
+  listConversationStates: async (signal?: AbortSignal) => {
+    if (!conversationStatesEndpointSupported) {
+      return fetchConversationStatesFromHistory(signal);
+    }
+    try {
+      return await request<{ generating: string[]; waiting_user: string[] }>(
+        'GET', '/api/chat/conversations/states', undefined, signal,
+      );
+    } catch (error) {
+      if (error instanceof ChatRequestError && (error.status === 404 || error.status === 405)) {
+        conversationStatesEndpointSupported = false;
+        return fetchConversationStatesFromHistory(signal);
+      }
+      throw error;
+    }
+  },
   getConversation: (id: string) => request<{ conversations: ConversationItem[] }>('GET', '/api/chat/conversations/page?' + new URLSearchParams({ conversation_id: id })),
 
   queryHistory: (query: ChatHistoryQuery = {}) =>

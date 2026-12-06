@@ -4,6 +4,8 @@ import { useConfirm } from '@/hooks/useConfirm';
 import { useConfigWatch } from '@/hooks/useConfigWatch';
 import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { useChatActivityStore } from '@/stores/useChatActivityStore';
+import { startVisiblePoll } from '@/utils/visiblePoll';
 import { conversationBoundaryReached, restoreConversation, sidebarConversationVisible } from './conversations';
 import { MediaAttachment } from './MediaAttachment';
 import { useChatScroll } from './useChatScroll';
@@ -498,6 +500,10 @@ export function Chat() {
   settingsThinkRef.current = settings.think;
 
   const mergeHistoryItems = useCallback((items: ChatConversationItem[]) => {
+    useChatActivityStore.getState().seedFromConversations(items, {
+      activeId: activeIdRef.current,
+      isHidden: typeof document !== 'undefined' && document.hidden,
+    });
     setConversations((current) => {
       const existing = new Map(current.map((conversation) => [conversation.id, conversation]));
       const restored = items.map((item) => (
@@ -728,6 +734,15 @@ export function Chat() {
             generatingRef.current = event.state !== 'idle';
             setGenerating(event.state !== 'idle');
           }
+          {
+            const activity = useChatActivityStore.getState();
+            if (event.state !== 'idle') {
+              activity.markGenerating(conversationId);
+            } else {
+              activity.markIdle(conversationId, { notifyUnread: false });
+            }
+            activity.setWaitingUser(conversationId, event.pending_user_inputs.length > 0);
+          }
           setPendingUserInputs((previous) => ({
             ...previous,
             [conversationId]: event.pending_user_inputs.map((item) => ({
@@ -755,6 +770,7 @@ export function Chat() {
           }
           generatingRef.current = true;
           setGenerating(true);
+          useChatActivityStore.getState().markGenerating(conversationId);
           updateStreamingMessage((message) => ({
             ...message,
             turnIndex: event.turn_index,
@@ -864,6 +880,7 @@ export function Chat() {
         case 'ask_user':
           generatingRef.current = true;
           setGenerating(true);
+          useChatActivityStore.getState().setWaitingUser(event.conversation_id, true);
           setPendingUserInputs((prev) => {
             const current = prev[event.conversation_id] ?? [];
             if (current.some((item) => item.requestId === event.request_id)) return prev;
@@ -881,7 +898,11 @@ export function Chat() {
             };
           });
           break;
-        case 'ask_user_end':
+        case 'ask_user_end': {
+          const remainingInputs = (pendingUserInputsRef.current[event.conversation_id] ?? []).filter(
+            (item) => item.requestId !== event.request_id
+          );
+          useChatActivityStore.getState().setWaitingUser(event.conversation_id, remainingInputs.length > 0);
           setPendingUserInputs((prev) => ({
             ...prev,
             [event.conversation_id]: (prev[event.conversation_id] ?? []).filter(
@@ -894,6 +915,7 @@ export function Chat() {
             return next;
           });
           break;
+        }
         case 'plugin_frontend_update': {
           const targetId = event.conversation_id ?? conversationId;
           if (activeRef.current && activeRef.current.id !== targetId) break;
@@ -947,6 +969,9 @@ export function Chat() {
           streamingMsgIdRef.current = null;
           generatingRef.current = false;
           setGenerating(false);
+          useChatActivityStore.getState().markIdle(conversationId, {
+            notifyUnread: conversationId !== activeIdRef.current || (typeof document !== 'undefined' && document.hidden),
+          });
           refreshChatBarRef.current();
           refreshSubagentsRef.current();
           break;
@@ -970,6 +995,9 @@ export function Chat() {
           streamingMsgIdRef.current = null;
           generatingRef.current = false;
           setGenerating(false);
+          useChatActivityStore.getState().markIdle(conversationId, {
+            notifyUnread: conversationId !== activeIdRef.current || (typeof document !== 'undefined' && document.hidden),
+          });
           refreshChatBarRef.current();
           refreshSubagentsRef.current();
           break;
@@ -1630,6 +1658,7 @@ export function Chat() {
           }
           return next;
         });
+        useChatActivityStore.getState().removeConversation(id);
         setPendingUserInputs((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -1751,6 +1780,7 @@ export function Chat() {
     setPendingAttachments([]);
     generatingRef.current = true;
     setGenerating(true);
+    useChatActivityStore.getState().markGenerating(convId);
     streamingMsgIdRef.current = assistantId;
     messageScroll.scrollToBottom();
 
@@ -1767,6 +1797,7 @@ export function Chat() {
         const preloadedId = await startPreload(targetConv, preloadKey);
         if (!preloadedId) throw new Error('后端未能完成会话预加载');
         realConvId = preloadedId;
+        useChatActivityStore.getState().migrateId(convId, realConvId);
         if (mutationPendingRef.current === convId) mutationPendingRef.current = realConvId;
       } catch (err) {
         console.error('[Chat] 预加载会话失败:', err);
@@ -1783,6 +1814,7 @@ export function Chat() {
           generatingRef.current = false;
           setGenerating(false);
         }
+        useChatActivityStore.getState().markIdle(convId, { notifyUnread: false });
         if (mutationPendingRef.current === convId) mutationPendingRef.current = null;
         return;
       }
@@ -1852,6 +1884,7 @@ export function Chat() {
         generatingRef.current = false;
         setGenerating(false);
       }
+      useChatActivityStore.getState().markIdle(realConvId, { notifyUnread: false });
     } finally {
       if (mutationPendingRef.current === realConvId || mutationPendingRef.current === convId) {
         mutationPendingRef.current = null;
@@ -1980,6 +2013,7 @@ export function Chat() {
     streamingMsgIdRef.current = assistantId;
     generatingRef.current = true;
     setGenerating(true);
+    useChatActivityStore.getState().markGenerating(currentActive.id);
     mutationPendingRef.current = currentActive.id;
     try {
       const result = await chatApi.retry(currentActive.id, settingsThinkRef.current, currentActive.model);
@@ -2004,6 +2038,7 @@ export function Chat() {
         generatingRef.current = false;
         setGenerating(false);
       }
+      useChatActivityStore.getState().markIdle(currentActive.id, { notifyUnread: false });
       toast('error', `重试失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       if (mutationPendingRef.current === currentActive.id) mutationPendingRef.current = null;
@@ -2106,6 +2141,10 @@ export function Chat() {
     setAnsweringRequestId(requestId);
     try {
       await chatApi.answerAskUser(active.id, requestId, answer);
+      const remainingInputs = (pendingUserInputsRef.current[active.id] ?? []).filter(
+        (item) => item.requestId !== requestId,
+      );
+      useChatActivityStore.getState().setWaitingUser(active.id, remainingInputs.length > 0);
       setPendingUserInputs((prev) => ({
         ...prev,
         [active.id]: (prev[active.id] ?? []).filter((item) => item.requestId !== requestId),
@@ -2139,6 +2178,9 @@ export function Chat() {
     }
     generatingRef.current = false;
     setGenerating(false);
+    if (currentActive) {
+      useChatActivityStore.getState().markIdle(currentActive.id, { notifyUnread: false });
+    }
     if (currentActive) {
       const pendingIds = new Set(
         (pendingUserInputsRef.current[currentActive.id] ?? []).map((item) => item.requestId),
@@ -2223,6 +2265,73 @@ export function Chat() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [generating]);
+
+  const hasBackgroundActivity = useChatActivityStore((state) => (
+    Object.keys(state.generatingIds).some((id) => id !== '__draft__' && id !== activeId)
+    || Object.keys(state.waitingUserIds).some((id) => id !== '__draft__' && id !== activeId)
+  ));
+
+  const applyServerStates = useCallback((states: { generating: string[]; waiting_user: string[] }) => {
+    const pendingId = mutationPendingRef.current;
+    const storeState = useChatActivityStore.getState();
+    // 刚发送的消息若还在等待 POST /api/chat/send 落盘, 避免 immediate 轮询抢先判为结束
+    const generating = (
+      pendingId
+      && pendingId !== '__draft__'
+      && storeState.generatingIds[pendingId]
+      && !states.generating.includes(pendingId)
+    ) ? [...states.generating, pendingId] : states.generating;
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    const newlyCompleted = storeState.syncServerStates({
+      generating,
+      waiting_user: states.waiting_user,
+    }, {
+      activeId: activeIdRef.current,
+      isHidden,
+    });
+    for (const cid of newlyCompleted) {
+      if (cid !== activeIdRef.current) {
+        const conv = conversationsRef.current.find((item) => item.id === cid);
+        toast('info', `「${conv?.title || '后台对话'}」已回复完成`);
+      }
+    }
+  }, []);
+
+  // 服务可用时拉取一次全量正在回复/待确认状态, 补全非当前激活会话的指示器
+  useEffect(() => {
+    if (backendOk !== true) return;
+    const controller = new AbortController();
+    void chatApi.listConversationStates(controller.signal)
+      .then((states) => {
+        if (!controller.signal.aborted) applyServerStates(states);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [backendOk, applyServerStates]);
+
+  // 存在后台生成或待确认的会话时轻轮询状态端点, 及时切换完成提示点
+  useEffect(() => {
+    if (backendOk !== true || !hasBackgroundActivity) return;
+    const poll = startVisiblePoll(
+      (signal) => chatApi.listConversationStates(signal).then(applyServerStates),
+      { interval: 2000, immediate: true },
+    );
+    return () => poll.stop();
+  }, [backendOk, hasBackgroundActivity, applyServerStates]);
+
+  // 切回页面或切到目标会话时清除当前会话的未读完成提示
+  useEffect(() => {
+    if (activeId && typeof document !== 'undefined' && !document.hidden) {
+      useChatActivityStore.getState().clearUnread(activeId);
+    }
+    const onVisibilityChange = () => {
+      if (!document.hidden && activeIdRef.current) {
+        useChatActivityStore.getState().clearUnread(activeIdRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [activeId]);
 
   const refreshChatBar = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -2534,6 +2643,7 @@ export function Chat() {
     else setListOpen((value) => !value);
   }, []);
   const selectConversation = useCallback((id: string) => {
+    useChatActivityStore.getState().clearUnread(id);
     setActiveId(id);
     setMobileList(false);
   }, []);

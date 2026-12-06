@@ -308,8 +308,9 @@ export function ChatHistoryManager({
                 <Button variant="danger" size="sm" disabled={working || selected.size === 0} onClick={() => void deleteHistory('selected')}>删除所选 ({selected.size})</Button>
               </div>
             </div>
-            <div className="scroll fade-edges-bottom h-[28rem] overflow-auto rounded-xl border border-line">
-              <table className="w-full min-w-[850px] text-sm">
+            <div className="overflow-hidden rounded-xl border border-line">
+              <div className="scroll fade-edges-bottom h-[28rem] overflow-auto">
+                <table className="w-full min-w-[850px] text-sm">
                 <thead className="sticky top-0 z-10 bg-[var(--glass-bg-strong)] text-left text-fg-2 backdrop-blur">
                   <tr>
                     <th className="p-3"><input type="checkbox" className="accent-[rgb(var(--rgb-accent))]" checked={allSelected} onChange={(event) => setSelected(event.target.checked ? new Set(result.items.map((item) => item.conversation_id)) : new Set())} aria-label="全选会话" /></th>
@@ -335,6 +336,7 @@ export function ChatHistoryManager({
                   {!loading && result.items.length === 0 && <tr><td colSpan={7} className="p-10 text-center text-fg-3">暂无匹配历史</td></tr>}
                 </tbody>
               </table>
+              </div>
             </div>
             <div className="flex items-center justify-end gap-2 text-sm text-fg-2">
               <Button variant="ghost" size="sm" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>上一页</Button>

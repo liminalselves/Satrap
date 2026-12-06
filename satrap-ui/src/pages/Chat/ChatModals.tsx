@@ -124,7 +124,8 @@ function DirectoryPicker({
           <Button variant="ghost" size="sm" disabled={loading} onClick={() => void load(location.trim())}>前往</Button>
         </div>
         {error && <p role="alert" className="rounded-lg border border-[rgb(var(--rgb-red)/0.3)] bg-[rgb(var(--rgb-red)/0.1)] px-3 py-2 text-sm text-red">{error}</p>}
-        <div className="scroll fade-edges fade-edges-sm max-h-72 space-y-0.5 rounded-xl border border-line px-1 py-2">
+        <div className="overflow-hidden rounded-xl border border-line">
+          <div className="scroll fade-edges fade-edges-sm max-h-72 space-y-0.5 px-1 py-2">
           {loading ? (
             <p className="px-2 py-2 text-sm text-fg-3">加载中...</p>
           ) : dirs.length === 0 ? (
@@ -145,6 +146,7 @@ function DirectoryPicker({
               </button>
             ))
           )}
+          </div>
         </div>
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="ghost" onClick={onClose}>取消</Button>

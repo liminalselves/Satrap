@@ -243,3 +243,49 @@ async def test_foreground_subagent_user_pause_returns_interrupted_without_aborti
         assert parsed["paused_by_user"] is True
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_conversation_states_endpoint_and_runtime_flags(tmp_path: Path, monkeypatch: Any) -> None:
+    """会话实时状态接口与列表接口准确反映内存中生成中与待确认状态"""
+    entered = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    class _SlowLLM:
+        def __init__(self) -> None:
+            self.temperature = 0.7
+
+        async def stream_call(self, messages: list[dict[str, Any]], *args: Any, **kw: Any) -> AsyncIterator[LLMCallStreamEvent]:
+            entered.set()
+            await allow_finish.wait()
+            yield LLMCallStreamEvent(kind="done", response=LLMCallResponse(type="answer", content="后台已完成"))
+
+        def set_parameters(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    service = _make_service(tmp_path, monkeypatch, cast(AsyncLLM, _SlowLLM()))
+    server = ChatHTTPServer(service)
+    try:
+        cid = await service.create_conversation()
+        assert (await service.send(cid, "开始异步回复"))["ok"]
+        await asyncio.wait_for(entered.wait(), 5)
+
+        code, states = await server._route("GET", "/api/chat/conversations/states", b"")
+        assert code == 200
+        assert cid in states["generating"]
+        assert states["waiting_user"] == []
+
+        page_code, page = await server._route("GET", "/api/chat/conversations/page?limit=20", b"")
+        assert page_code == 200
+        row = next(item for item in page["conversations"] if item["conversation_id"] == cid)
+        assert row["generating"] is True
+        assert row["waiting_user"] is False
+
+        allow_finish.set()
+        await _wait_task(service, cid)
+
+        done_code, done_states = await server._route("GET", "/api/chat/conversations/states", b"")
+        assert done_code == 200
+        assert cid not in done_states["generating"]
+    finally:
+        await service.close()

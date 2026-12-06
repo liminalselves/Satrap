@@ -243,7 +243,8 @@ export function GroupLayout() {
             : '后端离线。可保存冷配置, 网络动作暂不可执行。'}</Note></div>
         )}
         <div className="relative -mx-1 overflow-x-auto border-t border-line px-4 py-2.5">
-          <nav ref={tabNavRef} className="fade-edges-x fade-edges-sm flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
+          <div className="inline-flex max-w-full overflow-hidden rounded-[12px] border border-line bg-glass p-1">
+            <nav ref={tabNavRef} className="fade-edges-x fade-edges-sm flex max-w-full items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="群详情标签">
             {sections.map(([key, label]) => {
               const active = (validSection ? section : 'overview') === key;
               return (
@@ -259,7 +260,8 @@ export function GroupLayout() {
                 </NavLink>
               );
             })}
-          </nav>
+            </nav>
+          </div>
         </div>
       </Card>
 
