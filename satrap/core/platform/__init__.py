@@ -72,7 +72,7 @@ def error_feedback_send() -> Iterator[None]:
 # - 输出: 可等待对象或 None (均可)
 
 from satrap.core.config.group_session import decode_group_route
-from satrap.core.platform.message_archive import archive_snapshot
+from satrap.core.platform.message_archive import archive_snapshot, record_archive_message
 from satrap.core.type.group_chat import GroupChatError, CAPABILITIES
 from satrap.core.platform.receipt import SendReceipt
 
@@ -398,7 +398,7 @@ class PlatformAdapter(ABC):
     async def archive_message(self, message: PlatformMessage, *, direction: str = "inbound",
                               scope: MessageScope | None = None) -> bool:
         """
-        在唤醒模型之前采集准入消息, 存储失败只记录日志
+        在唤醒模型之前采集准入消息, SQLite 锁冲突有限重试
 
         参数:
         - message: 已由适配器核验的真实平台消息
@@ -432,9 +432,10 @@ class PlatformAdapter(ABC):
                 return False
             snapshot = archive_snapshot(message, direction=direction)
             label = message.group.group_name or "" if message.group else ""
-            return await asyncio.to_thread(store.record, identity, snapshot, label=label)
+            return await record_archive_message(store, identity, snapshot, label=label)
         except Exception as exc:
-            logger.error(f"[消息档案] 采集失败, 平台={self.config.id}, 原因={type(exc).__name__}: {exc}")
+            logger.error(f"[消息档案] 采集失败, 平台={self.config.id}, 消息={str(message.message_id)[:128]!r}, "
+                         f"原因={type(exc).__name__}: {exc}")
             return False
 
     def queue_confirmed_message(self, scope: MessageScope, snapshot: ArchiveMessage, *, label: str = "") -> bool:
@@ -479,7 +480,7 @@ class PlatformAdapter(ABC):
                                             target_id=scope.chat_id), snapshot.message_id, received_at=snapshot.received_at, outbound=True)
             if store is None or suppressed:
                 return False
-            recorded = await asyncio.to_thread(store.record, scope, snapshot, label=label)
+            recorded = await record_archive_message(store, scope, snapshot, label=label)
             observers = tuple(getattr(self, "_flow_observers", ()))
             if recorded and observers:
                 if len(self._archive_tasks) >= self._archive_capacity:
@@ -493,7 +494,8 @@ class PlatformAdapter(ABC):
             logger.warning(f"[消息档案] 出站写入等待被取消, 平台={scope.adapter_id}, 消息={snapshot.message_id}")
             raise
         except Exception as exc:
-            logger.error(f"[消息档案] 出站写入失败, 平台={scope.adapter_id}, 原因={type(exc).__name__}: {exc}")
+            logger.error(f"[消息档案] 出站写入失败, 平台={scope.adapter_id}, 消息={str(snapshot.message_id)[:128]!r}, "
+                         f"原因={type(exc).__name__}: {exc}")
             return False
 
     async def _notify_confirmed_message(self, observers: tuple[Any, ...], scope: MessageScope,

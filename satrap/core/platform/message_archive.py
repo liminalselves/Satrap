@@ -1,14 +1,51 @@
 """将统一消息转换为档案快照, 不下载媒体或保存本地文件与原始事件"""
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+from time import monotonic
 from urllib.parse import urlsplit
 
 from satrap.core.utils.validation import is_bounded_text
 from satrap.core.components.message import PlatformComponentType
-from satrap.core.config.platform_messages import ArchiveMessage
+from satrap.core.config.platform_messages import ArchiveMessage, MessageScope, PlatformMessageStore
 from satrap.core.type.platform import PlatformMessage
 
 from satrap.core.log import logger
+
+
+_ARCHIVE_LOCK_RETRY_SECONDS = 60.0
+_ARCHIVE_LOCK_RETRY_INTERVAL = 0.2
+
+
+async def record_archive_message(store: PlatformMessageStore, scope: MessageScope,
+                                 snapshot: ArchiveMessage, *, label: str = "") -> bool:
+    """写入同一份消息快照, 等待短暂的 SQLite 锁冲突消退"""
+    deadline: float | None = None
+    retries = 0
+    while True:
+        try:
+            recorded = await asyncio.to_thread(store.record, scope, snapshot, label=label)
+        except sqlite3.OperationalError as error:
+            code = (getattr(error, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            now = monotonic()
+            if deadline is None:
+                deadline = now + _ARCHIVE_LOCK_RETRY_SECONDS
+            remaining = deadline - now
+            if remaining <= 0:
+                raise
+            # 复用已核验的快照, 每次由存储重新开启幂等事务
+            await asyncio.sleep(min(_ARCHIVE_LOCK_RETRY_INTERVAL, remaining))
+            if monotonic() >= deadline:
+                raise
+            retries += 1
+        else:
+            if retries:
+                logger.info(f"[消息档案] 写锁重试完成, 平台={scope.adapter_id}, 消息={snapshot.message_id!r}, "
+                            f"方向={snapshot.direction}, 重试={retries}, 新增={recorded}")
+            return recorded
 
 
 def archive_snapshot(message: PlatformMessage, *, direction: str = "inbound") -> ArchiveMessage:

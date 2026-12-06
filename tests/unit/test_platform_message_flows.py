@@ -1,6 +1,7 @@
 """业务链路场景与集中边界契约"""
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
 import json
@@ -745,13 +746,88 @@ async def test_archive_outbound_rejects_mismatched_identity_and_inbound_precedes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outbound", [False, True])
+async def test_archive_retries_sqlite_lock_before_dispatch(tmp_path: Path, monkeypatch, outbound: bool) -> None:
+    """模拟共享库写锁, 放锁后恢复入档, 消息及观察事件保持去重"""
+    adapter = _onebot(tmp_path)
+    adapter.note_connection(True)
+    store = _platform_message_outgoing_store(adapter)
+    scope = MessageScope("ob", "10000", "group", "456")
+    schema = store._connect(create=True)
+    assert schema is not None
+    schema.close()
+
+    def fast_connect(*, create: bool = False) -> sqlite3.Connection | None:
+        connection = original_connect(create=create)
+        if connection is not None:
+            connection.execute("PRAGMA busy_timeout=0")
+        return connection
+
+    blocked = asyncio.Event()
+    blocked_ids: set[str] = set()
+    expected = {"42"} if outbound else {"42", "43", "44"}
+    loop = asyncio.get_running_loop()
+
+    def record_blocked(message_id: str) -> None:
+        blocked_ids.add(message_id)
+        if blocked_ids == expected:
+            blocked.set()
+
+    def track_write(scope: MessageScope, snapshot: ArchiveMessage, *, label: str = "") -> bool:
+        try:
+            return original_record(scope, snapshot, label=label)
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                loop.call_soon_threadsafe(record_blocked, snapshot.message_id)
+            raise
+
+    original_connect, original_record = store._connect, store.record
+    monkeypatch.setattr(store, "_connect", fast_connect)
+    monkeypatch.setattr(store, "record", track_write)
+    observer = AsyncMock()
+    adapter._flow_observers = [observer]
+    event = {"message_type": "group", "self_id": 10000, "user_id": 10000 if outbound else 123,
+             "group_id": 456, "time": time(),
+             "message": [{"type": "text", "data": {"text": "等写锁释放后入档"}}]}
+    events = [{**event, "message_id": int(message_id)} for message_id in sorted(expected)]
+    with closing(sqlite3.connect(store.database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        tasks = [asyncio.create_task(adapter._handle_group_message(message)) for message in events]
+        try:
+            await asyncio.wait_for(blocked.wait(), timeout=3)
+            assert all(not task.done() for task in tasks)
+            assert adapter._event_queue.empty() and observer.await_count == 0
+        finally:
+            writer.rollback()
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+
+    for message in events:
+        await adapter._handle_group_message(message)
+    await adapter.drain_message_archive()
+    rows = store.after(scope, 0)
+    assert {row["message_id"] for row in rows} == expected
+    assert len(rows) == len(expected)
+    assert [row["seq"] for row in rows] == list(range(1, len(expected) + 1))
+    if outbound:
+        observer.assert_awaited_once()
+        assert adapter._event_queue.empty()
+        assert rows[0]["direction"] == "outbound"
+    else:
+        assert not observer.await_count
+        assert {adapter._event_queue.get_nowait().platform_message.message_id for _ in expected} == expected
+        assert adapter._event_queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_archive_failure_does_not_change_success_receipt(tmp_path: Path, caplog) -> None:
     adapter = _onebot(tmp_path)
-    _platform_message_outgoing_store(adapter).record = Mock(side_effect=OSError("故障"))
+    failed_write = Mock(side_effect=OSError("故障"))
+    _platform_message_outgoing_store(adapter).record = failed_write
     receipt = await adapter._send_chunk("group%456", MessageChain.from_text("已送达"))
     await adapter.stop()
     assert receipt.status == "success" and adapter._archive_tasks == set()
-    assert "出站写入失败" in caplog.text
+    failed_write.assert_called_once()
+    assert "[消息档案] 出站写入失败, 平台=ob, 消息='1'" in caplog.text
 
 @pytest.mark.asyncio
 async def test_onebot_confirmation_preserves_account_at_submission(tmp_path: Path) -> None:

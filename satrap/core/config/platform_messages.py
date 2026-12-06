@@ -16,7 +16,7 @@ import uuid
 
 from satrap.core.type.archive import ArchiveMessage, MessageArchiveError, MessageScope, _identity
 from satrap.core.type.conversation import HistoryWindow
-from satrap.core.config.platform_schema import PLATFORM_SCHEMA_VERSION, ensure_platform_tables
+from satrap.core.config.platform_schema import ensure_platform_tables
 
 
 def archive_time(value: str | None) -> float | None:
@@ -89,21 +89,12 @@ class PlatformMessageStore:
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
-            if create:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    ensure_platform_tables(connection)
-            else:
-                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                if version < 4:
-                    connection.close()
-                    return None
-                if version >= PLATFORM_SCHEMA_VERSION:
-                    ensure_platform_tables(connection)
-                else:
-                    with connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        ensure_platform_tables(connection)
+            if not create and int(connection.execute("PRAGMA user_version").fetchone()[0]) < 4:
+                connection.close()
+                return None
+            # 仅在需要迁移时取得结构写锁, 采集事务在 record 中单独开启
+            with connection:
+                ensure_platform_tables(connection)
             return connection
         except Exception:
             connection.close()
