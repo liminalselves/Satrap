@@ -245,6 +245,14 @@ def test_threshold_and_wake_tile_rules():
     issues = _validate(tiles)
     codes = {i.code for i in issues}
     assert "flow_threshold_empty" in codes and "flow_wake_never" in codes
+    assert next(i for i in issues if i.code == "flow_threshold_empty").level == "warning"
+
+    tiles["nodes"][1]["config"] = {
+        "messages": 1, "messages_enabled": False, "chars_enabled": False, "idle_seconds_enabled": False,
+    }
+    threshold_issues = [issue for issue in _validate(tiles) if issue.node == "t"]
+    assert any(i.code == "flow_threshold_empty" and i.level == "warning" for i in threshold_issues)
+    assert not any(i.level == "error" or i.code == "flow_threshold_low" for i in threshold_issues)
 
 
 def test_state_rules():
@@ -398,16 +406,20 @@ def test_archive_required():
     assert any(i.code == "flow_archive_required" for i in issues)
 
 
-def test_new_drain_cleared_hint():
-    """drain 的磁贴驱动写 clear 状态槽的 WF 时给提示"""
+@pytest.mark.parametrize("threshold_enabled", [True, False])
+def test_new_drain_cleared_hint(threshold_enabled):
+    """启用 drain 的磁贴驱动写 clear 状态槽的 WF 时给提示"""
     raw = dict(AGENT_RP)
     raw["nodes"] = [
         {**n, "config": {**n["config"], "on_new": "drain"}} if n["id"] == "th" else
         {**n, "config": {**n["config"], "on_new": "clear"}} if n["id"] == "snapshot" else n
         for n in AGENT_RP["nodes"]
     ]
+    if not threshold_enabled:
+        threshold = next(n for n in raw["nodes"] if n["id"] == "th")
+        threshold["config"].update(messages_enabled=False, chars_enabled=False, idle_seconds_enabled=False)
     issues = _validate(raw, catalog=_catalog(rag={"tools": {}}))
-    assert any(i.code == "flow_new_drain_cleared" for i in issues)
+    assert any(i.code == "flow_new_drain_cleared" for i in issues) == threshold_enabled
 
 
 @pytest.mark.parametrize("kind", ["source", "bucket"])

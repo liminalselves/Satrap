@@ -231,7 +231,7 @@ class TestRealWorkflowCommit:
         try:
             event = make_event(adapter, SCOPE, "第三條", 3)
             archive_event(store, SCOPE, event)
-            obj = DebugObject("flow-test", SCOPE.self_id, "group", SCOPE.chat_id)
+            obj = DebugObject(SCOPE.adapter_id, SCOPE.self_id, "group", SCOPE.chat_id)
             with debug_request(obj, "cas-request"):
                 await session.observe(event)
                 await wait_until(lambda: len(llm.calls) == 2)
@@ -241,7 +241,9 @@ class TestRealWorkflowCommit:
             state = session._flow_store.state_by_scope_key(SCOPE.key, "state")
             assert state["version"] == 1 and state["content"] == "其他写入方"
             assert session._flow_store.positions_for_tile_by_scope_key(SCOPE.key, "t1")["w1"] == 0
-            events = debug_store().events("cas-request")["events"]
+            diagnostic_store = debug_store()
+            events = [item for request in diagnostic_store.requests(object_key=obj.key)["requests"]
+                      for item in diagnostic_store.events(request["request_id"])["events"]]
             assert any(item["category"] == "flow_state" and item["phase"] == "conflict"
                        and item["metadata"]["code"] == "flow_state_conflict"
                        and item["metadata"]["flow_name"] == "cas"
@@ -437,6 +439,34 @@ class TestThresholdPerWF:
 
 class TestRealBusyAndIdle:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("enabled", "expected"), [
+        ("messages", "1 条 ≥ 1"),
+        ("chars", "3 字 ≥ 1"),
+        ("idle_seconds", "距上次触发 2 分钟"),
+        (None, None),
+    ])
+    async def test_threshold_switches_control_hits_and_idle_timer(self, tmp_path, enabled, expected):
+        flow = _threshold_flow(messages=1)
+        config = flow["nodes"][1]["config"]
+        config.update(chars=1, idle_seconds=60)
+        fields = ("messages", "chars", "idle_seconds")
+        flow["defaults"] = {"threshold": {"config": {f"{field}_enabled": False for field in fields}}}
+        if enabled:
+            config[f"{enabled}_enabled"] = True
+        db = database(tmp_path / "messages.db")
+        session = _init_session(flow, db, _archive(db, 0))
+        await _init_def(session)
+        session._tile_last_at["t1"] = time.time() - 125
+        session._start_idle_timer()
+        try:
+            assert (session._idle_task is not None) == (enabled == "idle_seconds")
+            resolved = session._config("t1")
+            assert session._threshold_hit("t1", resolved, [{"text": "abc"}], first_inbound_at=None) == expected
+            assert session._threshold_hit("t1", resolved, [], first_inbound_at=None) is None
+        finally:
+            await session.close_flow_nodes()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("mode,expected", [("queue", 3), ("merge", 2), ("drop", 1)])
     async def test_threshold_never_force_clears_busy(self, tmp_path, mode, expected):
         """阈值检查期间同 WF 不并发; busy 只由真实结束路径释放"""
@@ -481,7 +511,7 @@ class TestRealBusyAndIdle:
 
     @pytest.mark.asyncio
     async def test_idle_threshold_rechecks_all_workflows_before_updating_tile(self, tmp_path):
-        """同一磁贴第二轮 idle 同时触发两个 WF, 不被首个 WF 刷新时间拦截"""
+        """首轮等待真实消息时间, 后续轮次继续同时触发两个 WF"""
         db = database(tmp_path / "messages.db")
         store = PlatformMessageStore(db, SCOPE.adapter_id)
         adapter = FlowAdapter(store)
@@ -497,10 +527,18 @@ class TestRealBusyAndIdle:
                 event = make_event(adapter, SCOPE, f"idle {index}", index)
                 archive_event(store, SCOPE, event)
                 await session.observe(event)
+                assert len(llm.calls) == (index - 1) * 2
+                if index == 1:
+                    assert "t1" not in session._tile_last_at
+                    # 直接用虚拟当前时间验证首次 1 秒边界, 无需等待定时轮询
+                    from unittest.mock import patch
+                    with patch("satrap.edictum.flow.session.time.time", return_value=event.platform_message.received_at + 1):
+                        await session._check_thresholds(background=True)
+                else:
+                    with patch("satrap.edictum.flow.session.time.time", return_value=session._tile_last_at["t1"] + 1):
+                        await session._check_thresholds(background=True)
                 await wait_until(lambda: len(llm.calls) == index * 2)
                 await wait_until(lambda: not session._engine.running_workflows())
-                if index == 1:
-                    await asyncio.sleep(1.02)
             assert {call["run"][0] for call in llm.calls} == {"wa", "wb"}
             assert len({call["run"][2] for call in llm.calls}) == 4
         finally:
@@ -592,10 +630,10 @@ class TestObservationBinding:
         adapter = FlowAdapter(store)
         other = MessageScope(SCOPE.adapter_id, SCOPE.self_id, "group", "other")
         first_llm, second_llm = MockLLM(response("one")), MockLLM(response("two"))
-        first = AsyncFlowSession("first", model_resolver=static_model_resolver(first_llm), flow=_threshold_flow(messages=1),
+        first = AsyncFlowSession("first", model_resolver=static_model_resolver(first_llm), flow=_threshold_flow(messages=2),
                                  db_path=str(database(tmp_path / "messages.db")),
                                  message_store=store, flow_name="first")
-        second = AsyncFlowSession("second", model_resolver=static_model_resolver(second_llm), flow=_threshold_flow(messages=1),
+        second = AsyncFlowSession("second", model_resolver=static_model_resolver(second_llm), flow=_threshold_flow(messages=2),
                                   db_path=str(database(tmp_path / "messages.db")),
                                   message_store=store, flow_name="second")
         first.error_feedback = second.error_feedback = False
@@ -604,6 +642,9 @@ class TestObservationBinding:
                 event = make_event(adapter, scope, "bind", index)
                 archive_event(store, scope, event)
                 await session.observe(event)
+                pending = make_event(adapter, scope, "未达阈值", index + 2)
+                archive_event(store, scope, pending)
+                await session.observe(pending)
             assert len(adapter._flow_observers) == 2
             snapshot = ArchiveMessage(message_id="out-other", sender_id=SCOPE.self_id,
                                       message_time=time.time(), text="outbound", direction="outbound")
@@ -622,6 +663,44 @@ class TestObservationBinding:
             await first.close_flow_nodes()
             await second.close_flow_nodes()
         assert not adapter._flow_observers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_outbound", [False, True])
+    async def test_bot_output_cannot_start_next_batch_and_bucket_controls_visibility(self, tmp_path, include_outbound):
+        """出站允许参与入站批次, 完成后仅有机器人回复时不得再次启动"""
+        db = database(tmp_path / "messages.db")
+        store = PlatformMessageStore(db, SCOPE.adapter_id)
+        adapter = FlowAdapter(store)
+        flow = _threshold_flow(messages=1, snapshot=True)
+        flow["nodes"].append({"id": "bucket", "type": "bucket", "title": "桶",
+                              "config": {"include_outbound": include_outbound}})
+        flow["edges"][0] = {"from": "bucket.out", "to": "t1.messages"}
+        flow["edges"].append({"from": "src.out", "to": "bucket.in"})
+        llm = MockLLM(response("ok"))
+        session = AsyncFlowSession("reentry", model_resolver=static_model_resolver(llm), flow=flow,
+                                   db_path=str(db), message_store=store)
+
+        async def observe_bot(message_id, text):
+            message = ArchiveMessage(message_id=message_id, sender_id=SCOPE.self_id, message_time=time.time(),
+                                     text=text, direction="outbound")
+            store.record(SCOPE, message)
+            await session.observe_outbound(SCOPE, message)
+            await wait_until(lambda: not session._observer_tasks)
+
+        try:
+            for index in (1, 2):
+                if index == 2:
+                    await observe_bot("original-reply", "历史机器人回复")
+                    assert not llm.calls
+                event = make_event(adapter, SCOPE, "入站", index)
+                archive_event(store, SCOPE, event)
+                await session.observe(event)
+            await wait_until(lambda: len(llm.calls) == 1 and not session._engine.running_workflows())
+            assert ("历史机器人回复" in repr(llm.calls[0]["messages"])) == include_outbound
+            await observe_bot("flow-reply", "本轮机器人回复")
+            assert not session._engine.running_workflows() and len(llm.calls) == 1
+        finally:
+            await session.close_flow_nodes()
 
     @pytest.mark.asyncio
     async def test_source_default_view_is_bounded_to_latest_messages(self, tmp_path):

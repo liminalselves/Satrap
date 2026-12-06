@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from satrap.core.call_context import bind_call_origin, current_flow_run, current_flow_workflow
 from satrap.core.framework.Base import AsyncModelWorkflowFramework, AsyncSession
+from satrap.core.log.debug.capture import DebugTrace, current_trace, debug_request, related_request_id
 from satrap.core.log.debug.hooks import record_debug
+from satrap.core.plugin_interop.debug_logging import register_flow_debug_command
 from satrap.core.platform.event import MessageChain
 from satrap.core.platform.receipt import SendReceipt
 from satrap.core.utils.TCBuilder import AsyncToolsManager
 from satrap.core.type.flow.definition import FlowDefinition, FlowNodeInstance
 from satrap.core.type.flow.workflow import ResolvedFlowModel
+from satrap.core.type.debug import DebugObject
 from satrap.core.type.plugin.spec import PluginSpec
 from satrap.core.config.model_snapshot import ModelConfigReader
 from satrap.core.utils.context_policy import apply_context_policy
@@ -24,7 +27,7 @@ from satrap.edictum.flow.message_projection import (
 )
 from satrap.core.type.flow.ports import FlowMessage
 from satrap.edictum.flow.node_resources import MeteredClient, NodeResources
-from satrap.edictum.flow.registry import DEFAULT_SOURCE_MAX_MESSAGES, FlowNodeRegistry
+from satrap.edictum.flow.registry import DEFAULT_SOURCE_MAX_MESSAGES, THRESHOLD_FIELDS, FlowNodeRegistry, threshold_limit
 from satrap.edictum.flow.store import FlowConflictError, FlowStore
 from satrap.edictum.flow.analysis import analyze
 from satrap.edictum.flow.validate import validate
@@ -36,6 +39,7 @@ from satrap.edictum.plugin.runtime import install_plugin_spec_async
 from satrap.edictum.plugin.settings import resolve_runtime_specs
 
 from collections import deque
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 import asyncio
 import contextvars
@@ -106,6 +110,7 @@ class AsyncFlowSession(AsyncSession):
         if db_path is not None:
             init_kwargs["db_path"] = db_path
         super().__init__(session_id, content_callback, **init_kwargs)
+        register_flow_debug_command(self.command_handler)
         self._model_resolver = model_resolver
         self._plugin_installer = plugin_installer
         self._plugin_catalog = plugin_catalog
@@ -384,7 +389,7 @@ class AsyncFlowSession(AsyncSession):
         if self._definition is None:
             return
         idles = [
-            int(self._config(node.id).get("idle_seconds") or 0)
+            threshold_limit(self._config(node.id), "idle_seconds")
             for node in self._definition.nodes.values() if node.type == "threshold"
         ]
         period = min((x for x in idles if x > 0), default=0)
@@ -397,10 +402,15 @@ class AsyncFlowSession(AsyncSession):
                 await asyncio.sleep(interval)
                 try:
                     await self._ensure_engine()
-                    await self._check_thresholds()
+                    await self._check_thresholds(background=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
+                    with self._flow_debug("定时阈值") as trace:
+                        if trace is not None:
+                            trace.status = "failed"
+                        self._record_flow_diagnostic("flow_threshold", "error", status="failed",
+                                                     metadata={"error_type": type(error).__name__})
                     logger.warning(f"[流程会话] idle 检查异常: {error}")
 
         self._idle_task = asyncio.create_task(_loop(), name=f"flow-idle-{self.session_id}")
@@ -595,9 +605,13 @@ class AsyncFlowSession(AsyncSession):
                     event_id=uuid.uuid4().hex, kind="call", tile=tile_id,
                     why=f"{tile_title}: 交接调用", payload=str(payload or ""),
                     source_wf=caller_id, message=message, source_event=source_event,
+                    debug_parent_id=related_request_id(),
                 )
                 await session._ensure_engine()
                 delivered = await session._engine.handoff(tile_id, event)
+                session._record_flow_diagnostic("flow_handoff", "end", status="success" if delivered else "blocked",
+                                                metadata={"tile": tile_id, "wf": caller_id, "run_id": run_id,
+                                                          "event_id": event.event_id})
                 return {"ok": delivered, "delivered": delivered,
                         "target": tile_title}
 
@@ -619,6 +633,8 @@ class AsyncFlowSession(AsyncSession):
         snapshot = self._plugin_apply_snapshot
         catalog = snapshot.catalog if snapshot is not None else self._plugin_catalog
         for name in plugins:
+            if name == "debug_logger":
+                continue   # 旧配置中的节点级挂载由流程原生命令接管
             if name == "flow_snapshot":
                 continue   # 内置插件由 _bind_snapshot_tools 注入
             spec = self._plugin_specs.get(name)
@@ -653,11 +669,14 @@ class AsyncFlowSession(AsyncSession):
         async def scheduled_sender(scope: Any, scheduled_text: str) -> Any:
             return await self._send_scheduled_scope(scope, scheduled_text, run_id=run_id)
 
-        return await send_flow_reply(
+        sent = await send_flow_reply(
             send_scheduled=scheduled_sender,
             scope=self._bound_scope, text=text,
             foreground_sender=sender, quote_trigger=quote_trigger,
         )
+        self._record_flow_diagnostic("flow_reply", "end", status="success" if sent else "failed",
+                                     metadata={"run_id": run_id, "channel": "foreground" if sender else "scheduled"})
+        return sent
 
     def _flow_name(self) -> str:
         """流程配置名, 用作持久化分组的第二维; 缺省退化为 session_id"""
@@ -753,6 +772,14 @@ class AsyncFlowSession(AsyncSession):
         """
         # 先绑定真实对话与适配器, 初始化校验才能使用实际会话类型和后台发送能力
         self._bind_archive(event)
+        with self._flow_debug("入站", parent=event.call_origin.request_id) as trace:
+            if trace is not None:
+                self._record_flow_diagnostic("flow_observation", "start", metadata={
+                    "message_id": event.call_origin.source_message_id,
+                })
+            await self._observe(event)
+
+    async def _observe(self, event: Any) -> None:
         await self._ensure_initialized()
         if self._definition is None or self._closed:
             return
@@ -820,11 +847,14 @@ class AsyncFlowSession(AsyncSession):
     async def _settle_new_observations(self) -> None:
         """后台完成 /new 结算并回放暂存消息; 失败时保留边界供下次重试"""
         try:
-            await self._settle_new()
+            with self._flow_debug("会话切换", parent=related_request_id()):
+                await self._settle_new()
             self._new_done = True
             while self._new_events and not self._closed:
                 # 成功处理后才出队; 异常保留下次 /new 结算重试, 不丢首条待回放消息。
-                await self._observe_ready(self._new_events[0])
+                event = self._new_events[0]
+                with self._flow_debug("入站回放", parent=event.call_origin.request_id):
+                    await self._observe_ready(event)
                 self._new_events.popleft()
         except asyncio.CancelledError:
             raise
@@ -871,9 +901,16 @@ class AsyncFlowSession(AsyncSession):
         if scope.key != self._scope_key or self._closed:
             return
         try:
-            await self._ensure_initialized()
-            await self._ensure_engine()
-            await self._check_thresholds()
+            obj = self._flow_debug_object()
+            parent = related_request_id(obj) if obj is not None else ""
+            with self._flow_debug("出站回流", parent=parent) as trace:
+                if trace is not None:
+                    self._record_flow_diagnostic("flow_observation", "start", metadata={
+                        "message_id": getattr(snapshot, "message_id", ""), "direction": "outbound",
+                    })
+                await self._ensure_initialized()
+                await self._ensure_engine()
+                await self._check_thresholds()
         except Exception as error:
             logger.warning(f"[流程会话] 出站观察处理失败: {error}")
 
@@ -917,13 +954,17 @@ class AsyncFlowSession(AsyncSession):
         for node in self._definition.nodes.values():
             if node.type != "threshold":
                 continue
-            mode = str(self._config(node.id).get("on_new") or "drop")
+            config = self._config(node.id)
+            mode = str(config.get("on_new") or "drop")
             wf_ids = self._threshold_wfs(node.id)
-            positions = await asyncio.to_thread(
-                self._flow_store.positions_for_tile_by_scope_key, self._scope_key, node.id)
             if mode == "drain" and self._message_store is not None:
-                await self._drain_threshold(node, wf_ids, positions, latest)
-            elif mode == "drop":
+                if any(threshold_limit(config, field) for field in THRESHOLD_FIELDS):
+                    positions = await asyncio.to_thread(
+                        self._flow_store.positions_for_tile_by_scope_key, self._scope_key, node.id)
+                    await self._drain_threshold(node, wf_ids, positions, latest)
+                    continue
+                mode = "drop"  # 阈值全关时直接推进到新档案起点
+            if mode == "drop":
                 for wf_id in wf_ids:
                     await asyncio.to_thread(
                         self._flow_store.drop_position_by_scope_key,
@@ -962,6 +1003,7 @@ class AsyncFlowSession(AsyncSession):
                     self._scope_key, committed,
                     int(self._config(node.id).get("max_batch") or 200),
                     received_from=None,
+                    include_outbound=self._threshold_includes_outbound(node.id),
                 )
                 if not pending:
                     break
@@ -971,6 +1013,7 @@ class AsyncFlowSession(AsyncSession):
                     why=f"/new drain: {node.title}",
                     batch=tuple(self._to_flow_message(m) for m in pending),
                     batch_from=committed, batch_to=pending[-1]["seq"],
+                    debug_parent_id=related_request_id(),
                 )
                 try:
                     # 经引擎统一调度, 与常规触发共享 busy/queue, 不直接并发调用 _run_workflow
@@ -1036,6 +1079,24 @@ class AsyncFlowSession(AsyncSession):
                 metadata[key] = output[key]
         kwargs["metadata"] = metadata
         record_debug(category, phase, **kwargs)
+
+    def _flow_debug_object(self) -> DebugObject | None:
+        scope = self._bound_scope
+        if scope is None or scope.conversation_kind not in {"group", "private"}:
+            return None
+        try:
+            return DebugObject(scope.adapter_id, scope.self_id, scope.conversation_kind, scope.chat_id)
+        except ValueError:
+            return None
+
+    def _flow_debug(self, title: str, *, parent: str = "", request_id: str = "") -> AbstractContextManager[DebugTrace | None]:
+        """为独立调度或运行建立作用域, 沿用当前对话的采集策略"""
+        obj = self._flow_debug_object()
+        if obj is None:
+            return nullcontext()
+        return debug_request(obj, request_id or f"flow-{uuid.uuid4().hex}",
+                             context_id=self.session_id, title=f"{self._flow_name()} · {title}",
+                             parent_request_id=parent)
 
     def _forget_event(self, event_id: str) -> None:
         """事件全部 WF 引用结束后清理共享 transform 结果"""
@@ -1199,6 +1260,7 @@ class AsyncFlowSession(AsyncSession):
                 why="控制面板手动唤醒" if manual else f"唤醒: {getattr(decision, 'reason', 'custom')}",
                 message=msg, payload=payload, payload_message_ids=payload_message_ids,
                 source_event=event,
+                debug_parent_id=related_request_id(),
             )
             if manual:
                 event.get_extra(_MANUAL_EVENT_IDS_EXTRA).append(flow_event.event_id)
@@ -1216,14 +1278,19 @@ class AsyncFlowSession(AsyncSession):
 
     async def _on_wf_trigger(self, wf_id: str, event: Any) -> None:
         """WF 被触发: 拉取输入并运行, 结果按 send_mode 发送"""
-        await self._run_workflow(wf_id, event)
+        while event is not None:
+            run_id = uuid.uuid4().hex
+            with self._flow_debug(self._title_of(wf_id), parent=event.debug_parent_id, request_id=f"flow-{run_id}"):
+                event = await self._run_workflow(wf_id, event, run_id)
 
-    async def _run_workflow(self, wf_id: str, event: Any) -> None:
+    async def _run_workflow(self, wf_id: str, event: Any, run_id: str) -> Any:
         """执行一次 WF 运行; 状态槽提交/位置推进/失败处理按运行时契约"""
-        run_id = uuid.uuid4().hex
         self._events.append({"at": time.time(), "kind": "run_start",
                              "wf": wf_id, "run_id": run_id, "event_id": event.event_id, "why": event.why})
-        record_debug("flow_run", "start", metadata={"wf": wf_id, "run_id": run_id, "event_id": event.event_id})
+        self._record_flow_diagnostic("flow_run", "start", metadata={
+            "wf": wf_id, "run_id": run_id, "event_id": event.event_id, "tile": event.tile,
+            "why": event.why, "source_wf": event.source_wf,
+        })
         tile = event.tile if event.kind == "batch" else ""
         if tile:
             self._inflight[(tile, wf_id)] = event.batch_to
@@ -1271,16 +1338,16 @@ class AsyncFlowSession(AsyncSession):
                     run_token=run_id, invalidated_run_ids=self._invalidated_run_ids,
                 )
                 for commit in commits:
-                    record_debug("flow_state", "commit", metadata={
+                    self._record_flow_diagnostic("flow_state", "commit", metadata={
                         "state": commit.state_id, "version": commit.base_version + 1,
                         "covers_to": commit.covers_to, "run_id": run_id})
             # 发送: send_mode 决定前台回复或后台发送
             await self._send_output(wf_id, output or "", event, run_id=run_id)
             # done 事件
-            await self._engine.complete(wf_id, event, output or "")
+            await self._engine.complete(wf_id, event, output or "", debug_parent_id=related_request_id())
             self._events.append({"at": time.time(), "kind": "run_end", "wf": wf_id,
                                  "run_id": run_id, "status": "ok"})
-            record_debug("flow_run", "end", metadata={"wf": wf_id, "run_id": run_id, "status": "ok"})
+            self._record_flow_diagnostic("flow_run", "end", status="success", metadata={"wf": wf_id, "run_id": run_id})
             self._failure_notified.pop(wf_id, None)
         except Exception as error:
             self._discard_pending(wf_id)
@@ -1289,7 +1356,12 @@ class AsyncFlowSession(AsyncSession):
                 self._record_manual_error(source_event, "flow_workflow_failed")
             self._events.append({"at": time.time(), "kind": "run_end", "wf": wf_id,
                                  "run_id": run_id, "status": "failed", "error": str(error)[:200]})
-            record_debug("flow_run", "end", metadata={"wf": wf_id, "run_id": run_id, "status": "failed"})
+            trace = current_trace()
+            if trace is not None:
+                trace.status = "timeout" if isinstance(error, TimeoutError) else "failed"
+            self._record_flow_diagnostic("flow_run", "end", status="failed",
+                                         metadata={"wf": wf_id, "run_id": run_id, "error_type": type(error).__name__},
+                                         bodies={"output": {"error": str(error)[:500]}})
             logger.error(f"[流程会话] 流程 {self._flow_name()} 节点 {wf_id} 运行失败 "
                          f"run={run_id} scope={self._scope_key}: {error}")
             if isinstance(error, BudgetExceeded):
@@ -1326,8 +1398,7 @@ class AsyncFlowSession(AsyncSession):
             if self._transform is not None:
                 self._transform.forget_run(run_id)
             next_event = await self._engine.finish(wf_id, event)
-            if next_event is not None:
-                await self._on_wf_trigger(wf_id, next_event)
+        return next_event
 
     async def _wf_run(self, wf: Any, wf_id: str, pulled: list[Any], event: Any) -> str:
         """
@@ -1519,9 +1590,12 @@ class AsyncFlowSession(AsyncSession):
                 source_event = getattr(event, "source_event", None)
                 if source_event is not None and self._is_manual_wake(source_event):
                     # 手动请求要求可追踪的业务发送证据; 普通流程仍走后台 scheduled 通道。
-                    await source_event.send(MessageChain.from_text(output))
+                    receipt = await source_event.send(MessageChain.from_text(output))
                 else:
-                    await self._send_scheduled_scope(self._bound_scope, output, run_id=run_id)
+                    receipt = await self._send_scheduled_scope(self._bound_scope, output, run_id=run_id)
+                self._record_flow_diagnostic("flow_reply", "end", status=getattr(receipt, "status", "unknown"),
+                                             metadata={"node": e.target, "wf": wf_id, "run_id": run_id,
+                                                       "event_id": event.event_id, "mode": send_mode})
             # flow_reply: 模型已通过工具发过了, 不做兜底
             # group_chat_reply: 由 group_chat 插件自己发, 不干预
 
@@ -1623,7 +1697,7 @@ class AsyncFlowSession(AsyncSession):
         self._wake_count[node.id] = 0
         return True
 
-    async def _check_thresholds(self) -> None:
+    async def _check_thresholds(self, *, background: bool = False) -> None:
         """按 seq 检查阈值磁贴, 每个 WF 只看自己位置之后的消息, 只触发满足的 WF"""
         if self._message_store is None or not self._scope_key or self._flow_store is None:
             return
@@ -1636,7 +1710,11 @@ class AsyncFlowSession(AsyncSession):
             positions = await asyncio.to_thread(
                 self._flow_store.ensure_positions_for_tile, node.id, wf_ids)
             config = self._config(node.id)
+            if not any(threshold_limit(config, field) for field in THRESHOLD_FIELDS):
+                continue
             # 首次部署、新 scope 和新增驱动都从当前桶末尾开始, 不回放触发前的历史。
+            include_outbound = self._threshold_includes_outbound(node.id)
+            batch_limit = int(config.get("max_batch") or 200)
             fired = False
             for wf_id, committed in positions.items():
                 # 已下发未提交的批次不再重复入队: inflight 阻止运行中同一批再入队;
@@ -1644,26 +1722,37 @@ class AsyncFlowSession(AsyncSession):
                 floor = max(committed, self._inflight.get((node.id, wf_id), committed))
                 pending = await asyncio.to_thread(
                     self._message_store.after_by_scope_key,
-                    self._scope_key, floor,
-                    int(config.get("max_batch") or 200),
-                    received_from=self._history_start,
+                    self._scope_key, floor, batch_limit,
+                    received_from=self._history_start, include_outbound=include_outbound,
                 )
-                hit = self._threshold_hit(node.id, config, committed, pending)
+                # 出站可补充已有的入站批次, 单独由出站形成的尾部不能再启动流程
+                first_inbound = next((row for row in pending if row.get("direction") != "outbound"), None)
+                if first_inbound is None and len(pending) == batch_limit:
+                    # 继续检查单批窗口之后是否有入站, 避免长出站积压卡住游标
+                    later = await asyncio.to_thread(
+                        self._message_store.after_by_scope_key, self._scope_key, pending[-1]["seq"], 1,
+                        received_from=self._history_start, include_outbound=False,
+                    )
+                    first_inbound = later[0] if later else None
+                if first_inbound is None:
+                    continue
+                hit = self._threshold_hit(node.id, config, pending, first_inbound_at=first_inbound.get("received_at"))
                 if not hit:
                     continue
-                batch_to = pending[-1]["seq"] if pending else committed
+                batch_to = pending[-1]["seq"]
                 # busy 只由引擎在运行结束时清除; 位置落后不能作为复位依据
                 from satrap.core.type.flow.events import FlowEvent
-                event = FlowEvent(
-                    event_id=uuid.uuid4().hex, kind="batch", tile=node.id,
-                    why=f"{node.title}: {hit}",
-                    batch=tuple(self._to_flow_message(m) for m in pending),
-                    batch_from=committed, batch_to=batch_to,
-                )
-                # 只触发这一个 WF; targets 限定传播终点 (经逻辑门也一样);
-                # 忙碌时按 on_busy 入队/合并/丢弃, 不重复记 inflight
-                await self._engine.fire(node.id, event, targets={wf_id})
-                fired = True
+                with self._flow_debug("定时阈值") if background else nullcontext():
+                    event = FlowEvent(
+                        event_id=uuid.uuid4().hex, kind="batch", tile=node.id,
+                        why=f"{node.title}: {hit}",
+                        batch=tuple(self._to_flow_message(m) for m in pending),
+                        batch_from=committed, batch_to=batch_to,
+                        debug_parent_id=related_request_id() if current_trace() is not None else "",
+                    )
+                    # targets 限定传播终点, 忙碌时由引擎按 on_busy 处理
+                    result = await self._engine.fire(node.id, event, targets={wf_id})
+                fired = fired or result == "fired"
             if fired:
                 # 同一磁贴的所有 WF 共用同一轮 idle 基准, 不在循环中提前刷新
                 self._tile_last_at[node.id] = time.time()
@@ -1676,22 +1765,48 @@ class AsyncFlowSession(AsyncSession):
             self._refresh_resolved()
         return sorted(self._drives.get(tile_id, ()))
 
+    def _threshold_includes_outbound(self, tile_id: str) -> bool:
+        """沿磁贴的消息输入读取相连消息桶的出站筛选"""
+        if self._definition is None:
+            return True
+        node_id, port = tile_id, "messages"
+        visited: set[str] = set()
+        while node_id not in visited:
+            visited.add(node_id)
+            edge = next((edge for edge in self._definition.edges
+                         if edge.target == node_id and edge.target_port == port), None)
+            if edge is None or self._definition.nodes[edge.source].type != "bucket":
+                break
+            node_id, port = edge.source, "in"
+            if not self._config(node_id).get("include_outbound", True):
+                return False
+        return True
+
     def _threshold_hit(
-        self, tile_id: str, config: dict[str, Any], committed: int, pending: list[Any],
+        self, tile_id: str, config: dict[str, Any], pending: list[Any], *, first_inbound_at: float | None,
     ) -> str | None:
         """按消息数/字符数/闲置时间判定是否触发"""
         count = len(pending)
-        chars = sum(len(str(m.get("text") or "")) for m in pending)
         if count <= 0:
             return None
-        if int(config.get("messages") or 0) > 0 and count >= int(config["messages"]):
-            return f"{count} 条 ≥ {config['messages']}"
-        if int(config.get("chars") or 0) > 0 and chars >= int(config["chars"]):
-            return f"{chars} 字 ≥ {config['chars']}"
-        if int(config.get("idle_seconds") or 0) > 0 and count >= max(1, int(config.get("min_messages") or 1)):
-            last = self._tile_last_at.get(tile_id, 0.0)
-            if time.time() - last >= int(config["idle_seconds"]):
-                return f"距上次触发 {int((time.time() - last) / 60)} 分钟"
+        messages_limit = threshold_limit(config, "messages")
+        if messages_limit and count >= messages_limit:
+            return f"{count} 条 ≥ {messages_limit}"
+        chars_limit = threshold_limit(config, "chars")
+        if chars_limit:
+            chars = sum(len(str(m.get("text") or "")) for m in pending)
+            if chars >= chars_limit:
+                return f"{chars} 字 ≥ {chars_limit}"
+        idle_seconds = threshold_limit(config, "idle_seconds")
+        if idle_seconds and count >= max(1, int(config.get("min_messages") or 1)):
+            now = time.time()
+            last = self._tile_last_at.get(tile_id)
+            baseline = last if last is not None else (first_inbound_at or now)
+            elapsed = now - baseline
+            if elapsed >= idle_seconds:
+                duration = f"{int(elapsed / 60)} 分钟" if elapsed >= 60 else f"{int(elapsed)} 秒"
+                label = "距上次触发" if last is not None else "距首条待处理入站"
+                return f"{label} {duration}"
         return None
 
     def _to_flow_message(self, item: Any) -> Any:

@@ -925,6 +925,84 @@ def _manual_real_runtime(
 
 
 @pytest.mark.asyncio
+async def test_flow_native_debug_command_and_detached_observation(tmp_path: Path, monkeypatch):
+    """流程命令沿用管理员权限, 入站请求结束后各 WF 仍可采集"""
+    from satrap.core.config.administrator_groups import AdministratorService
+    from satrap.core.log.debug.capture import debug_store, debug_writer
+    from satrap.core.log.debug.policy import policy_store
+    from satrap.core.platform import current_adapter_manager, set_current_adapter_manager
+    from satrap.core.type.debug import DebugObject
+    from satrap.edictum.flow.session import AsyncFlowSession
+    from tests.support.flow_runtime import MockLLM, archive_event, make_event, response, wait_until
+
+    monkeypatch.setenv("SATRAP_LOG_ROOT", str(tmp_path / "logs"))
+    monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
+    llm = MockLLM(response("正常回复"))
+    scope, store, adapter, scheduler, manager, _ = _manual_real_runtime(tmp_path, llm, _manual_flow())
+    administrators = AdministratorService(
+        lambda: [{"id": scope.adapter_id, "type": "onebot", "instance_id": "instance-1"}],
+        [{"id": "debug", "name": "本群诊断", "enabled": True, "members": [],
+          "chats": [{"platform_id": scope.adapter_id, "chat_id": scope.chat_id}],
+          "plugin_scope": {"mode": "selected", "included": ["debug_logger"], "excluded": []}}],
+    )
+    previous = current_adapter_manager()
+    set_current_adapter_manager(SimpleNamespace(administrator_service=administrators))
+    release = asyncio.Event()
+    original_observe = AsyncFlowSession.observe
+
+    async def delayed_observe(session, event):
+        await release.wait()
+        await original_observe(session, event)
+
+    monkeypatch.setattr(AsyncFlowSession, "observe", delayed_observe)
+    writer = None
+    try:
+        for index, command, expected in (
+            (1, "/debug on", "已开启"),
+            (2, "/debug default on", "不能修改整体"),
+            (3, "/debug status", "生效: 开启"),
+        ):
+            event = make_event(adapter, scope, command, index, mention=True)
+            archive_event(store, scope, event)
+            await scheduler.execute(event)
+            assert expected in adapter.sent[-1]["text"]
+            assert not llm.calls
+        assert not policy_store().read().default_enabled
+        assert all(not entry.session._workflows for entry in manager.entries.values())
+
+        incoming = make_event(adapter, scope, "触发流程", 4, mention=True)
+        archive_event(store, scope, incoming)
+        await scheduler.execute(incoming)
+        release.set()
+        await manager.drain_observations()
+        session = next(iter(manager.entries.values())).session
+        await wait_until(lambda: llm.calls and not session._engine.running_workflows())
+        writer = debug_writer()
+        assert writer.flush()
+        diagnostic_store = debug_store()
+        requests = diagnostic_store.requests(object_key=DebugObject.from_origin(incoming.call_origin).key)["requests"]
+        run_id = "flow-" + llm.calls[0]["run"][2]
+        run = next(request for request in requests if request["request_id"] == run_id)
+        observation = next(request for request in requests if request["request_id"] == run["parent_request_id"])
+        assert observation["parent_request_id"] == incoming.call_origin.request_id
+        assert {item["category"] for item in diagnostic_store.events(run_id)["events"]} >= {"flow_run", "flow_reply"}
+        trigger = diagnostic_store.events(observation["request_id"])["events"]
+        assert any(item["category"] == "flow_trigger" for item in trigger)
+
+        off = make_event(adapter, scope, "/debug off", 5, mention=True)
+        await scheduler.execute(off)
+        assert "已关闭" in adapter.sent[-1]["text"]
+        assert not policy_store().read().resolve(DebugObject.from_origin(off.call_origin)).enabled
+    finally:
+        release.set()
+        for entry in manager.entries.values():
+            await entry.session.close_flow_nodes()
+        if writer is not None:
+            writer.close()
+        set_current_adapter_manager(previous)
+
+
+@pytest.mark.asyncio
 async def test_flow_scheduler_real_session_observes_serially(tmp_path: Path):
     """公开 execute 入口投递到真实会话, 两个唤醒事件按顺序运行真实 WF。"""
     from satrap.core.config.platform_messages import MessageScope, PlatformMessageStore

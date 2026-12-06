@@ -499,7 +499,7 @@ class TriggerEngine:
             self._settle_event_waiters(event.event_id)
         return "fired"
 
-    async def complete(self, wf_id: str, event: FlowEvent, output: str) -> None:
+    async def complete(self, wf_id: str, event: FlowEvent, output: str, *, debug_parent_id: str = "") -> None:
         """
         WF 完成后发 done 事件给下游
 
@@ -507,11 +507,13 @@ class TriggerEngine:
         - wf_id: 完成的 WF 节点 id
         - event: 驱动它的原始事件 (沿用 event_id 传播)
         - output: WF 输出文本
+        - debug_parent_id: 完成方运行的诊断请求
         """
         done = FlowEvent(
             event_id=event.event_id, kind="call", tile=wf_id,
             why=f"{self._title(wf_id)} 完成", payload=output, source_wf=wf_id,
             source_event=getattr(event, "source_event", None),
+            debug_parent_id=debug_parent_id or event.debug_parent_id,
         )
         await self._emit(wf_id, "done", done, depth=0)
         await self._cleanup_event(done.event_id)
@@ -778,6 +780,7 @@ class TriggerEngine:
                 payload_message_ids=event.payload_message_ids or previous.payload_message_ids,
                 source_wf=event.source_wf or previous.source_wf,
                 source_event=event.source_event or previous.source_event,
+                debug_parent_id=event.debug_parent_id or previous.debug_parent_id,
             )
             if event.kind == "batch":
                 state.last_batch_to = max(state.last_batch_to, event.batch_to)

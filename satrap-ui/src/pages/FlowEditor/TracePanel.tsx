@@ -16,6 +16,7 @@ export interface TraceFocus {
 }
 
 function rootTag(path: TracePath, types: TypeIndex) {
+  if (path.disabled) return <Badge tone="neutral">阈值 · 已关闭</Badge>;
   if (path.root === null) return <Badge tone="red">断开, 不会触发</Badge>;
   if (path.root === 'wake') return <Badge tone="pink">唤醒 · 前台</Badge>;
   if (path.root === 'threshold') return <Badge tone="teal">阈值 · 后台</Badge>;

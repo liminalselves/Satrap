@@ -129,6 +129,59 @@ async function flow_edit_roundtrip(runtime) {
   console.log('PASS: 已有流程按存档还原, 原样保存后存档一致并带修订号并返回 Agent 配置, 命令面板可直达');
 }
 
+async function flow_threshold_switches(runtime) {
+  const flow = structuredClone(FLOWS.agent_rp);
+  const threshold = flow.nodes.find((node) => node.id === 'th');
+  Object.assign(threshold.config, { chars: 0, idle_seconds: 90, min_messages: 3 });
+  flow.defaults = { ...flow.defaults, threshold: { version: 1, config: { chars: 2400 } } };
+  const { page, origin, requests, errors } = await open(runtime, { sessions: { rp: flowConfig(flow) } });
+  const url = `${origin}/agents/rp/flow`;
+  await page.goto(url);
+  const tile = page.locator('[data-flow-node="th"]');
+  await tile.click();
+  const messages = page.getByRole('switch', { name: '按消息数触发' });
+  const chars = page.getByRole('switch', { name: '按字符数触发' });
+  const time = page.getByRole('switch', { name: '按时间触发' });
+  const messagesField = page.getByRole('spinbutton', { name: '消息数', exact: true });
+  await tile.getByText('12 条 或 90 秒').waitFor();
+  assert.equal(await chars.getAttribute('aria-checked'), 'false');
+
+  await messages.click();
+  await messagesField.waitFor({ state: 'hidden' });
+  await tile.getByText('90 秒', { exact: true }).waitFor();
+  assert.equal(await time.getAttribute('aria-checked'), 'true');
+  await messages.click();
+  assert.equal(await messagesField.inputValue(), '12');
+  await messages.click();
+
+  await chars.click();
+  assert.equal(await page.getByRole('spinbutton', { name: '字符数', exact: true }).inputValue(), '2400');
+  await chars.click();
+  await time.click();
+  await tile.getByText('触发已关闭', { exact: true }).waitFor();
+  await page.locator('[data-flow-node="agent"]').getByText('LLM · 未触发').waitFor();
+  await page.getByText('阈值 · 已关闭').waitFor();
+  await page.getByRole('spinbutton', { name: '最少消息' }).waitFor({ state: 'hidden' });
+
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByText('流程已保存').waitFor();
+  const saved = requests.find((item) => item.method === 'PATCH').body.params.flow.nodes.find((node) => node.id === 'th');
+  assert.deepEqual(saved.config, {
+    messages: 12, chars: 2400, idle_seconds: 90, min_messages: 3,
+    messages_enabled: false, chars_enabled: false, idle_seconds_enabled: false,
+  });
+
+  await page.waitForURL(`${origin}/agents?edictum=rp`);
+  await page.goto(url);
+  await tile.click();
+  assert.equal(await time.getAttribute('aria-checked'), 'false');
+  await time.click();
+  assert.equal(await page.getByRole('spinbutton', { name: '距上次触发（秒）' }).inputValue(), '90');
+  assert.equal(await page.getByRole('spinbutton', { name: '最少消息' }).inputValue(), '3');
+  assert.deepEqual(errors, []);
+  console.log('PASS: 阈值条件独立开关, 全关可保存, 重新启用保留数值');
+}
+
 async function flow_agent_editor_entry(runtime) {
   /** 抽屉新建 flow: 隐藏参数, 先在抽屉里选插件, 下一步进入编辑器且未创建配置; WF 只能选用抽屉选好的插件; 选模板后第一次保存才 create 并带上插件 */
   const catalog = [...PLUGINS, { name: 'memory', version: '1.0.0', author: 'satrap', description: '长期记忆', config_schema: {}, capabilities: {},
@@ -507,10 +560,15 @@ async function flow_session_plugins(runtime) {
   /** WF 插件只列出插件页已启用的插件和内置插件; 已选但未启用的标注出来; 检查带上会话插件; 链接打开该流程的插件管理 */
   const catalog = [...PLUGINS, { name: 'base_take', version: '1.0.0', author: 'satrap', description: '联网搜索与网页抓取', config_schema: {}, capabilities: {},
     flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] }, { name: 'memory', version: '1.0.0', author: 'satrap', description: '长期记忆', config_schema: {}, capabilities: {},
-    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] }];
+    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] },
+  { name: 'debug_logger', version: '1.0.0', author: 'satrap', description: '高级诊断', config_schema: {}, capabilities: {} }];
   const flow = structuredClone(FLOWS.agent_rp);
-  flow.nodes.find((node) => node.id === 'agent').config.plugins = 'flow_snapshot\nmemory';
-  const plugins = [{ name: 'group_chat', enabled: true, config: {}, capabilities: {} }, { name: 'base_take', enabled: false, config: {}, capabilities: {} }];
+  flow.nodes.find((node) => node.id === 'agent').config.plugins = 'flow_snapshot\nmemory\ndebug_logger';
+  const plugins = [
+    { name: 'group_chat', enabled: true, config: {}, capabilities: {} },
+    { name: 'base_take', enabled: false, config: {}, capabilities: {} },
+    { name: 'debug_logger', enabled: true, config: {}, capabilities: {} },
+  ];
   const notEnabled = { code: 'flow_plugin_not_enabled', level: 'warning', category: '配置', node: 'agent', field: 'plugins', message: 'Agent 使用的插件 memory 未在插件页启用' };
   const { page, origin, requests, errors } = await open(runtime, {
     sessions: { rp: { ...flowConfig(flow), plugins } },
@@ -589,6 +647,7 @@ async function flow_runtime_status(runtime) {
 
 export const scenarios = [
   ['flow-edit-roundtrip', flow_edit_roundtrip],
+  ['flow-threshold-switches', flow_threshold_switches],
   ['flow-agent-editor-entry', flow_agent_editor_entry],
   ['flow-create-type-plugins', flow_create_type_plugins],
   ['flow-drawer-edit-entry', flow_drawer_edit_entry],

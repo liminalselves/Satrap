@@ -480,6 +480,14 @@ def current_trace() -> DebugTrace | None:
     return trace if trace is not None and trace._active else None
 
 
+def related_request_id(obj: DebugObject | None = None) -> str:
+    """关联上下文中的诊断请求, 允许派生任务引用已结束的同对象请求"""
+    trace = _CURRENT.get()
+    if trace is None or (obj is not None and trace.selection.object != obj):
+        return ""
+    return trace.request_id
+
+
 def record_session_start(session: object) -> None:
     """
     声明本轮会话内部的可观测范围, 自定义实现不冒充完整内置链路

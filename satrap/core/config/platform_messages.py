@@ -285,7 +285,7 @@ class PlatformMessageStore:
 
     def after_by_scope_key(
         self, scope_key: str, seq: int, limit: int = 500,
-        *, received_from: float | None = None,
+        *, received_from: float | None = None, include_outbound: bool = True,
     ) -> list[dict[str, Any]]:
         """
         按已冻结的对话键读取某位置之后的消息, 供流程会话按自有绑定取批次
@@ -295,6 +295,7 @@ class PlatformMessageStore:
         - seq: 已提交位置, 返回 seq 更大的消息; 0 表示从头读
         - limit: 单批上限, 1 到 1000
         - received_from: 档案起点 (秒); 提供时起点之前的消息不可见 (/new 语义)
+        - include_outbound: 是否读取出站; 筛选在单批上限之前执行
 
         返回:
         - 按 seq 升序的消息列表 (active + recalled, 含删除占位以保证序号连续可读)
@@ -307,11 +308,12 @@ class PlatformMessageStore:
         if connection is None:
             return []
         boundary = " AND received_at>=?" if received_from is not None else ""
+        direction = "" if include_outbound else " AND direction='inbound'"
         args: tuple[Any, ...] = (scope_key, seq, limit) if received_from is None else (scope_key, seq, received_from, limit)
         with closing(connection):
             connection.execute("BEGIN")
             rows = connection.execute(
-                f"SELECT * FROM platform_messages WHERE scope_key=? AND seq>?{boundary} ORDER BY seq LIMIT ?",
+                f"SELECT * FROM platform_messages WHERE scope_key=? AND seq>?{boundary}{direction} ORDER BY seq LIMIT ?",
                 args,
             ).fetchall()
             return [self._item(row) for row in rows]

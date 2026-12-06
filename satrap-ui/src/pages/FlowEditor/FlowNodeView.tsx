@@ -3,7 +3,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { AlertCircle, AlertTriangle, Cpu, HelpCircle, History, Loader2, Puzzle, Wrench } from 'lucide-react';
 import type { FlowNodeTypePayload, FlowPortPayload } from '@/api/types';
 import { cn } from '@/utils/cn';
-import { outputType, parsePluginList, platformWakeText, portSide, resolveConfig, SEND_MODE_READING, toolName, type ConversationKinds, type FlowNode } from './flowModel';
+import { outputType, parsePluginList, platformWakeText, portSide, resolveConfig, SEND_MODE_READING, thresholdSummary, toolName, type ConversationKinds, type FlowNode } from './flowModel';
 import { nodeIcon, nodeTint, PORT_STYLE } from './portStyle';
 import { useFlowUi } from './uiState';
 
@@ -24,7 +24,7 @@ function summary(def: FlowNodeTypePayload, v: Record<string, unknown>, id: strin
     case 'assemble': return [[v.after_coverage && '快照未覆盖消息', Number(v.latest_n) > 0 && `最新 ${v.latest_n} 条`].filter(Boolean).join(' + ') || '只读快照', v.dedupe ? '按消息 ID 去重' : '不去重'];
     case 'output': return [SEND_MODE_READING[String(v.send_mode)] ?? String(v.send_mode)];
     case 'wake': return [v.use_platform_policy ? platformWakeText(kinds) : [v.mention && (kinds.includes('group') ? '@' : '每条'), Number(v.new_messages) > 0 && `${v.new_messages} 条`, lineCount(v.wake_words) > 0 && '唤醒词'].filter(Boolean).join(' / ') || '无条件'];
-    case 'threshold': return [[Number(v.messages) > 0 && `${v.messages} 条`, Number(v.chars) > 0 && `${v.chars} 字`, Number(v.idle_seconds) > 0 && `${Math.round(Number(v.idle_seconds) / 60)} 分钟`].filter(Boolean).join(' 或 ') || '无条件'];
+    case 'threshold': return [thresholdSummary(v) || '触发已关闭'];
     case 'tool': return [toolName(id, v)];
     case 'cond_message': return [v.kind === 'mention' ? '被 @' : v.kind === 'keyword' ? `关键词 ${lineCount(v.keywords)} 个` : `成员 ${lineCount(v.senders)} 人`];
     case 'cond_time': case 'quiet_hours.in_hours': return [`${v.start}–${v.end}`];
@@ -178,7 +178,7 @@ export const FlowNodeView = memo(function FlowNodeView({ id, data, selected }: N
           <div className="truncate text-[13px] font-semibold text-fg">{data.title}</div>
           <div className="flex items-center gap-1 truncate text-[11px] text-tint">
             {def.plugin && <Puzzle className="h-3 w-3" />}
-            {def.plugin ? `插件 · ${def.plugin}` : wf ? (wf.background ? 'LLM · 后台' : wf.triggered ? 'LLM · 前台' : 'LLM · 未触发') : def.label}
+            {def.plugin ? `插件 · ${def.plugin}` : wf ? (wf.triggered ? (wf.background ? 'LLM · 后台' : 'LLM · 前台') : 'LLM · 未触发') : def.label}
             {def.callsModel && <span className="ml-1 flex items-center gap-0.5 text-fg-3" title="调用插件自己的模型"><Cpu className="h-3 w-3" />插件模型</span>}
           </div>
         </div>

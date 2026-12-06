@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertCircle, AlertTriangle, ArrowRight, CheckCircle2, CloudOff, Info, Puzzle, Route, Spline, Trash2, Wrench } from 'lucide-react';
 import type { EdictumAvailablePlugin, EdictumPluginConfigField, FlowIssue, FlowPortType } from '@/api/types';
-import { Badge, Button, Input, Tabs } from '@/components/kit';
+import { Badge, Button, Input, Switch, Tabs } from '@/components/kit';
 import { PluginConfigFields } from '@/components/common/PluginConfigFields';
 import { cn } from '@/utils/cn';
 import type { FlowAnalysis } from './analysis';
 import {
-  formatPluginList, parsePluginList, portSide, resolveConfig, SOURCE_LABEL, toolName,
-  type EdgeReading, type FlowDefaults, type FlowEdge, type FlowNode, type NodeData, type PluginDefaults, type TypeIndex,
+  formatPluginList, parsePluginList, portSide, resolveConfig, SOURCE_LABEL, THRESHOLD_FIELDS, thresholdEnabled, toolName,
+  type EdgeReading, type FlowDefaults, type FlowEdge, type FlowNode, type NodeData, type PluginDefaults, type Resolved, type TypeIndex,
 } from './flowModel';
 import { nodeIcon, nodeTint, PORT_STYLE } from './portStyle';
 import { traceable, traceActivation } from './trace';
@@ -69,8 +69,9 @@ export function groupIssues(issues: FlowIssue[]): Array<{ category: string; item
 }
 
 /** 概览里每个平台回复节点一行: 链路数和来源, 点击开始追踪 */
-function ReplyChains({ nodes, edges, types, focus, onTrace }: {
-  nodes: FlowNode[]; edges: FlowEdge[]; types: TypeIndex; focus: TraceFocus | null; onTrace: (focus: TraceFocus | null) => void;
+function ReplyChains({ nodes, edges, types, disabledThresholds, focus, onTrace }: {
+  nodes: FlowNode[]; edges: FlowEdge[]; types: TypeIndex; disabledThresholds: ReadonlySet<string>;
+  focus: TraceFocus | null; onTrace: (focus: TraceFocus | null) => void;
 }) {
   const outputs = nodes.filter((node) => types.get(node.data.type)?.role === 'sink');
   if (!outputs.length) return null;
@@ -78,8 +79,8 @@ function ReplyChains({ nodes, edges, types, focus, onTrace }: {
     <div className="space-y-1.5" aria-label="回复链路">
       <h3 className="text-[13px] font-semibold text-fg">回复链路</h3>
       {outputs.map((node) => {
-        const trace = traceActivation(node.id, nodes, edges, types);
-        const live = trace.paths.filter((path) => path.root !== null);
+        const trace = traceActivation(node.id, nodes, edges, types, disabledThresholds);
+        const live = trace.paths.filter((path) => path.root !== null && !path.disabled);
         const roots = [...new Set(live.map((path) => path.root === 'wake' ? '唤醒' : path.root === 'threshold' ? '阈值' : types.get(path.root!)?.label ?? path.root))];
         const decided = live.filter((path) => path.modelDecides).length;
         const on = focus?.target === node.id;
@@ -114,13 +115,13 @@ function FlowOverview({ issues, state, analysis, nodes, edges, types, traceFocus
         <h3 className="text-[15px] font-semibold text-fg">流程概览</h3>
         <p className="mt-0.5 text-[13px] text-fg-3">只有 WF 会调用 LLM。触发磁贴和逻辑门接在 WF 左侧, 决定它什么时候运行。</p>
       </div>
-      <ReplyChains nodes={nodes} edges={edges} types={types} focus={traceFocus} onTrace={onTrace} />
+      <ReplyChains nodes={nodes} edges={edges} types={types} disabledThresholds={analysis.disabledThresholds} focus={traceFocus} onTrace={onTrace} />
       <div className="space-y-1.5">
         {[...analysis.workflows.entries()].map(([id, wf]) => (
           <button key={id} type="button" onClick={() => onSelect(id)} className="w-full rounded-lg border border-line px-2.5 py-1.5 text-left text-[12px] hover:bg-glass-hover">
             <div className="flex items-center gap-2">
               <span className="font-medium text-fg">{title(id)}</span>
-              <Badge tone={wf.background ? 'teal' : wf.triggered ? 'pink' : 'red'}>{wf.background ? '后台' : wf.triggered ? '前台' : '不会运行'}</Badge>
+              <Badge tone={wf.triggered ? (wf.background ? 'teal' : 'pink') : 'red'}>{wf.triggered ? (wf.background ? '后台' : '前台') : '不会运行'}</Badge>
             </div>
             {wf.handoffTools.length > 0 && <div className="mt-0.5 truncate font-mono text-[11px] text-orange">{wf.handoffTools.join(', ')}</div>}
           </button>
@@ -220,12 +221,13 @@ function WorkflowPlugins({ value, plugins, enabled, pluginsLink, background, onC
   background: boolean; onChange: (value: string) => void;
 }) {
   const list = parsePluginList(value);
+  const workflowPlugins = plugins.filter((plugin) => plugin.name !== 'debug_logger');
   const usable = (name: string) => BUILTIN_PLUGINS.has(name) || enabled.has(name);
-  const shown = plugins.filter((plugin) => usable(plugin.name) || list.includes(plugin.name));
-  const known = new Set(plugins.map((plugin) => plugin.name));
+  const shown = workflowPlugins.filter((plugin) => usable(plugin.name) || list.includes(plugin.name));
+  const known = new Set(workflowPlugins.map((plugin) => plugin.name));
   const missing = list.filter((name) => !known.has(name));
   // 有插件被隐藏, 或已选插件还没启用时, 都提示去插件页
-  const hidden = plugins.some((plugin) => !usable(plugin.name));
+  const hidden = workflowPlugins.some((plugin) => !usable(plugin.name));
   const blocked = list.some((name) => known.has(name) && !usable(name));
   const toggle = (name: string) => onChange(formatPluginList(list.includes(name) ? list.filter((item) => item !== name) : [...list, name]));
   return (
@@ -260,6 +262,66 @@ function WorkflowPlugins({ value, plugins, enabled, pluginsLink, background, onC
         </p>
       )}
     </div>
+  );
+}
+
+const THRESHOLD_CONFIG_FIELDS = new Set<string>(['min_messages', ...THRESHOLD_FIELDS.flatMap((field) => [field, `${field}_enabled`])]);
+
+function ThresholdConditions({ node, schema, resolved, sourceText, onConfig, onPatch, onReset }: {
+  node: FlowNode;
+  schema: Record<string, EdictumPluginConfigField>;
+  resolved: Resolved;
+  sourceText: Record<string, string>;
+  onConfig: InspectorProps['onConfig'];
+  onPatch: InspectorProps['onPatch'];
+  onReset: InspectorProps['onReset'];
+}) {
+  return (
+    <Section title="触发条件">
+      <p className="text-xs text-fg-3">启用的阈值按「或」计算。</p>
+      {THRESHOLD_FIELDS.map((field) => {
+        const flag = `${field}_enabled`;
+        const enabled = thresholdEnabled(resolved.values, field);
+        const label = schema[flag].label || flag;
+        const toggle = (next: boolean) => {
+          if (next && !thresholdEnabled({ [field]: resolved.values[field] }, field)) {
+            const inherited = resolved.inherited[field];
+            const value = thresholdEnabled({ [field]: inherited }, field) ? inherited : schema[field].default;
+            onPatch(node.id, { config: { ...node.data.config, [flag]: true, [field]: value } });
+          } else {
+            onConfig(node.id, flag, next);
+          }
+        };
+        return (
+          <div key={field} className="space-y-3 rounded-lg border border-line p-2.5" data-field={field}>
+            <div className="flex items-center gap-2" data-field={flag}>
+              <span className="flex-1 text-[13px] font-medium text-fg">{label}</span>
+              {resolved.sources[flag] === 'node' && (
+                <button type="button" onClick={() => onReset(node.id, flag)} aria-label={`${label}恢复继承`}
+                  className="text-[11px] text-teal hover:underline">恢复继承</button>
+              )}
+              <Switch size="sm" label={label} checked={enabled} onChange={toggle} />
+            </div>
+            {enabled && (
+              <PluginConfigFields
+                schema={{
+                  [field]: { ...schema[field], minimum: 1 },
+                  ...(field === 'idle_seconds' ? { min_messages: schema.min_messages } : {}),
+                }}
+                values={node.data.config}
+                inherited={resolved.inherited}
+                sourceText={sourceText}
+                singleColumn
+                onChange={(key, value) => {
+                  if (typeof value === 'number' && Number.isInteger(value) && value > 0) onConfig(node.id, key, value);
+                }}
+                onReset={(key) => onReset(node.id, key)}
+              />
+            )}
+          </div>
+        );
+      })}
+    </Section>
   );
 }
 
@@ -358,9 +420,10 @@ export function Inspector(props: InspectorProps) {
   const drives = [...(analysis.drives.get(node.id) ?? [])];
   const title = (id: string) => nodes.find((item) => item.id === id)?.data.title ?? id;
   const isWorkflow = def.role === 'workflow';
-  // plugins 字段单独渲染成多选, 其余交给通用渲染器
+  const hasThresholdSwitches = node.data.type === 'threshold' && THRESHOLD_FIELDS.every((field) => `${field}_enabled` in def.schema);
+  // WF 插件和阈值条件各有独立配置区
   const schema: Record<string, EdictumPluginConfigField> = Object.fromEntries(
-    Object.entries(def.schema).filter(([key]) => !(isWorkflow && key === 'plugins')));
+    Object.entries(def.schema).filter(([key]) => !(isWorkflow && key === 'plugins') && !(hasThresholdSwitches && THRESHOLD_CONFIG_FIELDS.has(key))));
   const sourceText = Object.fromEntries(Object.keys(def.schema).map((key) => [key, SOURCE_LABEL[resolved.sources[key] ?? 'type']]));
   const overrides = Object.keys(node.data.config).filter((key) => key in def.schema && def.schema[key].type !== 'textarea' && key !== 'tool_name');
   const sendMode = node.data.type === 'output' ? String(resolved.values.send_mode ?? '') : '';
@@ -388,7 +451,7 @@ export function Inspector(props: InspectorProps) {
 
       {wf && (
         <div className="space-y-1 rounded-lg border border-line p-2.5 text-[12px] text-fg-2">
-          <div><span className="text-fg-3">运行位置 </span>{wf.background ? '后台' : wf.triggered ? '前台' : <span className="text-red">不会被触发</span>}</div>
+          <div><span className="text-fg-3">运行位置 </span>{wf.triggered ? (wf.background ? '后台' : '前台') : <span className="text-red">不会被触发</span>}</div>
           {wf.handoffTools.length > 0 && (
             <div className="flex flex-wrap items-center gap-1"><span className="text-fg-3">交接工具 </span>
               {wf.handoffTools.map((tool) => <span key={tool} className="flex items-center gap-1 rounded border border-[rgb(var(--rgb-orange)/0.4)] px-1 font-mono text-[10px] text-orange"><Wrench className="h-2.5 w-2.5" />{tool}</span>)}
@@ -405,8 +468,13 @@ export function Inspector(props: InspectorProps) {
         </div>
       )}
 
+      {hasThresholdSwitches && (
+        <ThresholdConditions node={node} schema={def.schema} resolved={resolved} sourceText={sourceText}
+          onConfig={props.onConfig} onPatch={props.onPatch} onReset={props.onReset} />
+      )}
+
       {traceable(node.id, nodes, props.edges, types) && (() => {
-        const trace = traceActivation(node.id, nodes, props.edges, types);
+        const trace = traceActivation(node.id, nodes, props.edges, types, analysis.disabledThresholds);
         const on = props.traceFocus?.target === node.id;
         return (
           <Section title="激活链路" right={
@@ -414,7 +482,7 @@ export function Inspector(props: InspectorProps) {
               onClick={() => props.onTrace(on ? null : { target: node.id, path: null })}>{on ? '退出追踪' : '在画布上追踪'}</Button>
           }>
             <TraceList trace={trace} focus={props.traceFocus} nodes={nodes} types={types} onTrace={props.onTrace} onSelect={props.onSelect} />
-            <p className="text-xs text-fg-3">从这里往前倒推, 每条链路都能让它运行{def.role === 'sink' ? '并发出回复' : ''}。点节点名去编辑, 点链路头只高亮这一条。</p>
+            <p className="text-xs text-fg-3">点节点名打开配置，点链路标题可在画布上高亮这条链路。</p>
           </Section>
         );
       })()}

@@ -25,6 +25,7 @@ from typing import (
 
 from satrap.core.framework.SessionManager import SessionManager
 from satrap.core.framework.providers import BindingState
+from satrap.core.call_context import bind_call_origin
 from satrap.core.config.platform_policy import normalize_group_whitelist, policy_default
 from satrap.core.config.wake_overrides import resolve_wake_settings
 from satrap.core.framework.UserManager import UserManager
@@ -585,6 +586,15 @@ class PipelineScheduler:
                     if (manual_ticket is not None and manual_ticket.cancelled) or (deadline_ticket is not None and deadline_ticket.cancelled):
                         return
                     if flow_session is not None:
+                        if manual_ticket is None and deadline_ticket is None:
+                            command = extract_command_candidate(event)
+                            if command is not None and command_name_from_text(command) == "debug":
+                                _record_command_metric(event, command)
+                                with bind_call_origin(event.call_origin):
+                                    response, _ = await flow_session.command_handler.process_message(command)
+                                if response:
+                                    await event.send(MessageChain.from_text(response))
+                                return
                         if manual_ticket is not None:
                             event.is_wake = True
                             event.set_extra("require_send_tracking", True)

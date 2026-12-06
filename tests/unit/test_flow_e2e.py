@@ -352,6 +352,67 @@ async def test_handoff_17_messages_expert_payload_and_done_polish(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_background_debug_links_timer_handoff_snapshot_and_reply(tmp_path, monkeypatch):
+    """没有来源聊天请求的定时批次独立采集, 交接和完成继续关联"""
+    from unittest.mock import patch
+    from satrap.core.log.debug.capture import debug_store, debug_writer
+    from satrap.core.log.debug.policy import policy_store
+    from satrap.core.type.debug import DebugObject
+
+    monkeypatch.setenv("SATRAP_LOG_ROOT", str(tmp_path / "logs"))
+    monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
+    obj = DebugObject(SCOPE.adapter_id, SCOPE.self_id, "group", SCOPE.chat_id)
+    policy = policy_store()
+    policy.set_object(obj, "on", policy.read().revision)
+    flow = handoff_flow()
+    flow["nodes"].extend([
+        _node("threshold", "threshold", "定时", messages=0, chars=0, idle_seconds=40),
+        _node("snapshot", "state", "快照"),
+    ])
+    next(node for node in flow["nodes"] if node["id"] == "expert")["config"]["plugins"] = "flow_snapshot"
+    flow["edges"].extend([
+        _edge("bucket.out", "threshold.messages"), _edge("threshold.event", "host.trigger"),
+        _edge("expert.text", "snapshot.write"),
+    ])
+    host = MockLLM(lambda messages, tools, count: response("", [tool_call("ask_expert", {"payload": "问题"})])
+                   if count == 1 else response("完成"))
+    expert = MockLLM(lambda messages, tools, count: response("", [tool_call("snapshot_write", {
+        "state_id": "snapshot", "content": "答案"})]) if count == 1 else response("答案"))
+    polish = MockLLM(lambda messages, tools, count: response("", [tool_call("flow_reply", {"text": "回复"})])
+                     if count == 1 else response(""))
+    store = PlatformMessageStore(database(tmp_path / "flow.db"), SCOPE.adapter_id)
+    adapter = FlowAdapter(store)
+    session = AsyncFlowSession("timer", flow=flow, db_path=str(store.database), message_store=store,
+                               model_resolver={"host": host, "expert": expert, "polish": polish}.__getitem__)
+    writer = None
+    try:
+        for index in (1, 2):
+            event = make_event(adapter, SCOPE, "累积消息", index)
+            archive_event(store, SCOPE, event)
+            await session.observe(event)
+        assert not host.calls
+        with patch("satrap.edictum.flow.session.time.time", return_value=event.platform_message.received_at + 40):
+            await session._check_thresholds(background=True)
+        await wait_until(lambda: adapter.scheduled and not session._engine.running_workflows())
+        writer = debug_writer()
+        assert writer.flush()
+        diagnostics = debug_store()
+        by_id = {item["request_id"]: item for item in diagnostics.requests(object_key=obj.key)["requests"]}
+        host_id, expert_id, polish_id = ("flow-" + client.calls[0]["run"][2] for client in (host, expert, polish))
+        timer_id = by_id[host_id]["parent_request_id"]
+        assert "定时阈值" in by_id[timer_id]["title"]
+        assert by_id[expert_id]["parent_request_id"] == host_id
+        assert by_id[polish_id]["parent_request_id"] == expert_id
+        for request_id, category in ((timer_id, "flow_trigger"), (host_id, "flow_handoff"),
+                                     (expert_id, "flow_state"), (polish_id, "flow_reply")):
+            assert any(item["category"] == category for item in diagnostics.events(request_id)["events"])
+    finally:
+        await session.close_flow_nodes()
+        if writer is not None:
+            writer.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["final_text", "flow_reply"])
 async def test_background_threshold_scheduled_send_is_recorded(tmp_path, mode):
     store = PlatformMessageStore(database(tmp_path / "flow.db"), SCOPE.adapter_id)

@@ -33,7 +33,8 @@ export interface FlowUi {
 
 export const FlowUiContext = createContext<FlowUi>({
   issues: [], running: new Set(), types: new Map(), portTypes: {}, defaults: {}, pluginDefaults: {},
-  analysis: { workflows: new Map(), drives: new Map() }, nodes: [], edges: [], connecting: null, kinds: ['group'], traced: null,
+  analysis: { workflows: new Map(), drives: new Map(), disabledThresholds: new Set() },
+  nodes: [], edges: [], connecting: null, kinds: ['group'], traced: null,
 });
 
 export const useFlowUi = () => useContext(FlowUiContext);

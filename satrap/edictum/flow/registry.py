@@ -51,6 +51,17 @@ def _time_field(label: str, default: str) -> dict[str, Any]:
 DEFAULT_SOURCE_MAX_MESSAGES = 200
 """source/bucket 直连 WF 或自定义 transform 时的默认消息硬上限。"""
 
+THRESHOLD_FIELDS = ("messages", "chars", "idle_seconds")
+
+
+def threshold_limit(config: dict[str, Any], field: str) -> int:
+    """取启用的阈值, 兼容旧配置用 0 关闭条件"""
+    value = config.get(field)
+    if config.get(f"{field}_enabled") is False or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return 0
+    return int(value) if 0 < value < float("inf") else 0
+
+
 WHEN_PORT = PortSpec(name="when", types=("condition",), multiple=True, side="left", label="启用条件")
 """transform 自动携带的左侧启用条件口, 不接线等于永远启用"""
 
@@ -227,17 +238,20 @@ def builtin_node_types() -> list[FlowNodeType]:
         ),
         FlowNodeType(
             type="threshold", version=1, label="阈值", category="触发", role="trigger", emits="batch",
-            description="游标之后的消息满足任一阈值时触发; 每个被驱动的 WF 各有一份已提交位置",
+            description="游标之后的消息满足任一已启用的阈值时触发, 每个被驱动的 WF 各有一份已提交位置",
             inputs=(
                 PortSpec(name="messages", types=("messages",), required=True, label="消息"),
                 PortSpec(name="when", types=("condition",), multiple=True, side="left", label="条件"),
             ),
             outputs=_ports([("event", "event", "触发")]),
             config_schema=_fields({
+                "messages_enabled": {"type": "bool", "label": "按消息数触发", "default": True},
                 "messages": {"type": "number", "label": "消息数", "default": 30, "minimum": 0, "integer": True},
+                "chars_enabled": {"type": "bool", "label": "按字符数触发", "default": True},
                 "chars": {"type": "number", "label": "字符数", "default": 4000, "minimum": 0, "integer": True},
-                "idle_seconds": {"type": "number", "label": "距上次触发", "default": 600,
-                                 "minimum": 0, "integer": True, "description": "0 表示不按时间"},
+                "idle_seconds_enabled": {"type": "bool", "label": "按时间触发", "default": True},
+                "idle_seconds": {"type": "number", "label": "距上次触发（秒）", "default": 600,
+                                 "minimum": 0, "integer": True},
                 "min_messages": {"type": "number", "label": "最少消息", "default": 1,
                                  "minimum": 1, "integer": True, "description": "按时间触发时游标后至少要有的新消息数"},
                 "max_batch": {"type": "number", "label": "单批上限", "default": 200,

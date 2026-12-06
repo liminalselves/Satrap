@@ -855,7 +855,7 @@
             "type": "threshold",
             "version": 1,
             "label": "阈值",
-            "description": "游标之后的消息满足任一阈值时触发; 每个被驱动的 WF 各有一份已提交位置",
+            "description": "游标之后的消息满足任一已启用的阈值时触发, 每个被驱动的 WF 各有一份已提交位置",
             "role": "trigger",
             "category": "触发",
             "inputs": [
@@ -891,6 +891,20 @@
               }
             ],
             "schema": {
+              "messages_enabled": {
+                "type": "bool",
+                "default": true,
+                "description": "",
+                "options": [],
+                "required": false,
+                "nullable": false,
+                "session_overridable": true,
+                "minimum": null,
+                "maximum": null,
+                "integer": false,
+                "scope": "",
+                "label": "按消息数触发"
+              },
               "messages": {
                 "type": "number",
                 "default": 30,
@@ -904,6 +918,20 @@
                 "integer": true,
                 "scope": "",
                 "label": "消息数"
+              },
+              "chars_enabled": {
+                "type": "bool",
+                "default": true,
+                "description": "",
+                "options": [],
+                "required": false,
+                "nullable": false,
+                "session_overridable": true,
+                "minimum": null,
+                "maximum": null,
+                "integer": false,
+                "scope": "",
+                "label": "按字符数触发"
               },
               "chars": {
                 "type": "number",
@@ -919,10 +947,24 @@
                 "scope": "",
                 "label": "字符数"
               },
+              "idle_seconds_enabled": {
+                "type": "bool",
+                "default": true,
+                "description": "",
+                "options": [],
+                "required": false,
+                "nullable": false,
+                "session_overridable": true,
+                "minimum": null,
+                "maximum": null,
+                "integer": false,
+                "scope": "",
+                "label": "按时间触发"
+              },
               "idle_seconds": {
                 "type": "number",
                 "default": 600,
-                "description": "0 表示不按时间",
+                "description": "",
                 "options": [],
                 "required": false,
                 "nullable": false,
@@ -931,7 +973,7 @@
                 "maximum": null,
                 "integer": true,
                 "scope": "",
-                "label": "距上次触发"
+                "label": "距上次触发（秒）"
               },
               "min_messages": {
                 "type": "number",

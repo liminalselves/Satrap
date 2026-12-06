@@ -214,8 +214,9 @@ def test_new_settle_clear_state_and_drop_position():
 
 
 @pytest.mark.asyncio
-async def test_new_settle_keep_state_and_drain(tmp_path):
-    """真实 observe 后台 drain 积压; state keep 保留旧版本, 位置由真实完成路径推进"""
+@pytest.mark.parametrize("threshold_enabled", [True, False])
+async def test_new_settle_keep_state_and_drain(tmp_path, threshold_enabled):
+    """仅启用的阈值磁贴会在 /new 时处理积压, 两种状态都保留快照"""
     db = database(tmp_path / "single.db")
     session_db = db
     scope = MessageScope("a", "s", "group", "c")
@@ -231,6 +232,8 @@ async def test_new_settle_keep_state_and_drain(tmp_path):
 
     flow = _flow_with_state_and_threshold()
     flow["nodes"][1]["config"]["on_new"] = "drain"
+    if not threshold_enabled:
+        flow["nodes"][1]["config"].update(messages_enabled=False, chars_enabled=False, idle_seconds_enabled=False)
     flow["nodes"][2]["config"]["on_new"] = "keep"
     llm = MockLLM(response("done"))
     session = AsyncFlowSession("s2", model_resolver=static_model_resolver(llm), flow=flow, db_path=str(session_db),
@@ -240,9 +243,12 @@ async def test_new_settle_keep_state_and_drain(tmp_path):
         event = make_event(adapter, scope, "new", 5)
         archive_event(store, scope, event)
         await session.observe(event)
-        await wait_until(lambda: len(llm.calls) == 1)
         await wait_until(lambda: session._new_done and not session._engine.running_workflows())
-        assert "本批消息 #3–#5" in repr(llm.calls[0]["messages"])
+        if threshold_enabled:
+            assert len(llm.calls) == 1
+            assert "本批消息 #3–#5" in repr(llm.calls[0]["messages"])
+        else:
+            assert not llm.calls
         assert session._flow_store.positions_for_tile_by_scope_key(scope.key, "t1")["w1"] == 5
         assert session._flow_store.state_by_scope_key(scope.key, "s1")["version"] == 1
     finally:

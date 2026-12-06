@@ -26,6 +26,8 @@ export interface TracePath {
   edges: string[];
   /** 根触发的节点类型 (wake / threshold / 插件触发); null 表示链路断开, 不会被触发 */
   root: string | null;
+  /** 根阈值的所有条件已关闭 */
+  disabled?: boolean;
   /** 链路经过交接工具, 是否激活由调用方模型决定 */
   modelDecides: boolean;
   /** 链路上的条件节点及其上游条件, 用于高亮 */
@@ -67,7 +69,9 @@ const LINKS: Record<string, TraceLink> = { done: 'done', tool: 'handoff', text: 
  * 平台回复向上找连到它的 WF; WF 找 trigger 口; 交接工具找调用方 WF; WF 完成也继续向上;
  * 逻辑门的触发输入继续向上, 条件输入记为这一步的条件; 唤醒, 阈值等根触发处结束
  */
-export function traceActivation(target: string, nodes: FlowNode[], edges: FlowEdge[], types: TypeIndex): ActivationTrace {
+export function traceActivation(
+  target: string, nodes: FlowNode[], edges: FlowEdge[], types: TypeIndex, disabledThresholds?: ReadonlySet<string>,
+): ActivationTrace {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const typeOf = (id: string) => types.get(byId.get(id)?.data.type ?? '');
   const into = (id: string, port?: string) => edges.filter((edge) => edge.target === id && (port === undefined || edge.targetHandle === port));
@@ -129,7 +133,9 @@ export function traceActivation(target: string, nodes: FlowNode[], edges: FlowEd
       if (node.data.type === 'tool') {
         climb(prepend({ id, kind: 'handoff', link, conditions: cond.direct }, cond), into(id, 'caller'));
       } else {
-        finish(prepend({ id, kind: 'root', link, conditions: cond.direct }, cond), node.data.type);
+        const path = prepend({ id, kind: 'root', link, conditions: cond.direct }, cond);
+        if (disabledThresholds?.has(id)) path.disabled = true;
+        finish(path, node.data.type);
       }
     } else if (def.role === 'logic') {
       const incoming = into(id);

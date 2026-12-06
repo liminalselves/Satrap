@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Callable
 
 from satrap.edictum import AsyncSimpleSession, PluginHost, SimpleSession
+from satrap.core.plugin_interop.debug_logging import execute_debug_command
 
 
 def build_commands(
@@ -41,22 +42,7 @@ def build_commands(
         """
         assert plugin_host is not None
         try:
-            access = plugin_host.debug_logging
-            if not args or args == ("status",):
-                status = access.status()
-                return f"当前对象 Debug: {status['mode']}; 生效: {'开启' if status['enabled'] else '关闭'}; revision={status['revision']}"
-            if len(args) == 1 and args[0] in {"on", "off", "reset"}:
-                mode = {"on": "on", "off": "off", "reset": "inherit"}[args[0]]
-                from satrap.core.type.debug import DebugMode
-                from typing import cast
-
-                result = access.set_mode(cast(DebugMode, mode))
-                label = {"on": "已开启", "off": "已关闭", "inherit": "已恢复继承默认"}[mode]
-                return f"当前对象高级 Debug {label} ({mode}), 从下一请求生效; 设置绑定对象, /new 后继续生效"
-            if len(args) == 2 and args[0] == "default" and args[1] in {"status", "on", "off"}:
-                result = access.default_status() if args[1] == "status" else access.set_default(args[1] == "on")
-                return f"整体 Debug 默认: {'开启' if result['default_enabled'] else '关闭'}; 仅影响继承默认的对象"
-            return "用法: /debug on|off|reset|status; /debug default on|off|status"
+            return execute_debug_command(plugin_host.debug_logging, args)
         except (OSError, ValueError, PermissionError, TimeoutError) as error:
             return f"高级 Debug 设置失败: {error}"
 

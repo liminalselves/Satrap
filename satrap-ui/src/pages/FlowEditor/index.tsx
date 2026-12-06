@@ -182,14 +182,16 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
     .filter((item) => typeof item === 'string' || item.enabled !== false)
     .map((item) => (typeof item === 'string' ? item : item.name))), [sessionPlugins]);
   const { issues, state: validateState, validateNow } = useFlowValidation(definition, { kinds: KIND_VALUES[kinds], platformId, plugins: sessionPlugins });
-  const analysis = useMemo(() => analyzeFlow(nodes, edges, types), [nodes, edges, types]);
+  const analysis = useMemo(() => analyzeFlow(nodes, edges, types, defaults, pluginDefaults), [nodes, edges, types, defaults, pluginDefaults]);
+  const { disabledThresholds } = analysis;
   const readings = useMemo(() => new Map(edges.map((edge) => [edge.id, edgeReading(edge, nodes, edges, types, defaults, pluginDefaults, KIND_VALUES[kinds])])), [edges, nodes, types, defaults, pluginDefaults, kinds]);
   const edgeTypes = useMemo(() => new Map(edges.map((edge) => [edge.id, outputType(edge.source, edge.sourceHandle ?? '', nodes, edges, types)])), [edges, nodes, types]);
   const brokenEdges = useMemo(() => new Set(issues.filter((issue) => issue.edge && issue.level === 'error').map((issue) => issue.edge!)), [issues]);
   // 激活链路追踪: 目标被删除或不再可追踪时自动退出
   const [traceFocus, setTraceFocus] = useState<TraceFocus | null>(null);
   const traceTarget = traceFocus && traceable(traceFocus.target, nodes, edges, types) ? traceFocus.target : null;
-  const trace = useMemo(() => (traceTarget ? traceActivation(traceTarget, nodes, edges, types) : null), [traceTarget, nodes, edges, types]);
+  const trace = useMemo(() => (traceTarget ? traceActivation(traceTarget, nodes, edges, types, disabledThresholds) : null),
+    [traceTarget, nodes, edges, types, disabledThresholds]);
   const highlight = useMemo(() => {
     if (!trace) return null;
     const path = traceFocus?.path != null ? trace.paths[traceFocus.path] : undefined;
@@ -386,9 +388,9 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
   const startTrace = useCallback((next: TraceFocus | null) => {
     setTraceFocus(next);
     if (!next || next.target === traceFocus?.target) return;
-    const found = traceActivation(next.target, nodes, edges, types);
+    const found = traceActivation(next.target, nodes, edges, types, disabledThresholds);
     if (found.nodes.size) void fitView({ nodes: [...found.nodes].map((id) => ({ id })), duration: 400, maxZoom: 1.1, padding: 0.15 });
-  }, [edges, fitView, nodes, traceFocus?.target, types]);
+  }, [disabledThresholds, edges, fitView, nodes, traceFocus?.target, types]);
   useEffect(() => {
     if (!traceFocus) return;
     const handler = (event: KeyboardEvent) => {

@@ -39,6 +39,8 @@ class FlowEvent:
     """来源平台消息事件, 供前台回复轮次和身份使用; 无来源时为 None, 交接及完成事件可继承"""
     occurred_at: float = field(default_factory=time.monotonic)
     """事件创建时的单调时钟秒数, 用于逻辑门时间窗而非墙上时间"""
+    debug_parent_id: str = ""
+    """创建事件的诊断请求, 排队及跨工作流交接后仍用于关联"""
 
 
 @dataclass(frozen=True)

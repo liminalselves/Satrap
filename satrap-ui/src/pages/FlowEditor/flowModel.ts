@@ -183,6 +183,22 @@ export function resolveConfig(
 export const portSide = (port: FlowPortPayload, io: 'in' | 'out'): 'top' | 'bottom' | 'left' | 'right' =>
   port.side ?? (io === 'in' ? 'top' : 'bottom');
 
+export const THRESHOLD_FIELDS = ['messages', 'chars', 'idle_seconds'] as const;
+
+export function thresholdEnabled(values: Record<string, unknown>, field: typeof THRESHOLD_FIELDS[number]): boolean {
+  const value = values[field];
+  return values[`${field}_enabled`] !== false && typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+export function thresholdSummary(values: Record<string, unknown>): string {
+  const seconds = Number(values.idle_seconds);
+  return [
+    thresholdEnabled(values, 'messages') && `${values.messages} 条`,
+    thresholdEnabled(values, 'chars') && `${values.chars} 字`,
+    thresholdEnabled(values, 'idle_seconds') && (seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`),
+  ].filter(Boolean).join(' 或 ');
+}
+
 /** 输出端口的实际类型: 逻辑门 derived 输出在有触发输入时为 event, 否则 condition */
 export function outputType(
   nodeId: string, port: string, nodes: FlowNode[], edges: FlowEdge[], types: TypeIndex, seen = new Set<string>(),
@@ -201,9 +217,9 @@ export function outputType(
 
 export const toolName = (id: string, values: Record<string, unknown>) => String(values.tool_name || `handoff_${id}`);
 
-/** WF 节点插件字段: 后端存为每行一个插件名的字符串 */
+/** WF 节点插件字段: 旧版 debug_logger 由流程宿主管理 */
 export const parsePluginList = (value: unknown): string[] =>
-  String(value ?? '').split('\n').map((item) => item.trim()).filter(Boolean);
+  String(value ?? '').split('\n').map((item) => item.trim()).filter((name) => name && name !== 'debug_logger');
 export const formatPluginList = (names: string[]) => names.join('\n');
 
 /** 连线读取说明: 由接收端节点的类型和配置生成, 不可编辑; owner 是决定读取方式的节点 */
@@ -250,7 +266,10 @@ export function edgeReading(
   if (td.reading?.[port]) return at(td.reading[port]);
   if (td.role === 'workflow' && port === 'trigger') {
     if (sd.role === 'workflow') return at('带上游最终输出', src.id);
-    if (src.data.type === 'threshold') return at('带本批消息', src.id);
+    if (src.data.type === 'threshold') {
+      const config = resolveConfig(src.data, types, flowDefaults, pluginDefaults).values;
+      return at(thresholdSummary(config) ? '带本批消息' : '触发已关闭', src.id);
+    }
     if (src.data.type === 'tool') return at('带工具参数', src.id);
     if (src.data.type === 'wake') return at('带触发消息', src.id);
     return null;
@@ -266,14 +285,7 @@ export function edgeReading(
   if (port === 'caller') return at(`获得工具 ${toolName(dst.id, v)}`);
   switch (`${dst.data.type}.${port}`) {
     case 'bucket.in': return at(v.include_outbound ? '入站 + 机器人已发出' : '仅入站消息');
-    case 'threshold.messages': {
-      const rule = [
-        Number(v.messages) > 0 && `${v.messages} 条`,
-        Number(v.chars) > 0 && `${v.chars} 字`,
-        Number(v.idle_seconds) > 0 && `${Math.round(Number(v.idle_seconds) / 60)} 分钟`,
-      ].filter(Boolean).join(' 或 ');
-      return at(`位置后增量 · ${rule || '无阈值'}`);
-    }
+    case 'threshold.messages': return at(`位置后增量 · ${thresholdSummary(v) || '触发已关闭'}`);
     case 'wake.messages':
       return at(v.use_platform_policy ? `每条入站消息 · ${platformWakeText(kinds)}`
         : `每条入站消息 · ${[v.mention && '@', Number(v.new_messages) > 0 && `${v.new_messages} 条`, lines(v.wake_words) > 0 && '唤醒词'].filter(Boolean).join(' / ') || '无规则'}`);

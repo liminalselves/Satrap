@@ -11,7 +11,7 @@ from satrap.edictum.flow.analysis import analyze
 from satrap.edictum.flow.definition import validate_node_config
 from satrap.edictum.flow.definition import resolve_node_config as _resolve_node_config
 from satrap.edictum.flow.graph import edge_key
-from satrap.edictum.flow.registry import DEFAULT_SOURCE_MAX_MESSAGES, FlowNodeRegistry
+from satrap.edictum.flow.registry import DEFAULT_SOURCE_MAX_MESSAGES, THRESHOLD_FIELDS, FlowNodeRegistry, threshold_limit
 from satrap.core.type.flow.registry import FlowNodeType
 from satrap.core.type.plugin.catalog import PluginCatalogEntry
 
@@ -268,13 +268,14 @@ def validate(
                           node=node.id, field="new_messages",
                           message=f"{name(node.id)} 每条消息都会触发, 每次都调用 LLM"))
         if node.type == "threshold":
-            if not int(v.get("messages") or 0) and not int(v.get("chars") or 0) and not int(v.get("idle_seconds") or 0):
-                add(Issue(code="flow_threshold_empty", level="error", category="触发", node=node.id, field="messages",
-                          message=f"{name(node.id)} 的阈值条件全部为 0, 永远不会触发"))
-            if 0 < int(v.get("messages") or 0) <= 2:
+            limits = {field: threshold_limit(v, field) for field in THRESHOLD_FIELDS}
+            if not any(limits.values()):
+                add(Issue(code="flow_threshold_empty", level="warning", category="触发", node=node.id,
+                          message=f"{name(node.id)} 的阈值条件已全部关闭"))
+            if 0 < limits["messages"] <= 2:
                 add(Issue(code="flow_threshold_low", level="warning", category="成本",
                           node=node.id, field="messages",
-                          message=f"{name(node.id)} 每 {v.get('messages')} 条消息就触发一次, 活跃对话里每小时可能调用上百次"))
+                          message=f"{name(node.id)} 每 {limits['messages']} 条消息就触发一次, 活跃对话里每小时可能调用上百次"))
             if len(driven) > 1:
                 add(Issue(code="flow_threshold_shared", level="warning", category="触发", node=node.id,
                           message=f"{name(node.id)} 驱动 {len(driven)} 个 WF, 各自推进自己的位置",
@@ -374,6 +375,7 @@ def validate(
         plugins_raw = v.get("plugins") or ""
         plugins = [p.strip() for p in str(plugins_raw).splitlines() if p.strip()] \
             if isinstance(plugins_raw, str) else [str(p) for p in plugins_raw]
+        plugins = [p for p in plugins if p != "debug_logger"]
         if not v.get("model_name"):
             add(Issue(code="flow_model_missing", level="error", category="workflow", node=w.id, field="model_name",
                       message=f"{name(w.id)} 没有可用模型 (本节点和流程默认都未设置)"))
@@ -577,7 +579,8 @@ def validate(
                       message=f"提供{name(node.id)}节点的插件 {t.plugin} 已停用, 流程不可运行"))
     # /new drain 有意义性检查
     for o in of_type("threshold"):
-        if str(cfg(o.id).get("on_new") or "drop") != "drain":
+        v = cfg(o.id)
+        if v.get("on_new") != "drain" or not any(threshold_limit(v, field) for field in THRESHOLD_FIELDS):
             continue
         driven = [w for w in wfs.values() if any(org.kind == "tile" and org.id == o.id for org in w.origins)]
         cleared = False
