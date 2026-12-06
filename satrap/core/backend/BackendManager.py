@@ -3319,6 +3319,7 @@ class BackendManager:
     def _require_agent_bindings(self, session_manager: SessionManager, platform_type: str, value: object) -> None:
         """
         校验适配器声明的对话类型和显式 Agent 配置
+        已停用的 Agent 保留绑定, 由消息入口拦截对应对话的执行
 
         参数:
         - session_manager: 平台会话运行时
@@ -3336,9 +3337,9 @@ class BackendManager:
             raise ValueError(f"适配器未声明对话类型: {', '.join(sorted(unknown))}")
         for kind, selected in bindings.items():
             if selected["mode"] == "value":
-                status = session_manager.provider_registry.binding_status(selected["config_name"], selected["provider"])
-                if status.state is not BindingState.RUNNABLE:
-                    raise ValueError(f"{kind} 的 Agent 绑定不可用: {status.reason}")
+                self._require_platform_binding(
+                    session_manager, selected["config_name"], selected["provider"], f"{kind} 的 Agent 绑定不可用: ",
+                )
 
     def _init_platform(self, pid: str, ptype: str, pcfg: dict[str, Any]) -> None:
         """

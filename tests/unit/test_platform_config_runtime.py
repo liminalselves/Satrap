@@ -734,21 +734,34 @@ async def test_delete_disabled_dangling_platform_applies(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_init_platform_with_disabled_definition_starts(tmp_path: Path):
-    """启动路径: 定义存在但被禁用属可应用状态, 平台照常装配并启动, 绑定不被改写"""
+@pytest.mark.parametrize("typed", [False, True], ids=["platform", "private"])
+async def test_init_platform_with_disabled_definition_starts(tmp_path: Path, typed: bool):
+    """平台默认或私聊 Agent 停用时, 适配器照常启动并保留原绑定"""
     backend, _, _, _ = setup_runtime(tmp_path)
     manager = _require_manager(backend)
     manager.registry.register("probe-runtime", _LifecycleAdapter)
     manager._adapters = {}
-    registry = _BindingRegistry({"bot-session": False}, {"session_class"})
+    config = _bound_platform()
+    expected_calls = [("bot-session", "session_class")]
+    if typed:
+        config["session_bindings"] = {
+            "private": {"mode": "value", "provider": "edictum", "config_name": "private-agent"},
+            "group": {"mode": "value", "provider": "session_class", "config_name": "bot-session"},
+        }
+        expected_calls.extend([("private-agent", "edictum"), ("bot-session", "session_class")])
+    registry = _BindingRegistry({"bot-session": typed, "private-agent": False}, {"session_class", "edictum"})
     backend._platform_runtimes["bot"] = cast(Any, (SimpleNamespace(provider_registry=registry, plugin_environment=None), None))
-    backend._init_platform("bot", "probe-runtime", _bound_platform())
+    backend._init_platform("bot", "probe-runtime", config)
     adapter = _require_adapter(manager, "bot")
     assert adapter.config.enable is True and adapter.config.session_type == "bot-session"
-    assert registry.calls == [("bot-session", "session_class")]
+    assert adapter.config.session_bindings == config.get("session_bindings", {})
+    assert registry.calls == expected_calls
     try:
         await manager.start_all()
         assert adapter.started is True
+        if typed:
+            assert _hot_route_event(adapter, True).session_type == "private-agent"
+            assert _hot_route_event(adapter, False).session_type == "bot-session"
     finally:
         await adapter.terminate()
 
@@ -908,12 +921,15 @@ def _hot_route_event(adapter: PlatformAdapter, private: bool) -> MessageEvent:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["session_class", "edictum"])
-async def test_typed_binding_hot_apply_preserves_receiver_and_unaffected_group(tmp_path: Path, provider: str) -> None:
+@pytest.mark.parametrize("private_enabled", [True, False], ids=["enabled", "disabled"])
+async def test_typed_binding_hot_apply_preserves_receiver_and_unaffected_group(
+    tmp_path: Path, provider: str, private_enabled: bool,
+) -> None:
     """验证类型绑定在线应用, 保留接收任务和未变更群路由, 废止旧私聊输出"""
     platform = dict(_bound_platform(), session_provider=provider, session_bindings={
         kind: {"mode": "value", "provider": provider, "config_name": "bot-session"} for kind in ("private", "group")
     })
-    life = _lifecycle_backend(tmp_path, platform, {"bot-session": True, "private-agent": True}, {provider})
+    life = _lifecycle_backend(tmp_path, platform, {"bot-session": True, "private-agent": private_enabled}, {provider})
     life.old.config.session_bindings = deepcopy(platform["session_bindings"])
     life.old.agent_route_store = AgentRouteStore(life.backend.storage_layout.platform_db("bot"))
     await life.old.start()
@@ -940,10 +956,13 @@ async def test_typed_binding_hot_apply_preserves_receiver_and_unaffected_group(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["disabled", "unknown_kind", "storage"])
+@pytest.mark.parametrize("failure", ["missing", "unknown_kind", "storage"])
 async def test_binding_hot_apply_failure_keeps_actual_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     """绑定校验与路由写入失败保持实际配置, 不停止接收或报告新版本已应用"""
-    life = _lifecycle_backend(tmp_path, _bound_platform(), {"bot-session": True, "private-agent": failure != "disabled"})
+    definitions = {"bot-session": True}
+    if failure != "missing":
+        definitions["private-agent"] = True
+    life = _lifecycle_backend(tmp_path, _bound_platform(), definitions)
     await life.old.start()
     original_config = life.old.config
     original_snapshot = deepcopy(life.backend._platform_active_configs["bot"])
