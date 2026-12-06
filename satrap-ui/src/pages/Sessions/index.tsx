@@ -37,7 +37,7 @@ import {
   type CreateSessionInput,
 } from './runtimeCreate';
 import {
-  agentModelLabel, edictumEntry, errorMessage, providerLabel, providerTone, relativeTime, sessionClassEntry, sumKnown,
+  agentModelLabel, defaultCreatePlugins, edictumEntry, errorMessage, providerLabel, providerTone, relativeTime, sessionClassEntry, sumKnown,
   type AgentEntry, type Provider,
 } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -225,15 +225,10 @@ function AgentsPage() {
     setFullApplyLabel(null);
     if (provider === 'edictum') {
       const target = typeName || types[0]?.name || '';
-      const debugPlugin = ['simple', 'async_simple'].includes(target)
-        && availablePlugins.some((plugin) => plugin.name === 'debug_logger');
       setEditor({
         mode: 'create',
         provider,
-        initial: {
-          ...blankAgent('edictum', target),
-          plugins: debugPlugin ? [{ name: 'debug_logger', enabled: true, config: {}, capabilities: {} }] : [],
-        },
+        initial: { ...blankAgent('edictum', target), plugins: defaultCreatePlugins(target, availablePlugins) },
       });
       return;
     }
@@ -841,6 +836,7 @@ function AgentsPage() {
         provider={editor?.provider ?? 'edictum'}
         initial={editor?.initial ?? null}
         plugins={editorPlugins}
+        availablePlugins={availablePlugins}
         types={types}
         llmNames={Object.keys(llmConfigs)}
         llmConfigs={llmConfigs}

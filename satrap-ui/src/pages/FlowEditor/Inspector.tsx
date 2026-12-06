@@ -256,7 +256,7 @@ function WorkflowPlugins({ value, plugins, enabled, pluginsLink, background, onC
         <p className="text-[12px] text-fg-3">
           {pluginsLink
             ? <>插件需要先在 <Link to={pluginsLink} className="text-teal hover:underline">插件页</Link> 启用并配置参数, 才能在这里选用</>
-            : '插件需要先保存流程, 再到插件页启用后才能选用'}
+            : '新建时只能选用新建配置抽屉里选好的插件; 其他插件可在保存流程后到插件页启用'}
         </p>
       )}
     </div>

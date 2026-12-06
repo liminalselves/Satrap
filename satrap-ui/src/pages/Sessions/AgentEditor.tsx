@@ -13,8 +13,9 @@ import { confirmDiscard, useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { cn } from '@/utils/cn';
 import { getThinkingOptions } from '@/utils/constants';
 import { readEdictumParams, writeEdictumParams } from '@/utils/edictumParams';
-import type { EdictumSessionConfig, EdictumTypeDefinition, LLMConfig } from '@/api/types';
-import { providerLabel, providerTone, type AgentEntry, type Provider } from './shared';
+import type { EdictumAvailablePlugin, EdictumSessionConfig, EdictumTypeDefinition, LLMConfig } from '@/api/types';
+import { PluginManager } from './PluginManager';
+import { defaultCreatePlugins, providerLabel, providerTone, type AgentEntry, type Provider } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
 
 const MANAGED_KEYS = [
@@ -23,7 +24,7 @@ const MANAGED_KEYS = [
 ];
 
 const managesPrompt = (typeName: string): boolean => ['simple', 'async_simple'].includes(typeName);
-// 流程会话的参数和插件都在流程编辑器里配置, 抽屉只管名称、描述和默认模型
+// 流程会话的参数和模型在流程编辑器里配置; 插件仍在抽屉里启用, 编辑器只决定哪个 WF 用哪个插件
 const isFlowType = (typeName: string): boolean => typeName === 'flow';
 
 interface Draft {
@@ -67,7 +68,10 @@ export interface AgentEditorProps {
   mode: 'create' | 'edit';
   provider: Provider;
   initial: AgentEntry | null;
+  /** 编辑时为已保存的插件配置; 新建时为初始插件草稿 */
   plugins: EdictumSessionConfig['plugins'];
+  /** 插件目录, 新建时在抽屉里选择插件用 */
+  availablePlugins: EdictumAvailablePlugin[];
   types: EdictumTypeDefinition[];
   llmNames: string[];
   llmConfigs: Record<string, LLMConfig>;
@@ -129,7 +133,7 @@ function Section({ icon, title, description, children, inactive }: {
 }
 
 export function AgentEditor({
-  open, mode, provider, initial, plugins, types, llmNames, llmConfigs, saving, statusContent, onClose, onSave, onManagePlugins,
+  open, mode, provider, initial, plugins, availablePlugins, types, llmNames, llmConfigs, saving, statusContent, onClose, onSave, onManagePlugins,
 }: AgentEditorProps) {
   const baseline = useMemo(
     () => toDraft(initial, provider, types, llmNames),
@@ -138,6 +142,12 @@ export function AgentEditor({
   const [draft, setDraft] = useState<Draft>(baseline);
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
+  // 新建时插件先存在抽屉草稿里, 随配置一起创建; 编辑时插件管理单独保存
+  const [draftPlugins, setDraftPlugins] = useState<EdictumSessionConfig['plugins']>(plugins);
+  const [pickingPlugins, setPickingPlugins] = useState(false);
+  // 用户亲自选过插件后切换类型不再改动; 没选过时插件跟随类型的默认预选
+  const [pluginsPicked, setPluginsPicked] = useState(false);
+  const shownPlugins = mode === 'create' ? draftPlugins : plugins;
   const navigate = useNavigate();
   const bypassGuardRef = useRef(false);
   useDirtyGuard(() => open && dirty && !bypassGuardRef.current);
@@ -152,6 +162,9 @@ export function AgentEditor({
     bypassGuardRef.current = false;
     const next = toDraft(initial, provider, types, llmNames);
     setDraft(next);
+    setDraftPlugins(plugins);
+    setPickingPlugins(false);
+    setPluginsPicked(false);
     setDirty(false);
     setError('');
     // 只在重新打开时重置草稿: 后台目录刷新不覆盖未保存输入
@@ -202,6 +215,7 @@ export function AgentEditor({
         max_tokens: numberText(read.max_tokens),
         params: read.params,
       }));
+      if (mode === 'create' && !pluginsPicked) setDraftPlugins(defaultCreatePlugins(next, availablePlugins));
       setDirty(true);
       setError('');
     } catch (reason) {
@@ -215,11 +229,17 @@ export function AgentEditor({
       if (!draft.name.trim()) { setError('请填写配置名称'); return; }
       const query = new URLSearchParams({ create: '1', description: draft.description.trim(), enabled: draft.enabled ? '1' : '0' });
       bypassGuardRef.current = true;
-      navigate(`/agents/${encodeURIComponent(draft.name.trim())}/flow?${query}`);
+      // 抽屉里选好的插件经路由状态带给编辑器, 作为 WF 的可选范围并随第一次保存创建
+      navigate(`/agents/${encodeURIComponent(draft.name.trim())}/flow?${query}`, { state: { plugins: draftPlugins } });
       return;
     }
     if (dirty) { void submit('flow'); return; }
     if (initial) navigate(`/agents/${encodeURIComponent(initial.name)}/flow`);
+  };
+
+  const managePlugins = () => {
+    if (mode === 'create') setPickingPlugins(true);
+    else if (initial) onManagePlugins(initial.name);
   };
 
   const submit = async (after?: 'flow') => {
@@ -269,7 +289,7 @@ export function AgentEditor({
       model_key: isEdictum ? undefined : draft.model_key.trim(),
       edictum_type: isEdictum ? draft.edictum_type : undefined,
       params,
-      plugins,
+      plugins: shownPlugins,
     });
     if (after === 'flow' && saved !== false) {
       bypassGuardRef.current = true;
@@ -448,29 +468,20 @@ export function AgentEditor({
           </Section>
         )}
 
-        {flow && (
-          <Section icon={<Workflow className="h-3.5 w-3.5" />} title="流程" description="节点、连线、WF 模型和预算在流程编辑器里配置">
-            <p className="rounded-xl border border-line bg-glass px-3.5 py-3 text-[12.5px] text-fg-3">
-              {mode === 'create'
-                ? '填好名称后点下方"下一步: 编辑流程", 选择模板或空白画布; 第一次保存流程时创建配置. 模型在各个 WF 节点上选择, 插件在创建后从下方启用'
-                : '模型在各个 WF 节点上选择; 插件先在下方启用并配置参数, 再到流程编辑器里给 WF 勾选. 点下方"编辑流程"打开编辑器, 抽屉里未保存的修改会先保存'}
-            </p>
-          </Section>
-        )}
-
         {isEdictum && (
           <Section icon={<Puzzle className="h-3.5 w-3.5" />} title="插件"
-            description={flow ? '在这里启用插件并配置参数, 流程里的 WF 只能选用已启用的插件' : '插件配置属于当前命名会话, 保存后由运行时同步到活跃会话'}
-            inactive={mode === 'create'}>
-            {plugins.length === 0 ? (
+            description={flow ? '先在这里启用插件并配置参数, 流程里的 WF 只能选用这里启用的插件' : '插件配置属于当前命名会话, 保存后由运行时同步到活跃会话'}>
+            {shownPlugins.length === 0 ? (
               <div className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-[var(--glass-border-strong)] px-3.5 py-3">
-                <p className="text-[12.5px] text-fg-3">尚未配置插件. 可添加记忆、联网检索、MCP 桥接等能力.</p>
-                <Button size="sm" variant="tinted" tint="teal" icon={<Puzzle className="h-3.5 w-3.5" />} disabled={mode === 'create' || !initial} onClick={() => initial && onManagePlugins(initial.name)}>管理</Button>
+                <p className="text-[12.5px] text-fg-3">{mode === 'create' ? '尚未选择插件' : '尚未配置插件'}. 可添加记忆、联网检索、MCP 桥接等能力.</p>
+                <Button size="sm" variant="tinted" tint="teal" icon={<Puzzle className="h-3.5 w-3.5" />} disabled={saving || (mode === 'edit' && !initial)} onClick={managePlugins}>
+                  {mode === 'create' ? '选择插件' : '管理'}
+                </Button>
               </div>
             ) : (
               <>
                 <div className="flex flex-wrap gap-1.5">
-                  {plugins.map((item) => {
+                  {shownPlugins.map((item) => {
                     const name = typeof item === 'string' ? item : item.name;
                     const enabled = typeof item === 'string' || item.enabled !== false;
                     const configCount = typeof item === 'string' ? 0 : Object.keys(item.config || {}).length;
@@ -485,16 +496,26 @@ export function AgentEditor({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-[11px] text-fg-4">
-                    {mode === 'create' || !initial
-                      ? '保存当前配置后可管理插件'
+                    {mode === 'create'
+                      ? flow ? '随流程第一次保存一起创建' : '随配置一起创建'
                       : '插件修改单独保存, 不会影响当前未保存的表单'}
                   </p>
-                  <Button size="sm" variant="tinted" tint="teal" icon={<Puzzle className="h-3.5 w-3.5" />} disabled={mode === 'create' || !initial || saving} onClick={() => initial && onManagePlugins(initial.name)}>
-                    管理插件
+                  <Button size="sm" variant="tinted" tint="teal" icon={<Puzzle className="h-3.5 w-3.5" />} disabled={saving || (mode === 'edit' && !initial)} onClick={managePlugins}>
+                    {mode === 'create' ? '选择插件' : '管理插件'}
                   </Button>
                 </div>
               </>
             )}
+          </Section>
+        )}
+
+        {flow && (
+          <Section icon={<Workflow className="h-3.5 w-3.5" />} title="流程" description="节点、连线、WF 模型和预算在流程编辑器里配置">
+            <p className="rounded-xl border border-line bg-glass px-3.5 py-3 text-[12.5px] text-fg-3">
+              {mode === 'create'
+                ? '填好名称并在上方选好插件后, 点下方"下一步: 编辑流程"选择模板或空白画布, 再给各个 WF 选模型和要用的插件; 第一次保存流程时创建配置'
+                : '模型在各个 WF 节点上选择; 插件先在上方启用并配置参数, 再到流程编辑器里给 WF 勾选. 点下方"编辑流程"打开编辑器, 抽屉里未保存的修改会先保存'}
+            </p>
           </Section>
         )}
 
@@ -564,6 +585,25 @@ export function AgentEditor({
           </div>
         </div>
       </div>
+
+      {mode === 'create' && isEdictum && (
+        <PluginManager
+          draft
+          open={pickingPlugins}
+          configName={draft.name.trim() || '新配置'}
+          availablePlugins={availablePlugins}
+          configuredPlugins={draftPlugins}
+          saving={false}
+          onClose={() => setPickingPlugins(false)}
+          onSave={(next) => {
+            bypassGuardRef.current = false;
+            setDraftPlugins(next);
+            setPluginsPicked(true);
+            setDirty(true);
+            setPickingPlugins(false);
+          }}
+        />
+      )}
     </Drawer>
   );
 }

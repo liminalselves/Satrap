@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { statsApi, sourceStateLabels, type SourceCoverage } from '@/api/contracts';
-import type { EdictumSessionConfig, RuntimeSession, SessionClassConfig } from '@/api/types';
+import type { EdictumAvailablePlugin, EdictumSessionConfig, RuntimeSession, SessionClassConfig } from '@/api/types';
 
 /* ------------------------------------------------------------------ 文案与时区 */
 
@@ -93,6 +93,13 @@ export function flowModels(agent: Pick<AgentEntry, 'edictum_type' | 'params'>): 
     .map((node) => String(node.config?.model_name || fallback || '').trim())
     .filter(Boolean);
   return [...new Set(names)];
+}
+
+/** 新建 Edictum 配置时预选的插件: simple 类默认带调试日志插件, 其他类型 (含流程) 不预选 */
+export function defaultCreatePlugins(typeName: string, availablePlugins: EdictumAvailablePlugin[]): EdictumSessionConfig['plugins'] {
+  const debug = ['simple', 'async_simple'].includes(typeName)
+    && availablePlugins.some((plugin) => plugin.name === 'debug_logger');
+  return debug ? [{ name: 'debug_logger', enabled: true, config: {}, capabilities: {} }] : [];
 }
 
 /** 卡片和列表上显示的模型: 流程显示各 WF 的模型, 其他配置显示顶层绑定 */

@@ -37,6 +37,8 @@ export interface PluginManagerProps {
   saving: boolean;
   progress?: string;
   statusContent?: React.ReactNode;
+  /** 新建配置时的草稿模式: 确定后只写回抽屉, 随配置一起创建 */
+  draft?: boolean;
   onClose: () => void;
   onSave: (plugins: EdictumSessionConfig['plugins']) => void | Promise<void>;
 }
@@ -83,6 +85,7 @@ export function PluginManager({
   saving,
   progress,
   statusContent,
+  draft = false,
   onClose,
   onSave,
 }: PluginManagerProps) {
@@ -266,8 +269,10 @@ export function PluginManager({
     <Modal
       open={open}
       onClose={guardedClose}
-      title={configName ? `管理 Edictum 插件: ${configName}` : '管理 Edictum 插件'}
-      description="插件配置属于当前命名会话; 保存后运行时会同步能力变化到活跃会话."
+      title={draft ? `选择插件: ${configName}` : configName ? `管理 Edictum 插件: ${configName}` : '管理 Edictum 插件'}
+      description={draft
+        ? '这里启用的插件和参数随新配置一起创建; 流程类型里的 WF 只能选用这里启用的插件.'
+        : '插件配置属于当前命名会话; 保存后运行时会同步能力变化到活跃会话.'}
       icon={<Puzzle className="h-[18px] w-[18px]" />}
       size="xl"
       className="tint-teal"
@@ -275,7 +280,7 @@ export function PluginManager({
         <span role={saving ? 'status' : undefined} className="mr-auto text-xs text-fg-3">{saving && (progress || '正在同步插件配置…')}</span>
         <Button variant="ghost" onClick={guardedClose} disabled={saving}>取消</Button>
         <Button variant="tinted" tint="teal" loading={saving} onClick={() => void submit()}>
-          {saving ? '保存中…' : '保存插件配置'}
+          {saving ? '保存中…' : draft ? '确定' : '保存插件配置'}
         </Button>
       </>}
     >

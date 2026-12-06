@@ -406,7 +406,8 @@ async function scoped_agent_apply(runtime) {
     await page.goto(origin + '/agents');
     await page.getByRole('button', { name: 'Edictum 流程', exact: true }).click();
     await page.getByTitle('编辑配置', { exact: true }).first().click();
-    const dialog = page.getByRole('dialog');
+    // 按名称定位抽屉: 确认弹窗关闭有退场动画, 不带名称会同时匹配到正在退场的确认弹窗
+    const dialog = page.getByRole('dialog', { name: '编辑 assistant' });
     await dialog.getByLabel('系统提示词', { exact: true }).fill('新的提示词');
     const entered = new Promise((resolve) => { applyEntered = resolve; });
     const before = structuredClone(reads);

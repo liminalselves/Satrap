@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Background, BackgroundVariant, Controls, MarkerType, MiniMap, ReactFlow, ReactFlowProvider, useEdgesState, useNodesState, useReactFlow,
   type Connection, type IsValidConnection, type NodeTypes, type OnConnectStart, type Viewport,
@@ -118,6 +118,7 @@ async function loadPluginDefaults(meta: FlowTypeMetadata): Promise<PluginDefault
 
 function Editor({ name, creating, loaded, reload, onCreated }: { name: string; creating: boolean; loaded: Loaded; reload: () => Promise<void>; onCreated: (config: EdictumSessionConfig) => void }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [search] = useSearchParams();
   const { theme } = useTheme();
   const isRunning = useBackendStore((state) => state.isRunning);
@@ -171,8 +172,12 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
   dirtyRef.current = dirty;
   useDirtyGuard(() => dirtyRef.current);
 
-  // 插件页启用的插件; 新建流程还没有命名配置, 只能用内置插件
-  const sessionPlugins = useMemo(() => loaded.config?.plugins ?? [], [loaded.config]);
+  // 插件页启用的插件; 新建流程还没有命名配置, 用新建抽屉经路由状态带来的插件, 随第一次保存创建
+  const routePlugins = (location.state as { plugins?: unknown } | null)?.plugins;
+  const sessionPlugins = useMemo<EdictumSessionConfig['plugins']>(
+    () => loaded.config?.plugins ?? (Array.isArray(routePlugins) ? routePlugins as EdictumSessionConfig['plugins'] : []),
+    [loaded.config, routePlugins],
+  );
   const enabledPlugins = useMemo(() => new Set(sessionPlugins
     .filter((item) => typeof item === 'string' || item.enabled !== false)
     .map((item) => (typeof item === 'string' ? item : item.name))), [sessionPlugins]);
@@ -451,7 +456,7 @@ function Editor({ name, creating, loaded, reload, onCreated }: { name: string; c
         // 模型由各 WF 节点决定, 命名配置顶层不保存模型
         model_name: '',
         params: { ...(base?.params ?? {}), flow },
-        // 插件由插件页管理, 编辑器只原样带上
+        // 插件由插件页或新建抽屉管理, 编辑器只原样带上
         plugins: sessionPlugins,
       };
       if (isRunning && !creating) {

@@ -130,19 +130,33 @@ async function flow_edit_roundtrip(runtime) {
 }
 
 async function flow_agent_editor_entry(runtime) {
-  /** 抽屉新建 flow: 隐藏参数, 插件创建后才能管理, 下一步进入编辑器且未创建配置; 选模板后第一次保存才 create */
-  const { page, origin, requests, errors, state } = await open(runtime);
+  /** 抽屉新建 flow: 隐藏参数, 先在抽屉里选插件, 下一步进入编辑器且未创建配置; WF 只能选用抽屉选好的插件; 选模板后第一次保存才 create 并带上插件 */
+  const catalog = [...PLUGINS, { name: 'memory', version: '1.0.0', author: 'satrap', description: '长期记忆', config_schema: {}, capabilities: {},
+    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] }];
+  const { page, origin, requests, errors, state } = await open(runtime, {
+    route: ({ url, reply }) => (url.pathname === '/config/edictum/plugins' ? reply({ plugins: catalog }) : null),
+  });
   await page.goto(`${origin}/agents`);
   await page.getByRole('button', { name: 'Edictum 流程', exact: true }).click();
   await page.locator('button').filter({ hasText: /^flow/ }).first().click();
-  const drawer = page.getByRole('dialog');
+  const drawer = page.getByRole('dialog', { name: '新建 Agent 配置' });
   assert.equal(await drawer.getByRole('button', { name: '打开流程编辑器' }).count(), 0, '新建时只有底部一个流程入口');
   assert.equal(await drawer.getByText('绑定 LLM').count(), 0, 'flow 不显示顶层模型');
   assert.equal(await drawer.getByLabel('其他会话参数 (JSON 对象)').count(), 0, 'flow 不显示 JSON 参数');
-  assert.equal(await drawer.getByRole('button', { name: '管理', exact: true }).isDisabled(), true, 'flow 显示插件区块, 创建后才能管理');
   await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '如: platform-assistant');
   await drawer.getByPlaceholder('如: platform-assistant').fill('group-rp');
   await drawer.getByPlaceholder(/QQ 群客服助手/).fill('群聊 RP');
+
+  // 新建时插件只写回抽屉草稿, 不单独保存
+  await drawer.getByRole('button', { name: '选择插件', exact: true }).click();
+  const manager = page.getByRole('dialog', { name: '选择插件: group-rp' });
+  await manager.getByRole('button', { name: 'memory', exact: true }).click();
+  await manager.getByRole('button', { name: '添加', exact: true }).click();
+  await manager.getByRole('button', { name: '确定', exact: true }).click();
+  await manager.waitFor({ state: 'detached' });
+  await drawer.locator('.chip').filter({ hasText: 'memory' }).waitFor();
+  assert.equal(requests.filter((item) => item.method !== 'GET').filter((item) => item.path.startsWith('/config/edictum/sessions')).length, 0, '选插件不写配置');
+
   await drawer.getByRole('button', { name: '下一步: 编辑流程' }).click();
   await page.waitForURL(/\/agents\/group-rp\/flow\?create=1/);
   assert.equal(requests.filter((item) => item.method === 'POST' && item.path === '/config/edictum/sessions').length, 0, '进入编辑器前不创建配置');
@@ -150,6 +164,17 @@ async function flow_agent_editor_entry(runtime) {
   const picker = page.getByRole('dialog', { name: '选择模板' });
   await picker.locator('[data-template="agent_rp"]').click();
   await page.locator('[data-flow-node="rp"]').waitFor();
+  await page.locator('[data-flow-node="agent"]').click();
+  const group = page.getByRole('group', { name: 'WF 插件' });
+  await group.waitFor();
+  const names = await group.getByRole('checkbox').evaluateAll((items) => items.map((item) => item.querySelector('.font-mono')?.textContent));
+  assert.deepEqual(names, ['flow_snapshot', 'memory'], '新建时只列出内置插件和抽屉里选好的插件');
+  await group.getByRole('checkbox', { name: /memory/ }).click();
+  await page.waitForResponse((response) => response.url().endsWith('/config/edictum/flow/validate')
+    && JSON.parse(response.request().postData() || '{}').flow?.nodes?.some((node) => node.id === 'agent' && node.config.plugins === 'flow_snapshot\nmemory'));
+  const validate = requests.filter((item) => item.path === '/config/edictum/flow/validate').at(-1);
+  assert.deepEqual(validate.body.plugins.map((item) => item.name), ['memory'], '检查请求带上抽屉选好的插件');
+
   await page.getByRole('button', { name: '创建', exact: true }).click();
   await page.getByText('流程已创建').waitFor();
   await page.waitForURL(`${origin}/agents?edictum=group-rp`);
@@ -157,12 +182,49 @@ async function flow_agent_editor_entry(runtime) {
   assert.equal(created.body.edictum_type, 'flow');
   assert.equal(created.body.description, '群聊 RP');
   assert.equal(created.body.model_name, '', '流程不保存顶层模型');
-  assert.deepEqual(created.body.plugins, []);
+  assert.deepEqual(created.body.plugins, [{ name: 'memory', enabled: true, config: {}, capabilities: {} }], '抽屉选好的插件随流程一起创建');
   assert.equal(created.body.params.flow.version, 3);
-  assert.ok(created.body.params.flow.nodes.some((node) => node.id === 'agent' && node.config.plugins === 'flow_snapshot'));
+  assert.ok(created.body.params.flow.nodes.some((node) => node.id === 'agent' && node.config.plugins === 'flow_snapshot\nmemory'));
   assert.ok(state.sessions['group-rp']);
   assert.deepEqual(errors, []);
-  console.log('PASS: 抽屉新建 flow 隐藏参数, 插件创建后才能管理, 选择模板后首次保存才创建配置并返回 Agent 配置');
+  console.log('PASS: 抽屉新建 flow 隐藏参数, 先选插件再进编辑器, WF 只能选用选好的插件, 首次保存才创建配置并带上插件');
+}
+
+async function flow_create_type_plugins(runtime) {
+  /** 新建配置切换类型: 没选过插件时跟随类型默认预选 (simple 类带 debug_logger, 流程不带); 亲自选过之后切换类型保留选择 */
+  const extra = (name, description) => ({ name, version: '1.0.0', author: 'satrap', description, config_schema: {}, capabilities: {},
+    flow_workflow: { foreground_only: false, provides: [] }, flow_nodes: [] });
+  const catalog = [...PLUGINS, extra('debug_logger', '调试日志'), extra('memory', '长期记忆')];
+  const { page, origin, errors } = await open(runtime, {
+    route: ({ url, reply }) => (url.pathname === '/config/edictum/plugins' ? reply({ plugins: catalog }) : null),
+  });
+  await page.goto(`${origin}/agents`);
+  await page.getByRole('button', { name: 'Edictum 流程', exact: true }).click();
+  await page.getByRole('button', { name: '新建 Edictum 配置' }).first().click();
+  const drawer = page.getByRole('dialog', { name: '新建 Agent 配置' });
+  const chip = (name) => drawer.locator('.chip').filter({ hasText: name });
+  const type = drawer.getByLabel('Edictum 类型');
+  assert.equal(await type.inputValue(), 'async_simple');
+  await chip('debug_logger').waitFor();
+
+  await type.selectOption('flow');
+  await drawer.getByText('尚未选择插件').waitFor();
+  assert.equal(await chip('debug_logger').count(), 0, '切到流程时去掉 simple 类的默认预选');
+  await type.selectOption('simple');
+  await chip('debug_logger').waitFor();
+
+  await drawer.getByPlaceholder('如: platform-assistant').fill('picked');
+  await drawer.getByRole('button', { name: '选择插件', exact: true }).click();
+  const manager = page.getByRole('dialog', { name: '选择插件: picked' });
+  await manager.getByRole('button', { name: 'memory', exact: true }).click();
+  await manager.getByRole('button', { name: '添加', exact: true }).click();
+  await manager.getByRole('button', { name: '确定', exact: true }).click();
+  await manager.waitFor({ state: 'detached' });
+  await type.selectOption('flow');
+  await chip('memory').waitFor();
+  assert.equal(await chip('debug_logger').count(), 1, '亲自选过插件后切换类型不改动选择');
+  assert.deepEqual(errors, []);
+  console.log('PASS: 新建配置没选过插件时跟随类型默认预选, 选过之后切换类型保留选择');
 }
 
 async function flow_drawer_edit_entry(runtime) {
@@ -528,6 +590,7 @@ async function flow_runtime_status(runtime) {
 export const scenarios = [
   ['flow-edit-roundtrip', flow_edit_roundtrip],
   ['flow-agent-editor-entry', flow_agent_editor_entry],
+  ['flow-create-type-plugins', flow_create_type_plugins],
   ['flow-drawer-edit-entry', flow_drawer_edit_entry],
   ['flow-validate-issues', flow_validate_issues],
   ['flow-validate-unavailable', flow_validate_unavailable],
