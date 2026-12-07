@@ -56,7 +56,7 @@ export function BackendControlSection({ i, host, port, commonDirty }: {
             <h3 className="display mt-0.5 text-xl font-semibold text-fg">{stateText[runState] ?? stateText.unknown}</h3>
             <p className="mt-0.5 text-[13px] text-fg-3">
               {running
-                ? <>已持续运行 <span className="num font-mono text-fg-2">{formatUptime(backendHealth?.uptime_seconds ?? null)}</span>{backendHealth?.pid ? <> · PID <span className="num font-mono text-fg-2">{backendHealth.pid}</span></> : null}{backendHealth?.version ? <> · 版本 <span className="num font-mono text-fg-2">{backendHealth.version}</span></> : null}</>
+                ? <>已持续运行 <span className="num font-mono text-fg-2">{formatUptime(backendHealth?.uptime_seconds ?? null)}</span>{backendHealth?.pid ? <> · PID <span className="num font-mono text-fg-2">{backendHealth.pid}</span></> : null}</>
                 : unknown ? '控制服务没有响应, 请检查启动命令后刷新' : '启动后即可接收各平台消息'}
             </p>
           </div>
@@ -96,9 +96,11 @@ export function BackendControlSection({ i, host, port, commonDirty }: {
               <p className="mt-1 truncate font-mono text-[10.5px] text-fg-4">
                 {health ? `${health.service} · ${health.revision || '无修订'}` : sample.error || '尚未读取'}
               </p>
-              <p className="mt-0.5 truncate font-mono text-[10.5px] text-fg-4">
-                {health ? `版本 ${health.version || '—'} · 运行 ${formatUptime(health.uptime_seconds)}` : '—'}
-              </p>
+              {health && (
+                <p className="mt-0.5 truncate font-mono text-[10.5px] text-fg-4">
+                  {`运行 ${formatUptime(health.uptime_seconds)}`}
+                </p>
+              )}
             </div>
           );
         })}

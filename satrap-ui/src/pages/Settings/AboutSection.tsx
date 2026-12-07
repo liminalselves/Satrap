@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight, BookOpen, Check, Copy, Cpu, HardDrive, Info, RefreshCw, ScrollText, Server, Sparkles, Terminal,
@@ -12,6 +13,13 @@ import { useServiceHealthStore } from '@/stores/useServiceHealthStore';
 import { formatTime } from '@/utils/format';
 import { formatUptime } from './types';
 import { KeyValue, SectionCard } from './shared';
+import { ConfettiOverlay, type ConfettiHandle } from './ConfettiOverlay';
+import { VersionEasterEgg } from './VersionEasterEgg';
+import {
+  advanceEasterEggClick,
+  versionEasterEggContent,
+  type EasterEggClickState,
+} from './versionEasterEggContent';
 
 const FRONTEND_VERSION = __APP_VERSION__;
 const stack = ['React 18', 'TypeScript', 'Vite', 'Tailwind CSS', 'Zustand', 'React Router'];
@@ -32,11 +40,14 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
   const refresh = useServiceHealthStore((state) => state.refresh);
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [easterEggOpen, setEasterEggOpen] = useState(false);
+  const [stepHint, setStepHint] = useState('');
+  const confettiRef = useRef<ConfettiHandle>(null);
+  const clickStateRef = useRef<EasterEggClickState>({ count: 0, lastAt: 0 });
+  const hintTimerRef = useRef<number | null>(null);
 
   const controlHealth = services.control.health;
   const backendHealth = services.backend.health;
-  // 前端随源码构建; 后端报告的版本不同说明两者来自不同发行, 界面与接口可能不匹配
-  const versionMismatch = Boolean(backendHealth?.version && backendHealth.version !== FRONTEND_VERSION);
   const environment = backendHealth ?? controlHealth ?? services.chat.health;
 
   const diagnostics = useMemo(() => ({
@@ -60,7 +71,45 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
   }, []);
+
+  const handleVersionCardClick = (event: MouseEvent<HTMLButtonElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const originX = event.clientX || rect.left + rect.width / 2;
+    const originY = event.clientY || rect.top + rect.height / 2;
+    const { trigger } = versionEasterEggContent;
+    const next = advanceEasterEggClick(
+      clickStateRef.current,
+      Date.now(),
+      trigger.requiredClicks,
+      trigger.resetWindowMs,
+    );
+    clickStateRef.current = { count: next.count, lastAt: next.lastAt };
+
+    if (hintTimerRef.current !== null) {
+      window.clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+
+    if (next.unlocked) {
+      setStepHint('');
+      confettiRef.current?.burstAt(originX, originY, 44);
+      confettiRef.current?.burstCannons();
+      setEasterEggOpen(true);
+      return;
+    }
+
+    confettiRef.current?.burstAt(originX, originY, 24 + next.step * 8);
+    const hintText = trigger.stepHints[next.step - 1] ?? '';
+    setStepHint(hintText);
+    if (hintText) {
+      hintTimerRef.current = window.setTimeout(() => {
+        hintTimerRef.current = null;
+        setStepHint('');
+      }, trigger.resetWindowMs);
+    }
+  };
 
   const copyDiagnostics = () => {
     void copyTextToClipboard(JSON.stringify(diagnostics, null, 2))
@@ -104,11 +153,6 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
           <Logo className="h-14 w-14 flex-none" />
           <div>
             <h3 className="display text-xl font-semibold text-fg">Satrap 管理面板</h3>
-            <p className="mt-0.5 text-[12.5px] text-fg-3">
-              前端 <span className="num font-mono text-fg-2">{FRONTEND_VERSION}</span>
-              {' · '}后端 <span className="num font-mono text-fg-2">{backendHealth?.version || '—'}</span>
-              {versionMismatch && <Badge tone="orange" className="ml-2">前后端版本不一致</Badge>}
-            </p>
             <p className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-fg-4">
               <Sparkles className="h-3 w-3" />单机部署 · 控制服务与平台后端分工运行
             </p>
@@ -124,16 +168,23 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
       </div>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <button
+          type="button"
+          onClick={handleVersionCardClick}
+          aria-label={versionEasterEggContent.trigger.cardAriaLabel}
+          className="rounded-xl border border-line bg-glass p-3.5 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-[rgb(var(--rgb-accent)/0.38)] active:scale-[0.98] tint-accent cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45"
+        >
+          <p className="text-[11.5px] text-fg-3">当前版本</p>
+          <p className="mt-1 truncate text-lg font-semibold text-tint">{FRONTEND_VERSION}</p>
+        </button>
         {[
-          { label: '前端版本', value: FRONTEND_VERSION, note: '当前构建', tint: 'accent' as const },
-          { label: '平台后端', value: backendRunning ? '运行中' : '未运行', note: backendHealth?.version ? `版本 ${backendHealth.version}` : '版本未知', tint: backendRunning ? 'green' as const : 'orange' as const },
-          { label: '控制服务', value: controlOnline ? '在线' : '离线', note: controlHealth?.revision ? `修订 ${controlHealth.revision}` : '修订未知', tint: controlOnline ? 'green' as const : 'red' as const },
-          { label: '配置修订', value: revision || '—', note: configPath ? '已读取配置文件' : '尚未读取配置', tint: 'purple' as const },
+          { label: '平台后端', value: backendRunning ? '运行中' : '未运行', tint: backendRunning ? 'green' as const : 'orange' as const },
+          { label: '控制服务', value: controlOnline ? '在线' : '离线', tint: controlOnline ? 'green' as const : 'red' as const },
+          { label: '配置修订', value: revision || '—', tint: 'purple' as const },
         ].map((item) => (
           <div key={item.label} className={cn('rounded-xl border border-line bg-glass p-3.5', `tint-${item.tint}`)}>
             <p className="text-[11.5px] text-fg-3">{item.label}</p>
             <p className="mt-1 truncate text-lg font-semibold text-tint">{item.value}</p>
-            <p className="mt-0.5 truncate text-[11px] text-fg-4">{item.note}</p>
           </div>
         ))}
       </div>
@@ -160,7 +211,6 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
                   </span>
                 </div>
                 <div className="mt-1">
-                  <KeyValue label="版本" mono>{health?.version || '—'}</KeyValue>
                   <KeyValue label="修订" mono>{health?.revision || '—'}</KeyValue>
                   <KeyValue label="Python" mono>{health?.python || '—'}</KeyValue>
                   <KeyValue label="平台" mono>{health?.platform || '—'}</KeyValue>
@@ -227,6 +277,28 @@ export function AboutSection({ i, active, configPath, revision, backendRunning, 
         <span>Satrap © 2026 · 版本与运行环境来自真实服务健康接口</span>
         <span>{backendHealth ? `后端启动于 ${formatTime(backendHealth.started_at)}` : '后端启动时间未知'}</span>
       </div>
+
+      {stepHint && typeof document !== 'undefined' && createPortal(
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-[145] -translate-x-1/2 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-surface-strong)] px-4 py-1.5 text-[12.5px] font-medium text-fg shadow-[var(--shadow-2)] backdrop-blur-xl animate-pop"
+        >
+          {stepHint}
+        </div>,
+        document.body,
+      )}
+
+      <ConfettiOverlay ref={confettiRef} />
+
+      <VersionEasterEgg
+        open={easterEggOpen}
+        version={FRONTEND_VERSION}
+        revision={controlHealth?.revision ?? backendHealth?.revision ?? services.chat.health?.revision ?? null}
+        onClose={() => setEasterEggOpen(false)}
+        onBurstAt={(x, y, count) => confettiRef.current?.burstAt(x, y, count)}
+        onBurstCannons={() => confettiRef.current?.burstCannons()}
+      />
     </SectionCard>
   );
 }
