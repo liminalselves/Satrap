@@ -183,8 +183,8 @@ async function chat_reconnect(runtime) {
     assert.equal(await panel.locator('details').first().evaluate((element) => element.open), false);
     assert.equal(await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).isVisible(), false);
     await panel.getByText('查看待执行命令', { exact: true }).click();
-    assert.equal(await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).isVisible(), true);
-    assert.equal(await panel.getByText('Shell: powershell.exe', { exact: true }).isVisible(), true);
+    await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).waitFor();
+    await panel.getByText('Shell: powershell.exe', { exact: true }).waitFor();
     await panel.getByRole('button', { name: '批准本次', exact: true }).click();
     await waitFor(() => approvalAnswers.length === 1);
     assert.equal(approvalAnswers[0].request_id, 'approval-live');
