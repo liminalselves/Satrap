@@ -152,7 +152,14 @@ def test_plugin_application_across_actual_processes(tmp_path: Path) -> None:
             for _ in range(6):
                 began = time.perf_counter(); request(port, path); samples.append((time.perf_counter() - began) * 1000)
                 if cold_parses is None:
-                    cold_parses = until(lambda: state("control").get("catalog_parses"))
+                    cold_parses = until(
+                        lambda: (
+                            parses
+                            if (parses := state("control").get("catalog_parses"))
+                            and any(Path(entry).name == "application_probe" for entry in parses)
+                            else None
+                        )
+                    )
             read_samples[path] = {"cold_ms": round(samples[0], 3), "warm_median_ms": round(statistics.median(samples[1:]), 3)}
         report["reads"] = read_samples
         assert cold_parses and all(count == 1 for count in cold_parses.values())

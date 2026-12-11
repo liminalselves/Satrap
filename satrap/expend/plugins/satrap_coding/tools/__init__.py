@@ -171,17 +171,24 @@ def get_tools(
     todos = cast(dict[str, Any], state["todos"])
     todos_path = cast("Path | None", state.get("todos_path"))
     role_models = SubagentModels(cfg, resources)
+    workflow_ctx = safe_getattr(safe_getattr(session, "_wf"), "ctx")
+    workflow_db_path = safe_getattr(workflow_ctx, "db_path")
+    has_persistent_workflow_db = (
+        isinstance(workflow_db_path, (str, Path))
+        and bool(str(workflow_db_path))
+        and str(workflow_db_path) != ":memory:"
+    )
     durable = None
-    if str(session.ctx.db_path) != ":memory:":
+    if has_persistent_workflow_db:
         subagent_store = state.get("subagent_store")
         if not isinstance(subagent_store, SubagentStore):
-            subagent_store = SubagentStore(session.ctx.db_path, session.session_id)
+            subagent_store = SubagentStore(workflow_db_path, session.session_id)
             state["subagent_store"] = subagent_store
         durable = DurableSubagents(session, workspace_root, subagent_store, role_models=role_models)
 
     if isinstance(session, AsyncSimpleSession):
         job_store = state.get("job_store")
-        if not isinstance(job_store, BackgroundJobStore) and str(session.ctx.db_path) != ":memory:":
+        if not isinstance(job_store, BackgroundJobStore) and has_persistent_workflow_db:
             job_store = BackgroundJobStore(
                 store_for_session(session), wake_chat=session.plugin_environment.session_type == "chat",
                 subagent_scope=session.session_id,

@@ -15,6 +15,7 @@ export function emptyConfigResponse(requestUrl) {
     return { data: resource === 'plugin_catalog' ? [] : {}, versions: Object.fromEntries(resources.map((name) => [name, { state: 'available', change_token: 'empty-fixture-v1' }])) };
   }
   if (/^\/api\/chat\/conversations\/[^/]+\/settings$/.test(url.pathname)) return { temperature: null, request_temperature: 0.7 };
+  if (url.pathname === '/api/chat/conversations/states') return { generating: [], waiting_user: [] };
   assert.ok(!url.pathname.startsWith('/api/chat/conversations'), `未声明 Chat 目录夹具: ${url.pathname}`);
   return { ok: true };
 }

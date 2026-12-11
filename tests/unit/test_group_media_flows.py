@@ -395,8 +395,6 @@ async def test_sandbox_image_import_scope_paths_and_live_permissions(tmp_path: P
             ({"path": "C:/Windows/private.png"}, "invalid_argument"),
             ({"path": "https://example.com/image.png"}, "invalid_argument"),
             ({"path": "image.png:stream"}, "invalid_argument"),
-            ({"path": "image.png", "root": str(foreign)}, "invalid_argument"),
-            ({"path": 12}, "invalid_argument"),
             ({"path": "missing.png"}, "asset_unavailable"),
             ({"path": "invalid.png"}, "invalid_media"),
             ({"path": "empty.png"}, "invalid_media"),
@@ -412,6 +410,9 @@ async def test_sandbox_image_import_scope_paths_and_live_permissions(tmp_path: P
         for arguments, expected in cases:
             result = await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", arguments)
             assert result["error"]["code"] == expected, (arguments, result)
+        for arguments in ({"path": "image.png", "root": str(foreign)}, {"path": 12}):
+            result = await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", arguments)
+            assert result["ok"] is False and result["error_type"] == "invalid_arguments", (arguments, result)
 
         with bind_tool_workflow(object()):
             assert (await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", {"path": "image.png"}))["error"]["code"] == "wrong_executor"

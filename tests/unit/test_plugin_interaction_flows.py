@@ -991,7 +991,7 @@ async def test_official_plugin_replacement_and_rebindable_environment(tmp_path, 
         assert stale["error_type"] == "capability_stale", stale
         assert not (sandbox_b / "stale.txt").exists()
         reader = manager.tools["read_file"]
-        read_globals = (reader.execute if asynchronous else reader._execute).__func__.__globals__
+        read_globals = reader._read_scoped_page.__func__.__globals__
         original_read = read_globals["read_file_page"]
         # 绑定实际工具函数所属的模块, 避免前序装卸或回滚后 patch 到另一份模块实例
         def rebind_during_read(*args, **kwargs):

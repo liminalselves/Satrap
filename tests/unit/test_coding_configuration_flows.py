@@ -81,10 +81,12 @@ async def test_factory_configuration_isolated_without_host_paths(
             "todo_write": ["operation"], "list_dir": [], "glob_files": ["pattern"],
             "grep_files": ["pattern"],
             "workspace_diff": [],
+            "workspace_undo": ["task_id"],
+            "code_nav": ["operation", "path"],
         }
         if asynchronous:
-            expected_required["subagent_control"] = ["operation", "job_id"]
-            expected_required["shell_control"] = ["operation", "job_id"]
+            expected_required["subagent_control"] = ["operation"]
+            expected_required["shell_control"] = ["operation"]
         assert {name: tool.get_tool_defined()["function"]["parameters"]["required"]
                 for name, tool in maps[0].items()} == expected_required
         replacements = maps[0]["search_replace"].get_tool_defined()["function"]["parameters"]["properties"]["replacements"]
@@ -550,9 +552,11 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     """安装: 工具/命令/技能/处理器与能力描述一致 (search/memory 已移交 base_take)"""
     plugin = _satrap_coding_plugin_session.list_plugins()[0]
     assert plugin.name == "satrap_coding"
-    assert len(plugin.tools) == 13
+    assert len(plugin.tools) == 16
     assert plugin.tools["apply_patch"] is True
     assert plugin.tools["workspace_diff"] is True
+    assert plugin.tools["workspace_undo"] is True
+    assert plugin.tools["code_nav"] is True
     assert set(plugin.commands) == {"goal", "plan"}
     assert set(plugin.skills) == {"goal", "plan"}
     assert set(plugin.handlers) == {"satrap_coding.inject"}
@@ -569,7 +573,11 @@ def test_plugin_install_full_capabilities(_satrap_coding_plugin_session: SimpleS
     result = _satrap_coding_plugin_session.tools_manager.execute_tool(
         "subagent", {"task": "只读检查", "role": "explore", "tools": ["read_file"]},
     )
-    assert result == "回复"
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert result["role"] == "explore"
+    assert result["summary"] == "回复"
+    assert result["agent_id"] and result["run_id"]
     assert desc.get("mcp", {}) == {}
 
     # list_capabilities 每项带 name / enabled / description
