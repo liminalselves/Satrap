@@ -718,3 +718,62 @@ def test_telemetry_records_cache_write_uncached_input_and_tracks_pending(tmp_pat
     assert usage["uncached_input_tokens"] == 55
     assert usage["token_reported_calls"]["cache_write_tokens"] == 2
     assert usage["token_reported_calls"]["uncached_input_tokens"] == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_telemetry_aggregation_does_not_exhaust_workers(tmp_path, monkeypatch):
+    """仪表盘等页面并发发起多路聚合查询时, 不会再因统计线程池槽位争抢触发 WorkerBusyError"""
+    import asyncio
+    import time
+    from urllib.parse import parse_qs, urlencode, urlsplit
+    from satrap.core.storage import StorageLayout
+    from satrap.core.telemetry import api
+    from satrap.core.telemetry.api import SourceUnavailable, telemetry_response
+    from satrap.core.telemetry.query import ActivityQuery, MetricQuery, local_activity, local_metrics
+    from satrap.core.telemetry.store import TelemetryStore
+    from satrap.core.type.telemetry import ActivityEvent, MessageMetric, MetricScope, ModelCall
+
+    monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
+    monkeypatch.setattr(api, "_CACHE", api.OrderedDict())
+    monkeypatch.setattr(api, "_CACHE_BYTES", 0)
+
+    layout = StorageLayout(tmp_path / "data")
+    stores = {name: TelemetryStore(layout.root / "telemetry" / f"{name}.sqlite", name) for name in ("control", "backend", "chat")}
+    base = int(time.time()) - 120
+    for name, store in stores.items():
+        store.begin_run(name, 1, base - 3600)
+        store.append(name, [])
+    scope = MetricScope(platform_id="chat", session_id="s1", model_config="fast")
+    stores["chat"].append("chat", [ModelCall("m1", scope, "fast", "api.example.com", base + 20, base + 21, 50, "succeeded", total_tokens=15)])
+    stores["backend"].append("backend", [MessageMetric("b1", MetricScope(platform_id="onebot"), base + 20, "outbound")])
+    stores["control"].append("control", [ActivityEvent("e1", base + 20, "config", "info", "已加载", scope)])
+
+    def fetch(service, path):
+        if service == "backend":
+            raise SourceUnavailable("offline", "test_offline")
+        time.sleep(0.02)
+        parsed = urlsplit(path)
+        params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+        if parsed.path == "/api/activity/local":
+            return local_activity(stores[service], ActivityQuery.parse(params))
+        return local_metrics(stores[service], MetricQuery.parse(params, params["view"]))
+
+    # 8 个不同参数的并发聚合请求同时进入 (含 overview / models / sessions / activity)
+    paths = [
+        "/api/stats/overview?" + urlencode({"from": str(base), "to": str(base + 120), "tz": "UTC", "bucket": "minute", "limit": str(idx)})
+        for idx in range(1, 5)
+    ] + [
+        "/api/stats/models?" + urlencode({"from": str(base), "to": str(base + 120), "tz": "UTC", "bucket": "minute", "limit": str(idx)})
+        for idx in range(5, 7)
+    ] + [
+        "/api/activity?" + urlencode({"from": str(base), "to": str(base + 120), "limit": str(idx)})
+        for idx in range(7, 9)
+    ]
+
+    results = await asyncio.gather(*(telemetry_response("GET", p, "control", layout, fetch=fetch) for p in paths))
+    for status, payload in results:
+        assert status == 200
+        chat_source = next(src for src in payload["sources"] if src["service"] == "chat")
+        backend_source = next(src for src in payload["sources"] if src["service"] == "backend")
+        assert chat_source["state"] == "available"
+        assert backend_source["state"] == "stale"
