@@ -21,8 +21,59 @@
     "footerCredit": "Satrap · 独立控制面与多智能体工作台"
   },
   "releases": {
+    "0.3.0": {
+      "badge": "EDITION COMMEMORATIVE",
+      "codename": "Prism Flow",
+      "title": "Satrap",
+      "date": "2026-12",
+      "tagline": "",
+      "quote": "Flow Flow Flow ~",
+      "sections": [
+        {
+          "title": "流程会话（Flow）",
+          "tone": "accent",
+          "items": [
+            "新增异步流程会话引擎（多工作流、三值触发与逻辑门、状态槽、私聊/定时任务及重启恢复）",
+            "新增可视化流程编辑器，支持 JSON 导入、节点级模型配置、激活链路追踪与运行诊断"
+          ]
+        },
+        {
+          "title": "编码智能体与多子代理",
+          "tone": "teal",
+          "items": [
+            "升级 satrap_coding，支持先读后改并发校验、多文件补丁回滚、按任务预览与撤销变更",
+            "接入 LSP 代码导航与目录级 AGENTS.md 项目指令",
+            "支持子代理角色模型、检查点与可恢复暂停、任务工作树及后台作业持久化"
+          ]
+        },
+        {
+          "title": "插件生态",
+          "tone": "green",
+          "items": [
+            "新增 chat_quota 多窗口额度限额插件与 flow_snapshot 内置插件",
+            "新增声明式插件前端扩展槽位、chat-dock 与右侧多面板工作区侧栏"
+          ]
+        },
+        {
+          "title": "性能与稳定性",
+          "tone": "orange",
+          "items": [
+            "全栈优化启动、配置/插件/目录缓存、前端按需分包与流式渲染，新增高级诊断步骤树视图",
+            "修复 SQLite 写锁冲突、统计工作池拥塞、工具参数校验及若干流程与路由边界问题"
+          ]
+        },
+        {
+          "title": "界面视觉",
+          "tone": "purple",
+          "items": [
+            "精简页面、修复若干视觉错误、优化状态指示与交互动效",
+            "新增纪念卡彩蛋"
+          ]
+        }
+      ]
+    },
     "0.2.0": {
-      "badge": "COMMEMORATIVE EDITION",
+      "badge": "EDITION COMMEMORATIVE",
       "codename": "Prism Glass",
       "title": "Satrap 管理面板",
       "date": "2026-12",

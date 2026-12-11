@@ -11,7 +11,7 @@ describe('versionEasterEggContent', () => {
     expect(versionEasterEggContent.ui.stageHint).toBeTruthy();
     expect(versionEasterEggContent.ui.confettiButtonLabel).toBeTruthy();
 
-    const resolved = resolveReleaseNote('0.2.0');
+    const resolved = resolveReleaseNote('0.3.0');
     expect(resolved.matched).toBe(true);
     expect(resolved.entry.sections.length).toBeGreaterThan(0);
     expect(resolved.entry.sections.every((section) => section.items.length > 0)).toBe(true);

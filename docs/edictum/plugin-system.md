@@ -27,7 +27,7 @@
 
 ```yaml
 compatibility:
-  satrap: ">=0.2,<0.3"
+  satrap: ">=0.3.0"
 applicability:
   session_types: [platform]
   platforms: "*"
