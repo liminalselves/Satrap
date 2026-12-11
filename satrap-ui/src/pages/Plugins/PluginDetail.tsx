@@ -366,7 +366,7 @@ export function PluginDetail() {
         <div aria-hidden className="pointer-events-none absolute -right-16 -top-24 h-64 w-64 rounded-full bg-[radial-gradient(circle,rgb(var(--tint)/0.3),transparent_65%)] blur-2xl" />
         <div className="relative flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between">
           <div className="flex min-w-0 items-start gap-4">
-            <PluginIcon plugin={plugin} size="lg" showHealth />
+            <PluginIcon plugin={plugin} size="lg" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="display text-[24px] font-semibold leading-tight text-fg">{displayName(plugin)}</h1>

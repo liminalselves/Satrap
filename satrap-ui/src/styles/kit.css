@@ -399,3 +399,156 @@ h1, h2, h3, .display {
 .select-option[data-active] { background: var(--glass-bg-hover); color: var(--text-1); }
 .select-option[aria-selected='true'] { color: var(--text-1); font-weight: 500; }
 .select-option[aria-disabled='true'] { cursor: not-allowed; opacity: 0.45; }
+
+/* ===== 液态玻璃复选框 / 单选框 (@layer components 避免被 Tailwind base 边框重置覆盖, :where 保留零特异性) ===== */
+@layer components {
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)) {
+    --cb-rgb: var(--rgb-accent);
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    vertical-align: middle;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border-radius: 30%;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.03));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition:
+      transform var(--dur-1) var(--ease-out),
+      border-color var(--dur-2) var(--ease-standard),
+      background var(--dur-2) var(--ease-standard),
+      box-shadow var(--dur-2) var(--ease-standard);
+  }
+
+  :where([data-theme='light'] input[type='checkbox']:not(.sr-only), [data-theme='light'] input[type='radio']:not(.sr-only)) {
+    border-color: rgba(15, 23, 42, 0.24);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.9), rgba(244, 248, 255, 0.64));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 1px 3px rgba(15, 23, 42, 0.08);
+  }
+
+  :where(input[type='radio']:not(.sr-only)) {
+    border-radius: 999px;
+  }
+
+  /* 所在卡片/分区带有 tint-* 染色时自动承接分区色彩, 未选中态同步柔和呼应边框色 */
+  :where(:is(.tint-accent, .tint-purple, .tint-teal, .tint-pink, .tint-orange, .tint-green, .tint-red) :is(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only))) {
+    --cb-rgb: var(--tint);
+    border-color: rgb(var(--cb-rgb) / 0.36);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgb(var(--cb-rgb) / 0.06));
+  }
+
+  :where([data-theme='light'] :is(.tint-accent, .tint-purple, .tint-teal, .tint-pink, .tint-orange, .tint-green, .tint-red) :is(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only))) {
+    border-color: rgb(var(--cb-rgb) / 0.42);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgb(var(--cb-rgb) / 0.08));
+  }
+
+  /* 显式非默认染色 (如 accent-green / accent-teal / accent-pink 等) 优先 */
+  :where(input[type='checkbox'][class*='accent-green'], input[type='checkbox'][class*='rgb-green'], input[type='radio'][class*='accent-green'], input[type='radio'][class*='rgb-green']) { --cb-rgb: var(--rgb-green); }
+  :where(input[type='checkbox'][class*='accent-teal'], input[type='checkbox'][class*='rgb-teal'], input[type='radio'][class*='accent-teal'], input[type='radio'][class*='rgb-teal']) { --cb-rgb: var(--rgb-teal); }
+  :where(input[type='checkbox'][class*='accent-pink'], input[type='checkbox'][class*='rgb-pink'], input[type='radio'][class*='accent-pink'], input[type='radio'][class*='rgb-pink']) { --cb-rgb: var(--rgb-pink); }
+  :where(input[type='checkbox'][class*='accent-purple'], input[type='checkbox'][class*='rgb-purple'], input[type='radio'][class*='accent-purple'], input[type='radio'][class*='rgb-purple']) { --cb-rgb: var(--rgb-purple); }
+  :where(input[type='checkbox'][class*='accent-orange'], input[type='checkbox'][class*='rgb-orange'], input[type='radio'][class*='accent-orange'], input[type='radio'][class*='rgb-orange']) { --cb-rgb: var(--rgb-orange); }
+  :where(input[type='checkbox'][class*='accent-red'], input[type='checkbox'][class*='rgb-red'], input[type='radio'][class*='accent-red'], input[type='radio'][class*='rgb-red']) { --cb-rgb: var(--rgb-red); }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):not(:disabled):hover {
+    border-color: rgb(var(--cb-rgb) / 0.68);
+    background: linear-gradient(180deg, rgb(var(--cb-rgb) / 0.16), rgb(var(--cb-rgb) / 0.08));
+    box-shadow: inset 0 1px 0 var(--glass-highlight), 0 0 0 3px rgb(var(--cb-rgb) / 0.14);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):not(:disabled):active {
+    transform: scale(0.92);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):focus-visible {
+    outline: none;
+    border-color: rgb(var(--cb-rgb) / 0.85);
+    box-shadow: 0 0 0 3.5px rgb(var(--cb-rgb) / 0.24);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):is(:checked, :indeterminate) {
+    border-color: rgb(var(--cb-rgb) / 0.92);
+    background: linear-gradient(180deg, rgb(var(--cb-rgb) / 0.94), rgb(var(--cb-rgb) / 0.78));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 3px 10px -2px rgb(var(--cb-rgb) / 0.55);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):is(:checked, :indeterminate):not(:disabled):hover {
+    border-color: rgb(var(--cb-rgb));
+    background: linear-gradient(180deg, rgb(var(--cb-rgb)), rgb(var(--cb-rgb) / 0.86));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 14px -2px rgb(var(--cb-rgb) / 0.68), 0 0 0 3px rgb(var(--cb-rgb) / 0.14);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only))::after {
+    content: '';
+    width: 100%;
+    height: 100%;
+    background: #fff;
+    opacity: 0;
+    transform: scale(0.45);
+    transition: opacity var(--dur-1) var(--ease-standard), transform var(--dur-2) var(--ease-spring);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only))::after {
+    -webkit-mask-position: center;
+    -webkit-mask-repeat: no-repeat;
+    -webkit-mask-size: 76% 76%;
+    mask-position: center;
+    mask-repeat: no-repeat;
+    mask-size: 76% 76%;
+  }
+
+  :where(input[type='checkbox']:not(.sr-only)):checked::after {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.3 6.6 11.3 12.6 4.7'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.3 6.6 11.3 12.6 4.7'/%3E%3C/svg%3E");
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only)):indeterminate::after {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M3.8 8h8.4'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M3.8 8h8.4'/%3E%3C/svg%3E");
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  :where(input[type='radio']:not(.sr-only))::after {
+    width: 44%;
+    height: 44%;
+    border-radius: 999px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+
+  :where(input[type='radio']:not(.sr-only)):checked::after {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  :where([data-motion='reduced'] input[type='checkbox']:not(.sr-only), [data-motion='reduced'] input[type='radio']:not(.sr-only)),
+  :where([data-motion='reduced'] input[type='checkbox']:not(.sr-only), [data-motion='reduced'] input[type='radio']:not(.sr-only))::after {
+    transition: none;
+  }
+  :where([data-motion='reduced'] input[type='checkbox']:not(.sr-only), [data-motion='reduced'] input[type='radio']:not(.sr-only)):not(:disabled):active {
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)),
+    :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only))::after {
+      transition: none;
+    }
+    :where(input[type='checkbox']:not(.sr-only), input[type='radio']:not(.sr-only)):not(:disabled):active {
+      transform: none;
+    }
+  }
+}

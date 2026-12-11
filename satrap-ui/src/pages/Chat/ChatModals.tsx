@@ -602,58 +602,83 @@ export function ChatSettingsModal({
               </div>
             )}
 
-            {category === 'plugins' && (
-              <div>
-                <label className="mb-2 block text-sm font-medium text-fg">插件</label>
-                {plugins.length === 0 ? (
-                  <p className="text-xs text-fg-3">暂无可用插件</p>
-                ) : (
-                  <div className="space-y-2">
-                    {plugins.map((p) => {
-                      const capCount = Object.values(p.capabilities).reduce((n, list) => n + list.length, 0);
-                      return (
-                        <div key={p.name} className="tile flex items-center justify-between gap-3 rounded-xl px-3 py-2.5">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <Puzzle className="h-4 w-4 flex-none text-accent" />
-                              <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
-                              <span className="flex-none text-xs text-fg-4">v{p.version}</span>
-                            </div>
-                            <p className="mt-1 line-clamp-2 text-xs text-fg-3">{p.description}</p>
-                            {p.availability?.allowed === false && (
-                              <p className="mt-1 text-xs text-orange">{p.availability.message}</p>
-                            )}
-                            <div className="mt-1.5 flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => onViewCapabilities(p.name)}
-                                className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
-                              >
-                                查看全部能力 ({capCount})
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onViewConfig(p.name)}
-                                className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
-                              >
-                                配置
-                              </button>
-                            </div>
-                          </div>
-                          <Toggle
-                            checked={p.enabled}
-                            disabled={p.availability?.allowed === false && !p.enabled}
-                            onChange={(v) => onTogglePlugin(p.name, v)}
-                            title={p.enabled ? '停用插件' : '启用插件'}
-                          />
-                        </div>
-                      );
-                    })}
+            {category === 'plugins' && (() => {
+              const availablePlugins = plugins.filter((p) => p.availability?.allowed !== false);
+              const unavailablePlugins = plugins.filter((p) => p.availability?.allowed === false);
+              const renderPluginItem = (p: (typeof plugins)[number], unavailable = false) => {
+                const capCount = Object.values(p.capabilities).reduce((n, list) => n + list.length, 0);
+                return (
+                  <div
+                    key={p.name}
+                    className={cn(
+                      'tile flex items-center justify-between gap-3 rounded-xl px-3 py-2.5',
+                      unavailable && 'opacity-75 transition-opacity hover:opacity-100',
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <Puzzle className="h-4 w-4 flex-none text-accent" />
+                        <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
+                        <span className="flex-none text-xs text-fg-4">v{p.version}</span>
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-xs text-fg-3">{p.description}</p>
+                      {p.availability?.allowed === false && (
+                        <p className="mt-1 text-xs text-orange">{p.availability.message}</p>
+                      )}
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onViewCapabilities(p.name)}
+                          className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                        >
+                          查看全部能力 ({capCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onViewConfig(p.name)}
+                          className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                        >
+                          配置
+                        </button>
+                      </div>
+                    </div>
+                    <Toggle
+                      checked={p.enabled}
+                      disabled={p.availability?.allowed === false && !p.enabled}
+                      onChange={(v) => onTogglePlugin(p.name, v)}
+                      title={p.enabled ? '停用插件' : '启用插件'}
+                    />
                   </div>
-                )}
-                <p className="mt-1.5 text-xs text-fg-3">启用后对新会话生效, 能力来自插件 meta.yaml 声明</p>
-              </div>
-            )}
+                );
+              };
+
+              return (
+                <div>
+                  <label className="mb-2 block text-sm font-medium text-fg">插件</label>
+                  {plugins.length === 0 ? (
+                    <p className="text-xs text-fg-3">暂无可用插件</p>
+                  ) : (
+                    <div className="space-y-3">
+                      {availablePlugins.length > 0 && (
+                        <div className="space-y-2">
+                          {availablePlugins.map((p) => renderPluginItem(p))}
+                        </div>
+                      )}
+                      {unavailablePlugins.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-2 pt-1 text-[11px] font-medium text-fg-4">
+                            <span>当前会话不可用 ({unavailablePlugins.length})</span>
+                            <span className="h-px flex-1 bg-line" />
+                          </div>
+                          {unavailablePlugins.map((p) => renderPluginItem(p, true))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <p className="mt-1.5 text-xs text-fg-3">启用后对新会话生效, 能力来自插件 meta.yaml 声明</p>
+                </div>
+              );
+            })()}
 
             {category === 'data' && (
               <>

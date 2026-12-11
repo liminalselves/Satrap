@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '@/components/ui/Modal';
 import { controlApi, type AsrTestResult } from '@/api/control';
-import { sourceStateLabels, statsApi, type ModelsResponse, type ModelMetrics, type SourceCoverage } from '@/api/contracts';
+import { statsApi, type ModelsResponse, type ModelMetrics } from '@/api/contracts';
 import { startVisiblePoll } from '@/utils/visiblePoll';
 import { cn } from '@/utils/cn';
 import type { Tint } from '@/components/kit';
@@ -72,20 +72,12 @@ const KIND_META: Record<ModelType, { icon: ReactNode; tint: Tint }> = {
   asr: { icon: <AudioLines className="h-3.5 w-3.5" />, tint: 'pink' },
 };
 
-const SERVICE_NAMES: Record<string, string> = { control: '控制服务', backend: '后端服务', chat: 'Chat 服务' };
-
 function finite(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function callsLabel(calls: number | null): string {
   return calls === null ? '—' : calls.toLocaleString();
-}
-
-function sourceTone(state: SourceCoverage['state']): 'green' | 'orange' | 'red' {
-  if (state === 'available') return 'green';
-  if (state === 'stale' || state === 'auth_required') return 'orange';
-  return 'red';
 }
 
 function tagsFor(type: ModelType, config: ModelConfig): string[] {
@@ -116,23 +108,6 @@ function tagsFor(type: ModelType, config: ModelConfig): string[] {
       return asr.language ? [`语言 ${asr.language}`] : [];
     }
   }
-}
-
-function UsageCoverage({ usage }: { usage: ModelsResponse | null }) {
-  if (!usage || usage.complete !== false) return null;
-  const sources = Array.isArray(usage.sources) ? usage.sources.filter((source) => source && (source.state !== 'available' || source.complete === false)) : [];
-  const warnings = Array.isArray(usage.warnings) ? usage.warnings : [];
-  return (
-    <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-3">
-      <Badge tone="orange" dot>近 7 日用量数据不完整</Badge>
-      {sources.map((source) => (
-        <Badge key={source.service} tone={sourceTone(source.state)}>
-          {SERVICE_NAMES[source.service] ?? source.service} · {sourceStateLabels[source.state] ?? source.state}
-        </Badge>
-      ))}
-      {warnings.length > 0 && <span title={warnings.join('\n')} className="cursor-help underline decoration-dotted underline-offset-2">查看提示</span>}
-    </div>
-  );
 }
 
 export function Models() {
@@ -358,8 +333,6 @@ export function Models() {
           </div>
         </div>
       </div>
-
-      <UsageCoverage usage={usage} />
 
       {list.length === 0 ? (
         <Card padding="none" className="animate-rise">
