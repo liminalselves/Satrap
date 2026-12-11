@@ -16,6 +16,11 @@ export function emptyConfigResponse(requestUrl) {
   }
   if (/^\/api\/chat\/conversations\/[^/]+\/settings$/.test(url.pathname)) return { temperature: null, request_temperature: 0.7 };
   if (url.pathname === '/api/chat/conversations/states') return { generating: [], waiting_user: [] };
+  if (url.pathname === '/api/chat/subagents') return { ok: true, agents: [], next_cursor: null, shell_jobs: [] };
+  if (url.pathname === '/api/chat/workspace/changes') {
+    return { ok: true, scope: url.searchParams.get('scope') === 'task' ? 'task' : 'workspace', changes: [], untracked: [], tasks: [] };
+  }
+  if (url.pathname === '/api/chat/worktrees') return { ok: true, supported: false, worktrees: [] };
   assert.ok(!url.pathname.startsWith('/api/chat/conversations'), `未声明 Chat 目录夹具: ${url.pathname}`);
   return { ok: true };
 }

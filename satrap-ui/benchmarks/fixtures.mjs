@@ -145,6 +145,12 @@ export function responseFor(request, fixture) {
     };
   }
   if (path === '/api/chat/runs') return { runs: [] };
+  if (path === '/api/chat/conversations/states') return { generating: [], waiting_user: [] };
+  if (path === '/api/chat/subagents') return { ok: true, agents: [], next_cursor: null, shell_jobs: [] };
+  if (path === '/api/chat/workspace/changes') {
+    return { ok: true, scope: url.searchParams.get('scope') === 'task' ? 'task' : 'workspace', changes: [], untracked: [], tasks: [] };
+  }
+  if (path === '/api/chat/worktrees') return { ok: true, supported: false, worktrees: [] };
   if (path === '/api/chat/approval') return { ok: true, available: false, mode: 'user', revision: 0, plan_mode: false };
   if (path === '/api/chat/command-history') return { ok: true, command_history_enabled: false };
   if (path === '/api/chat/default-agent-prompt' && method === 'GET') return { ok: true, default_agent_prompt_enabled: false };
