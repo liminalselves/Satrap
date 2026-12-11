@@ -23,6 +23,9 @@ interface Particle {
   shape: 'ribbon' | 'confetti' | 'dot';
 }
 
+const SOFT_MAX_PARTICLES = 1600;
+const HARD_MAX_PARTICLES = 2400;
+
 const PALETTE = [
   '#3b82f6', // 主题蓝
   '#8b5cf6', // 极光紫
@@ -183,9 +186,19 @@ export const ConfettiOverlay = forwardRef<ConfettiHandle>(function ConfettiOverl
       });
     }
 
-    // 控制上限防止连续狂点堆积过多粒子
-    if (particlesRef.current.length > 480) {
-      particlesRef.current.splice(0, particlesRef.current.length - 480);
+    // 提高粒子容量, 仅在超载时平滑加速最旧粒子淡出, 避免上一波彩条被瞬间吞掉
+    const overflow = particlesRef.current.length - SOFT_MAX_PARTICLES;
+    if (overflow > 0) {
+      for (let i = 0; i < overflow; i++) {
+        const p = particlesRef.current[i];
+        const fadeStart = p.maxLife * 0.82;
+        if (p.life < fadeStart) {
+          p.life = fadeStart;
+        }
+      }
+    }
+    if (particlesRef.current.length > HARD_MAX_PARTICLES) {
+      particlesRef.current.splice(0, particlesRef.current.length - HARD_MAX_PARTICLES);
     }
     ensureLoop.current();
   };
