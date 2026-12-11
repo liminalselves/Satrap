@@ -719,9 +719,9 @@ function GroupEditor({ group, snapshot, rebind, rebindChats, busy, dirty, error,
             </div>
             <button type="button" role="switch" aria-checked={group.protect !== false} aria-label="账号保护"
               onClick={() => onChange((current) => ({ ...current, protect: current.protect === false }))}
-              className={cn('relative inline-flex h-[22px] w-10 shrink-0 items-center rounded-full border px-[2px] transition-all duration-300',
-                group.protect !== false ? 'border-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))]' : 'border-[var(--glass-border-strong)] bg-glass-active')}>
-              <span className={cn('h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-300', group.protect !== false ? 'translate-x-[18px]' : 'translate-x-0 bg-fg-3')} />
+              className={cn('relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 ring-1 ring-inset transition-all duration-300',
+                group.protect !== false ? 'ring-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))]' : 'ring-[var(--glass-border-strong)] bg-glass-active')}>
+              <span className={cn('h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-300', group.protect !== false ? 'translate-x-5' : 'translate-x-0 bg-fg-3')} />
             </button>
           </div>
         </div>
@@ -928,9 +928,9 @@ function OverrideEditor({ entry, snapshot, rebindOverrides, busy, dirty, error, 
             </div>
             <button type="button" role="switch" aria-checked={entry.protect === true} aria-label="账号保护"
               onClick={() => onChange((current) => ({ ...current, protect: current.protect !== true }))}
-              className={cn('relative inline-flex h-[22px] w-10 shrink-0 items-center rounded-full border px-[2px] transition-all duration-300',
-                entry.protect === true ? 'border-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))]' : 'border-[var(--glass-border-strong)] bg-glass-active')}>
-              <span className={cn('h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-300', entry.protect === true ? 'translate-x-[18px]' : 'translate-x-0 bg-fg-3')} />
+              className={cn('relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 ring-1 ring-inset transition-all duration-300',
+                entry.protect === true ? 'ring-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))]' : 'ring-[var(--glass-border-strong)] bg-glass-active')}>
+              <span className={cn('h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-300', entry.protect === true ? 'translate-x-5' : 'translate-x-0 bg-fg-3')} />
             </button>
           </div>
         </div>

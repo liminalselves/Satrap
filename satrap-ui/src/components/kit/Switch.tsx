@@ -3,9 +3,9 @@ import { cn } from '@/utils/cn';
 export function Switch({ checked, onChange, label, disabled, size = 'md' }: {
   checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; size?: 'sm' | 'md';
 }) {
-  const w = size === 'sm' ? 'w-8 h-[18px]' : 'w-10 h-[22px]';
+  const w = size === 'sm' ? 'w-9 h-5' : 'w-11 h-6';
   const k = size === 'sm' ? 'h-3 w-3' : 'h-4 w-4';
-  const shift = size === 'sm' ? 'translate-x-[14px]' : 'translate-x-[18px]';
+  const shift = size === 'sm' ? 'translate-x-4' : 'translate-x-5';
   return (
     <button
       type="button"
@@ -15,11 +15,11 @@ export function Switch({ checked, onChange, label, disabled, size = 'md' }: {
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'group relative inline-flex flex-none items-center rounded-full border px-[2px] transition-all duration-300 disabled:opacity-40',
+        'group relative inline-flex flex-none items-center rounded-full p-1 ring-1 ring-inset transition-all duration-300 disabled:opacity-40',
         w,
         checked
-          ? 'border-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))] shadow-[0_0_16px_-2px_rgb(var(--rgb-accent)/0.7)]'
-          : 'border-[var(--glass-border-strong)] bg-glass-hover',
+          ? 'ring-[rgb(var(--rgb-accent))] bg-[rgb(var(--rgb-accent))] shadow-[0_0_16px_-2px_rgb(var(--rgb-accent)/0.7)]'
+          : 'ring-[var(--glass-border-strong)] bg-glass-hover',
       )}
     >
       <span

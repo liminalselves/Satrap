@@ -561,9 +561,21 @@ export function Groups() {
             <label key={value} className={`flex w-full cursor-pointer items-start gap-3 rounded-xl border p-3 text-left transition ${
               modeDraft === value ? 'border-[rgb(var(--rgb-pink)/0.4)] bg-[rgb(var(--rgb-pink)/0.1)]' : 'border-line bg-glass hover:bg-glass-hover'}`}>
               <input type="radio" name="group-mode" className="sr-only" checked={modeDraft === value} onChange={() => setModeDraft(value)} />
-              <span className={`mt-0.5 grid h-4 w-4 flex-none place-items-center rounded-full border ${modeDraft === value ? 'border-pink' : 'border-[var(--glass-border-strong)]'}`}>
-                {modeDraft === value && <span className="h-2 w-2 rounded-full bg-pink" />}
-              </span>
+              <svg
+                viewBox="0 0 18 18"
+                aria-hidden
+                className={`mt-0.5 h-4 w-4 flex-none transition-colors ${modeDraft === value ? 'text-pink' : 'text-[var(--glass-border-strong)]'}`}
+              >
+                <circle cx="9" cy="9" r="7.6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                <circle
+                  cx="9"
+                  cy="9"
+                  r="4"
+                  fill="currentColor"
+                  style={{ transformOrigin: '9px 9px' }}
+                  className={`transition-all duration-200 ${modeDraft === value ? 'scale-100 opacity-100' : 'scale-0 opacity-0'}`}
+                />
+              </svg>
               <span>
                 <span className="block text-[13px] font-medium text-fg">{label}</span>
                 <span className="mt-0.5 block text-[12px] text-fg-3">{description}</span>

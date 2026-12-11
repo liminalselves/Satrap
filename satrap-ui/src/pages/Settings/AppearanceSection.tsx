@@ -59,9 +59,21 @@ export function AppearanceSection({ i }: { i: number }) {
               </div>
               <div className="flex items-center justify-between px-2 pb-1 pt-2.5 text-sm font-medium text-fg">
                 {value === 'dark' ? '暗色' : '亮色'}
-                <span className={cn('grid h-[18px] w-[18px] place-items-center rounded-full border-2 transition', selected ? 'border-purple' : 'border-[var(--glass-border-strong)]')}>
-                  {selected && <span className="h-2 w-2 rounded-full bg-purple animate-pop" />}
-                </span>
+                <svg
+                  viewBox="0 0 18 18"
+                  aria-hidden
+                  className={cn('h-[18px] w-[18px] flex-none transition-colors', selected ? 'text-purple' : 'text-[var(--glass-border-strong)]')}
+                >
+                  <circle cx="9" cy="9" r="7.6" fill="none" stroke="currentColor" strokeWidth="1.8" />
+                  <circle
+                    cx="9"
+                    cy="9"
+                    r="3.8"
+                    fill="currentColor"
+                    style={{ transformOrigin: '9px 9px' }}
+                    className={cn('transition-all duration-200', selected ? 'scale-100 opacity-100' : 'scale-0 opacity-0')}
+                  />
+                </svg>
               </div>
             </button>
           );
