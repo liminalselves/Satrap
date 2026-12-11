@@ -76,9 +76,12 @@ export function RagManager({ context: rawContext }: { context: RagContext }) {
     void reload();
     return () => {
       listAbortRef.current?.abort();
-      operationAbortRef.current?.abort();
     };
   }, [reload, refreshKey]);
+
+  useEffect(() => () => {
+    operationAbortRef.current?.abort();
+  }, [platformId, sessionId, via]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -351,7 +354,7 @@ export function RagManager({ context: rawContext }: { context: RagContext }) {
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" icon={<Upload className="h-3.5 w-3.5" />} disabled={Boolean(busy)} onClick={() => setImportTarget(selected)}>导入文档</Button>
             <Button size="sm" variant="ghost" icon={<Settings2 className="h-3.5 w-3.5" />} disabled={Boolean(busy)} onClick={() => setConfigTarget(selected)}>配置</Button>
-            <Button size="sm" variant="ghost" icon={<RotateCw className="h-3.5 w-3.5" />} disabled={Boolean(busy) || selected.documentCount === 0 || selected.status === 'indexing'} onClick={() => void rebuild(selected)}>重建</Button>
+            <Button size="sm" variant="ghost" icon={<RotateCw className="h-3.5 w-3.5" />} disabled={Boolean(busy) || selected.status === 'indexing'} onClick={() => void rebuild(selected)}>重建</Button>
           </div>
         </div>
 

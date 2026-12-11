@@ -2,7 +2,7 @@
 from typing import Dict, Any, cast
 from satrap.core.log import logger
 from satrap.core.plugin_interop.capabilities import bind_tool_plugin
-from .utils import _tool_execution_error
+from .utils import _tool_execution_error, tool_outcome
 from .async_tool import AsyncTool
 from .manager_base import _ToolsRegistry
 
@@ -111,7 +111,9 @@ class AsyncToolsManager(_ToolsRegistry[AsyncTool]):
         try:  # 异步调用工具
             with bind_tool_plugin(tool):
                 result = await tool(**arguments)
-            logger.debug(f"[执行异步工具] 工具 {tool_name} 执行成功")
+            outcome = tool_outcome(result)
+            status = "返回失败结果" if isinstance(outcome, dict) and outcome.get("ok") is False else "执行成功"
+            logger.debug(f"[执行异步工具] 工具 {tool_name} {status}")
             return result
         except Exception as e:
             return _tool_execution_error(tool_name, e, arguments, async_=True)
@@ -150,7 +152,7 @@ class AsyncToolsManager(_ToolsRegistry[AsyncTool]):
         owner = self.tools.get(tool_name)
         details: Dict[str, object] = {"name": tool_name, "plugin": owner.owner_plugin if owner else None}
         with debug_span("tool", span_id=call_id, metadata=details, bodies={"arguments": arguments}) as span:
-            tool_result = await self.execute_tool(tool_name, arguments)
+            tool_result = tool_outcome(await self.execute_tool(tool_name, arguments))
             details.update(tool_diagnostic(tool_result, tool_name, missing_tool=owner is None))
             record_debug("tool_result", "end", span_id=span, status="returned", metadata=details, bodies={"result": tool_result})
         success = not (

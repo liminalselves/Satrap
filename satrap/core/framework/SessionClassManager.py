@@ -28,6 +28,7 @@ from satrap.core.framework.Base import AsyncSession, Session
 from satrap.core.log import logger
 
 from satrap.core.config_paths import get_config_path
+from satrap.core.utils.file_snapshot import FileFingerprint, file_fingerprint
 
 
 class SessionClassConfigUnavailable(RuntimeError):
@@ -72,6 +73,7 @@ class SessionClassConfigManager:
         self._configs: Dict[str, Dict[str, Any]] = {}
         self._class_cache: Dict[str, Type[Session] | Type[AsyncSession]] = {}
         self._has_valid_snapshot = False
+        self._source_signature: FileFingerprint | None = None
 
         if auto_create:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,6 +287,7 @@ class SessionClassConfigManager:
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         with self.storage_path.open("w", encoding="utf-8") as f:
             json.dump(self._to_payload_locked(include_metadata=True), f, ensure_ascii=False, indent=2)
+        self._source_signature = file_fingerprint(self.storage_path, missing_ok=True)
 
     # ---------- 持久化 ----------
     def reload(self):
@@ -296,6 +299,7 @@ class SessionClassConfigManager:
                 self._has_valid_snapshot = True
                 self._save_locked()
                 return
+            signature = file_fingerprint(self.storage_path, missing_ok=True)
             try:
                 with self.storage_path.open("r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -328,6 +332,14 @@ class SessionClassConfigManager:
             self._configs = parsed
             self._class_cache.clear()
             self._has_valid_snapshot = True
+            self._source_signature = signature
+
+    def refresh_if_changed(self) -> None:
+        """仅当底层配置文件指纹变化时重载, 供长生命周期缓存实例按需同步外部修改"""
+        with self._lock:
+            signature = file_fingerprint(self.storage_path, missing_ok=True)
+            if signature != self._source_signature:
+                self.reload()
 
     def config_updated_at(self, name: str) -> float | None:
         """

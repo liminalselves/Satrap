@@ -155,9 +155,10 @@ export function AccessPasswordPanel({ i, active }: { i: number; active: boolean 
         </Banner>
       </section>
 
-      <ConfirmDialog open={clearOpen} onClose={() => setClearOpen(false)} danger confirmLabel="清除密码" loading={busy}
+      <ConfirmDialog open={clearOpen} onClose={() => { if (!busy) setClearOpen(false); }} danger confirmLabel="清除密码" loading={busy}
         title="清除访问密码?" description="清除后, 任何能访问管理面板地址的人都可以免密进入。"
         onConfirm={() => void submit('clear')}>
+        {error && <Banner tone="error" className="mb-3">{error}</Banner>}
         <p className="text-sm text-fg-2">当前密码验证通过后, 配置文件中的哈希字段会被删除。API 与 api-token 访问不受影响。</p>
       </ConfirmDialog>
     </SectionCard>

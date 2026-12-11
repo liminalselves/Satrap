@@ -10,6 +10,7 @@ import { PluginConfigFields } from '@/components/common/PluginConfigFields';
 import { PluginCapabilities, PluginInteractions } from '@/components/common/PluginCapabilities';
 import { globalPluginRead } from '@/api/pluginReads';
 import { usePluginConfigOptions } from '@/hooks/usePluginConfigOptions';
+import { confirmDiscard } from '@/hooks/useDirtyGuard';
 import { errorText } from '@/utils/errorText';
 import { cn } from '@/utils/cn';
 import type {
@@ -36,6 +37,8 @@ export interface PluginManagerProps {
   saving: boolean;
   progress?: string;
   statusContent?: React.ReactNode;
+  /** 新建配置时的草稿模式: 确定后只写回抽屉, 随配置一起创建 */
+  draft?: boolean;
   onClose: () => void;
   onSave: (plugins: EdictumSessionConfig['plugins']) => void | Promise<void>;
 }
@@ -65,6 +68,15 @@ function capabilityCountOf(plugin: EdictumAvailablePlugin): number {
   return Object.values(plugin.capabilities).reduce((count, items) => count + Object.keys(items).length, 0);
 }
 
+function serializePluginStates(map: Record<string, ManagedPluginState>): string {
+  return JSON.stringify(
+    Object.entries(map)
+      .filter(([, state]) => state.present)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, state]) => [name, state.enabled, state.config, state.capabilities]),
+  );
+}
+
 export function PluginManager({
   open,
   configName,
@@ -73,11 +85,13 @@ export function PluginManager({
   saving,
   progress,
   statusContent,
+  draft = false,
   onClose,
   onSave,
 }: PluginManagerProps) {
   const [states, setStates] = useState<Record<string, ManagedPluginState>>({});
   const draftConfigName = useRef<string | null>(null);
+  const baselineRef = useRef('[]');
   const [selected, setSelected] = useState('');
   const [globalConfigs, setGlobalConfigs] = useState<Record<string, GlobalPluginConfig>>({});
   const [globalErrors, setGlobalErrors] = useState<Record<string, string>>({});
@@ -88,9 +102,18 @@ export function PluginManager({
       return;
     }
     if (!configName || configuredPlugins === undefined || draftConfigName.current === configName) return;
-    setStates(normalizeConfiguredPlugins(configuredPlugins));
+    const normalized = normalizeConfiguredPlugins(configuredPlugins);
+    setStates(normalized);
+    baselineRef.current = serializePluginStates(normalized);
     draftConfigName.current = configName; // 同一次编辑期间的后台刷新不能覆盖草稿
   }, [configName, configuredPlugins, open]);
+
+  const dirty = open && serializePluginStates(states) !== baselineRef.current;
+  const guardedClose = () => {
+    if (saving) return;
+    if (dirty && !confirmDiscard()) return;
+    onClose();
+  };
 
   const pluginMap = useMemo(
     () => Object.fromEntries(availablePlugins.map((plugin) => [plugin.name, plugin])),
@@ -245,22 +268,25 @@ export function PluginManager({
   return (
     <Modal
       open={open}
-      onClose={() => { if (!saving) onClose(); }}
-      title={configName ? `管理 Edictum 插件: ${configName}` : '管理 Edictum 插件'}
-      description="插件配置属于当前命名会话; 保存后运行时会同步能力变化到活跃会话."
+      onClose={guardedClose}
+      title={draft ? `选择插件: ${configName}` : configName ? `管理 Edictum 插件: ${configName}` : '管理 Edictum 插件'}
+      description={draft
+        ? '这里启用的插件和参数随新配置一起创建; 流程类型里的 WF 只能选用这里启用的插件.'
+        : '插件配置属于当前命名会话; 保存后运行时会同步能力变化到活跃会话.'}
       icon={<Puzzle className="h-[18px] w-[18px]" />}
       size="xl"
       className="tint-teal"
       footer={<>
         <span role={saving ? 'status' : undefined} className="mr-auto text-xs text-fg-3">{saving && (progress || '正在同步插件配置…')}</span>
-        <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
+        <Button variant="ghost" onClick={guardedClose} disabled={saving}>取消</Button>
         <Button variant="tinted" tint="teal" loading={saving} onClick={() => void submit()}>
-          {saving ? '保存中…' : '保存插件配置'}
+          {saving ? '保存中…' : draft ? '确定' : '保存插件配置'}
         </Button>
       </>}
     >
       <div className="flex min-h-[440px] flex-col gap-3 sm:flex-row sm:gap-4">
-        <nav aria-label="插件列表" className="scroll flex max-h-44 w-full shrink-0 flex-col gap-0.5 overflow-y-auto rounded-xl border border-line bg-glass p-1.5 sm:max-h-none sm:w-48 sm:border-0 sm:bg-transparent sm:p-0">
+        <div className="w-full shrink-0 overflow-hidden rounded-xl border border-line bg-glass sm:w-48 sm:rounded-none sm:border-0 sm:bg-transparent">
+          <nav aria-label="插件列表" className="scroll fade-edges fade-edges-sm flex max-h-44 flex-col gap-0.5 overflow-y-auto p-1.5 sm:max-h-none sm:p-0">
           {presentNames.length > 0 && (
             <>
               <p className="px-2.5 pb-0.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-4">已配置</p>
@@ -282,9 +308,10 @@ export function PluginManager({
           {presentNames.length === 0 && addableNames.length === 0 && unknownPluginNames.length === 0 && (
             <p className="px-2.5 py-3 text-xs text-fg-3">没有扫描到可用插件</p>
           )}
-        </nav>
+          </nav>
+        </div>
 
-        <div className="scroll min-h-0 min-w-0 flex-1 overflow-y-auto border-t border-line pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
+        <div className="scroll fade-edges min-h-0 min-w-0 flex-1 overflow-y-auto border-t border-line pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
           {!selected && <p className="text-sm text-fg-3">从左侧选择一个插件</p>}
 
           {selectedUnknown && (

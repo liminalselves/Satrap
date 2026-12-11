@@ -143,11 +143,12 @@ describe("utils/adminMigration", () => {
 
 describe("utils/wakeOverrides", () => {
   const modeField = OVERRIDE_FIELDS.find((field) => field.key === 'wake_mode');
+  const talkValueField = OVERRIDE_FIELDS.find((field) => field.key === 'wake_talk_value');
   const thresholdField = OVERRIDE_FIELDS.find((field) => field.key === 'wake_message_threshold');
   const wordsField = OVERRIDE_FIELDS.find((field) => field.key === 'wake_words');
   const quoteField = OVERRIDE_FIELDS.find((field) => field.key === 'reply_with_quote');
 
-  if (!modeField || !thresholdField || !wordsField || !quoteField) {
+  if (!modeField || !talkValueField || !thresholdField || !wordsField || !quoteField) {
     throw new Error('OVERRIDE_FIELDS 缺少测试所需字段定义');
   }
 
@@ -203,6 +204,20 @@ describe("utils/wakeOverrides", () => {
     it('取值态未给值或 NaN 时回退到字段默认值', () => {
       expect(applyField({}, thresholdField, 'value')).toEqual({ wake_message_threshold: 1 });
       expect(applyField({}, thresholdField, 'value', Number.NaN)).toEqual({ wake_message_threshold: 1 });
+    });
+
+    it('min 与 offValue 相等或从关闭态切回取值态时, 返回有效显式值而不弹回关闭态', () => {
+      const fromInherit = applyField({}, talkValueField, 'value');
+      expect(fromInherit.wake_talk_value).toBeGreaterThan(0);
+      expect(fieldState(fromInherit, talkValueField)).toBe('value');
+
+      const fromOff = applyField({ wake_talk_value: 0 }, talkValueField, 'value');
+      expect(fromOff.wake_talk_value).toBeGreaterThan(0);
+      expect(fieldState(fromOff, talkValueField)).toBe('value');
+
+      const modeFromOff = applyField({ wake_mode: 'explicit' }, modeField, 'value');
+      expect(modeFromOff.wake_mode).toBe('frequency');
+      expect(fieldState(modeFromOff, modeField)).toBe('value');
     });
   });
 
@@ -581,6 +596,11 @@ describe("components/common/PluginConfigFields", () => {
       expect(pluginOptionNeeds({ note: schema.note })).toEqual({ models: false, knowledge: false });
       expect(pluginOptionNeeds(schema)).toEqual({ models: true, knowledge: false });
       expect(pluginOptionNeeds({ kb: { type: 'knowledge_bases', default: [], description: '' } })).toEqual({ models: false, knowledge: true });
+    });
+    it('数字字段使用受控数字输入框并正确回填 0 值', () => {
+      const numSchema = { threshold: { type: 'number', default: 0.5, minimum: 0, maximum: 1, description: '' } };
+      const markup = renderToStaticMarkup(<PluginConfigFields schema={numSchema} values={{ threshold: 0 }} onChange={() => undefined} />);
+      expect(markup).toMatch(/<input[^>]*type="number"[^>]*value="0"/);
     });
   });
 });

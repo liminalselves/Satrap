@@ -6,7 +6,7 @@ import {
   Activity, AlertCircle, ArrowUpRight, Bot, Check, Copy, Cpu, Globe, MessageSquare, Server, Terminal, Zap,
 } from 'lucide-react';
 import {
-  Badge, Button, Card, CardHeader, CountUp, PageHeader, Sparkline, StatusDot, type Tone, type Tint,
+  Badge, Button, Card, CardHeader, CountUp, PageHeader, Sparkline, StatusDot, type Tint,
 } from '@/components/kit';
 import { BackendControls } from '@/components/common/BackendControls';
 import { AdapterStatus } from '@/components/common/AdapterStatus';
@@ -14,9 +14,9 @@ import { useBackendStore } from '@/stores/useBackendStore';
 import { useApiSessionStore } from '@/stores/useApiSessionStore';
 import { useServiceHealthStore } from '@/stores/useServiceHealthStore';
 import {
-  activityApi, approvalsApi, sourceStateLabels, statsApi,
-  type ActivityEvent, type ActivityRef, type AggregateMeta, type ModelMetrics, type Overview,
-  type Service, type SourceCoverage,
+  activityApi, approvalsApi, statsApi,
+  type ActivityEvent, type ActivityRef, type ModelMetrics, type Overview,
+  type Service,
 } from '@/api/contracts';
 import { controlClient } from '@/api/control';
 import type { AdapterInfo, PlatformConfigApplication } from '@/api/types';
@@ -24,6 +24,7 @@ import { startVisiblePoll } from '@/utils/visiblePoll';
 import { getApiBaseUrl, getChatApiUrl, getControlApiUrl } from '@/utils/constants';
 import { copyTextToClipboard } from '@/utils/clipboard';
 import { cn } from '@/utils/cn';
+import { resolveServiceHealthRow } from './serviceHealthStatus';
 
 interface AdapterUsage { messages: number | null; series: number[] }
 
@@ -92,12 +93,6 @@ function toneForActivity(tone: ActivityEvent['tone']): Tint | 'red' {
   return tone === 'error' ? 'red' : tone === 'warning' ? 'orange' : 'accent';
 }
 
-function sourceTone(state: SourceCoverage['state']): Tone {
-  if (state === 'available') return 'green';
-  if (state === 'stale' || state === 'auth_required') return 'orange';
-  return 'red';
-}
-
 function activityPath(ref: ActivityRef | null): string | null {
   if (!ref) return null;
   switch (ref.kind) {
@@ -128,25 +123,9 @@ function useUptime(startedAt: number | null): string | null {
   return `${hh}:${mm}:${ss}`;
 }
 
-function CoverageChips({ meta, label }: { meta: AggregateMeta | null; label: string }) {
-  if (!meta || meta.complete !== false) return null;
-  const sources = Array.isArray(meta.sources)
-    ? meta.sources.filter((source) => source && (source.state !== 'available' || source.complete === false))
-    : [];
-  const warnings = Array.isArray(meta.warnings) ? meta.warnings : [];
-  return (
-    <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-3">
-      <Badge tone="orange" dot>{label}数据不完整</Badge>
-      {sources.map((source) => (
-        <Badge key={source.service} tone={sourceTone(source.state)}>
-          {SERVICE_LABELS[source.service] ?? source.service} · {sourceStateLabels[source.state] ?? source.state}
-        </Badge>
-      ))}
-      {warnings.length > 0 && (
-        <span title={warnings.join('\n')} className="cursor-help underline decoration-dotted underline-offset-2">查看提示</span>
-      )}
-    </div>
-  );
+function UptimeText({ startedAt }: { startedAt: number }) {
+  const uptime = useUptime(startedAt);
+  return <span className="num font-mono text-fg-2">{uptime}</span>;
 }
 
 function BackendHero({ adapterCount }: { adapterCount: number }) {
@@ -161,7 +140,6 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
   const startedAt = startedSeconds !== null ? startedSeconds * 1000
     : uptimeSeconds !== null && sample.checked_at !== null ? sample.checked_at - uptimeSeconds * 1000
       : null;
-  const uptime = useUptime(isRunning ? startedAt : null);
   const busy = operation !== null;
   const unknown = !controlStatus && !isRunning;
   const tone: Tint | 'red' = isRunning ? 'green' : unknown || runState === 'unknown' ? 'orange' : busy ? 'accent' : 'red';
@@ -169,8 +147,8 @@ function BackendHero({ adapterCount }: { adapterCount: number }) {
     : busy ? { start: '正在启动…', stop: '正在停止…', restart: '正在重启…' }[operation]
       : isRunning ? '后端运行中' : '后端已停止';
   const hint = isRunning
-    ? uptime
-      ? <>已持续运行 <span className="num font-mono text-fg-2">{uptime}</span>{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
+    ? startedAt !== null
+      ? <>已持续运行 <UptimeText startedAt={startedAt} />{pid !== null ? ` · PID ${pid}` : ''}{info?.python ? ` · Python ${info.python}` : ''}</>
       : `${adapterCount} 个适配器在线 · 状态${statusConnected ? '实时推送' : '轮询更新'}`
     : unknown ? '控制服务没有响应, 请在顶栏状态中逐项重试'
       : busy ? '正在等待后端状态确认…'
@@ -247,6 +225,10 @@ function QuickStart() {
 function ServicesCard() {
   const sessions = useApiSessionStore((state) => state.sessions);
   const samples = useServiceHealthStore((state) => state.services);
+  const backend = useBackendStore(useShallow((state) => ({
+    runState: state.runState,
+    operation: state.operation,
+  })));
   const services: { id: Service; name: string; url: string }[] = [
     { id: 'backend', name: '后端服务', url: getApiBaseUrl() },
     { id: 'control', name: '控制服务', url: getControlApiUrl() },
@@ -259,17 +241,24 @@ function ServicesCard() {
         {services.map((service) => {
           const session = sessions[service.url.replace(/\/$/, '')];
           const sample = samples[service.id];
-          const online = session?.state === 'ready';
-          const locked = session?.state === 'password_required';
-          const connecting = !session || session.state === 'checking';
-          const tone: Tone = online ? 'green' : locked || connecting ? 'orange' : 'red';
-          const label = online ? '已连接' : locked ? '需要密码' : connecting ? '连接中' : '连接失败';
+          const status = resolveServiceHealthRow(service.id, session, sample, backend);
           return (
             <li key={service.id} className="flex items-center gap-3">
-              <StatusDot tone={tone} live={connecting} />
+              <StatusDot
+                tone={status.tone}
+                live={status.live}
+                className={status.mutedDot ? '!bg-fg-4 !shadow-none' : undefined}
+              />
               <span className="min-w-0 flex-1 text-sm text-fg-2">{service.name}</span>
-              {online && finite(sample.rtt_ms) !== null && <span className="num font-mono text-xs text-fg-3">{sample.rtt_ms}ms</span>}
-              <span className={cn('text-xs font-medium text-tint', `tint-${tone}`)}>{label}</span>
+              {status.showRtt && finite(sample?.rtt_ms) !== null && (
+                <span className="num font-mono text-xs text-fg-3">{sample.rtt_ms}ms</span>
+              )}
+              <span
+                title={status.detail}
+                className={cn('text-xs font-medium', status.tone === 'neutral' ? 'text-fg-3' : cn('text-tint', `tint-${status.tone}`))}
+              >
+                {status.label}
+              </span>
             </li>
           );
         })}
@@ -406,7 +395,6 @@ export function Dashboard() {
   const [minuteOverview, setMinuteOverview] = useCachedState<Overview | null>('dashboard:minute', null);
   const [models, setModels] = useCachedState<ModelMetrics[] | null>('dashboard:models', null);
   const [activities, setActivities] = useCachedState<ActivityEvent[] | null>('dashboard:activities', null);
-  const [activityMeta, setActivityMeta] = useCachedState<AggregateMeta | null>('dashboard:activity-meta', null);
   const [pendingApprovals, setPendingApprovals] = useCachedState<number | null>('dashboard:pending', null);
   const [counts, setCounts] = useCachedState<{ model: number | null; session: number | null }>('dashboard:counts', { model: null, session: null });
   const [configError, setConfigError] = useState(false);
@@ -414,33 +402,35 @@ export function Dashboard() {
   useEffect(() => {
     const poll = startVisiblePoll(async (signal) => {
       const now = Math.floor(Date.now() / 1000);
-      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels] = await Promise.all([
+      const [nextOverview, nextMinute, nextActivity, nextSummary, nextModels, configOverviewResult] = await Promise.all([
         statsApi.overview({}, signal).catch(() => null),
         statsApi.overview({ from: now - 14 * 60, to: now, bucket: 'minute' }, signal).catch(() => null),
         activityApi.list({ limit: 12 }, signal).catch(() => null),
         approvalsApi.summary({}, signal).catch(() => null),
         statsApi.models({ limit: 100 }, signal).catch(() => null),
+        controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal })
+          .then((res) => ({ ok: true as const, data: res.data }), () => ({ ok: false as const })),
       ]);
-      let nextCounts: { model: number | null; session: number | null } | null = null;
-      try {
-        const { data } = await controlClient.get<{ model_counts?: Record<string, number>; session_count?: number }>('/config/overview', { signal });
-        nextCounts = { model: countModelConfigs(data?.model_counts), session: finite(data?.session_count) };
-      } catch {
-        if (!signal.aborted) setConfigError(true);
-      }
       if (signal.aborted) return;
       if (nextOverview) setOverview(nextOverview);
       if (nextMinute) setMinuteOverview(nextMinute);
       if (nextActivity) {
         setActivities(Array.isArray(nextActivity.items) ? nextActivity.items : []);
-        setActivityMeta(nextActivity);
       }
       if (nextSummary) setPendingApprovals(finite(nextSummary.pending_count));
       if (nextModels) setModels(Array.isArray(nextModels.models) ? nextModels.models : []);
-      if (nextCounts) { setCounts(nextCounts); setConfigError(false); }
+      if (configOverviewResult.ok) {
+        setCounts({
+          model: countModelConfigs(configOverviewResult.data?.model_counts),
+          session: finite(configOverviewResult.data?.session_count),
+        });
+        setConfigError(false);
+      } else {
+        setConfigError(true);
+      }
     }, { interval: 30000 });
     return () => poll.stop();
-  }, [setOverview, setMinuteOverview, setActivities, setActivityMeta, setPendingApprovals, setModels, setCounts]);
+  }, [setOverview, setMinuteOverview, setActivities, setPendingApprovals, setModels, setCounts]);
 
   const adapters = useMemo<[string, AdapterInfo][]>(
     () => (isRunning && health?.adapters ? Object.entries(health.adapters) : []),
@@ -485,8 +475,6 @@ export function Dashboard() {
           value={totalTokens === null ? null : Math.round(totalTokens / 1000)} delta={tokenDelta} trend={tokenTrend} to="/usage" />
       </div>
 
-      <CoverageChips meta={overview} label="今日统计" />
-
       {!unknown && (
         <div className="stagger grid gap-4 lg:grid-cols-3">
           {adapters.length > 0 && (
@@ -495,8 +483,6 @@ export function Dashboard() {
           <ActivityCard items={activities ?? []} pending={pendingApprovals} className={adapters.length === 0 ? 'lg:col-span-3' : undefined} />
         </div>
       )}
-
-      {!unknown && <CoverageChips meta={activityMeta} label="动态" />}
 
       {unknown && (
         <p className="flex items-center gap-2 text-xs text-fg-3">

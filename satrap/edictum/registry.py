@@ -11,6 +11,7 @@ import threading
 from typing import Any, Awaitable, Callable, cast
 
 from satrap.core.framework.Base import AsyncSession, Session
+from satrap.core.type.plugin.spec import PluginSpec
 
 
 EDICTUM_PROVIDER = "edictum"
@@ -32,6 +33,21 @@ EdictumPluginUninstaller = Callable[
 """Edictum 类型的插件卸载适配器"""
 
 from satrap.edictum.simple_session import AsyncSimpleSession, SimpleSession
+
+
+def _flow_factory(*, plugin_specs: list[PluginSpec] | None = None, **kwargs: Any) -> AsyncSession:
+    """
+    延迟导入并创建流程会话
+
+    参数:
+    - plugin_specs: 插件页保存的会话级规格, None 表示没有配置目录插件
+    - kwargs: 其余流程会话构造参数
+
+    返回:
+    - 尚待异步初始化的流程会话
+    """
+    from satrap.edictum.flow.session import AsyncFlowSession
+    return AsyncFlowSession(plugin_specs=plugin_specs, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -222,7 +238,7 @@ def create_default_edictum_type_registry() -> EdictumTypeRegistry:
             "default_agent_prompt_enabled": {"type": "boolean", "default": False},
             "thinking": {"type": "string", "enum": ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
             "command_history_enabled": {"type": "boolean"},
-            "max_iterations": {"type": "integer", "minimum": 1},
+            "max_iterations": {"type": "integer", "minimum": 0},
             "model_params": {
                 "type": "object", "additionalProperties": False,
                 "properties": {
@@ -258,6 +274,24 @@ def create_default_edictum_type_registry() -> EdictumTypeRegistry:
             config_schema=schema,
             plugin_installer=install_plugin,
             plugin_uninstaller=uninstall_plugin,
+        )
+    )
+    registry.register(
+        EdictumTypeDefinition(
+            name="flow",
+            factory=_flow_factory,
+            is_async=True,
+            description="流程会话: 多个 workflow 由节点图编排 (issue #4)",
+            config_schema={
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "flow": {"type": "object"},
+                },
+            },
+            supports_plugins=True,
+            supports_mcp=False,
+            supports_stream=False,
         )
     )
     return registry

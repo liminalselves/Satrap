@@ -13,20 +13,22 @@
 - DisplayRecorder 内部 RLock + 独立连接, 多会话并发安全
 """
 from __future__ import annotations
-from satrap.core.plugin_interop.environment import EnvironmentSnapshot, bind_environment
+from satrap.core.plugin_interop.environment import EnvironmentSnapshot, acquire_worktree_lease, bind_default_workspace, bind_environment, bind_task_worktree, environment_snapshot
 from satrap.core.file_access.artifacts import FileArtifact, artifact_lease, artifact_from_metadata, bind_file_receiver, copy_artifact
 from satrap.core.storage.file_lock import FileLease
 from typing import BinaryIO
 import mimetypes, base64
 
-from satrap.edictum.plugin_compatibility import PluginEnvironment
+from satrap.core.type.plugin.compatibility import PluginEnvironment
 
+from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
+from contextlib import ExitStack, asynccontextmanager
 import asyncio
 import hashlib
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Coroutine, TypeVar, cast, Iterable
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, TypeVar, cast, Iterable
 import copy
 import traceback
 import os
@@ -43,20 +45,25 @@ from satrap.core.memory.service import MemoryService
 from satrap.core.utils.async_worker import RAG_WORKERS
 from satrap.core.utils.performance import PhaseTimings
 from satrap.core.utils.application_progress import progress_instance, progress_locks, progress_phase, progress_result, progress_source_check
-from satrap.edictum.plugin_settings import (
+from satrap.edictum.plugin.settings import (
     resolve_runtime_specs,
     validate_plugin_settings,
     PluginSettingsService,
     validate_model_values,
     model_options,
 )
-from satrap.edictum.plugin_runtime import PluginRuntimeState, reconcile_plugin_states_async
-from satrap.edictum.plugin_apply import PluginApplySnapshot, plugin_source_version
-from satrap.edictum.plugin_config import PluginConfigManager, parse_config_schema, schema_to_payload, validate_config_values
-from satrap.core.approval.contracts import ApprovalRequest, ApprovalResult
+from satrap.edictum.plugin.runtime import PluginRuntimeState, reconcile_plugin_states_async
+from satrap.edictum.plugin.apply import PluginApplySnapshot, plugin_source_version
+from satrap.edictum.plugin.catalog import PluginCatalog
+from satrap.edictum.plugin.config import PluginConfigManager, parse_config_schema, validate_config_values
+from satrap.edictum.plugin.frontend import PluginFrontendRuntime
+from satrap.core.plugin_interop.capabilities import StandalonePluginHost
+from satrap.core.type.plugin.config import schema_to_payload
+from satrap.core.type.plugin.frontend import FRONTEND_SLOTS, FrontendViewContext
+from satrap.core.type.approval import ApprovalRequest, ApprovalResult
 from satrap.core.APICall.LLMCall import AsyncLLM, build_llm_from_config
 from satrap.core.APICall.LLMCall.errors import model_error_info
-from satrap.edictum.plugin_spec import plugin_specs_fingerprint
+from satrap.edictum.plugin.spec import plugin_specs_fingerprint
 from satrap.core.utils.paths import get_data_dir, get_project_root
 from satrap.display.recorder import (
     DisplayRecorder,
@@ -70,6 +77,7 @@ from satrap.display.recorder import (
 )
 from satrap.display.plugins import ChatPluginRegistry
 from satrap.display.settings import ChatSettings, ChatSettingsStore, validate_temperature
+from satrap.display.worktrees import WorktreeStore
 from satrap.edictum.plugin import load_plugin_meta
 from satrap.core.storage import (
     CHAT_PLATFORM_ID,
@@ -79,7 +87,10 @@ from satrap.core.storage import (
     default_storage_layout,
     delete_session_domain_rows,
 )
-from satrap.core.type import CommandAction, LLMConfig, validate_thinking_levels
+from satrap.core.type.platform import CommandAction
+from satrap.core.type.model_config import LLMConfig
+from satrap.core.type.model import validate_thinking_levels
+
 from satrap.core.rag import RagService
 from satrap.edictum import AsyncSimpleSession
 
@@ -92,14 +103,25 @@ MSG_TOOL_START = "tool_start"
 MSG_TOOL_END = "tool_end"
 MSG_ASK_USER = "ask_user"
 MSG_ASK_USER_END = "ask_user_end"
+MSG_PLUGIN_FRONTEND_UPDATE = "plugin_frontend_update"
+MSG_SUBAGENT_JOB_UPDATE = "subagent_job_update"
 MSG_TURN_DONE = "turn_done"
 MSG_ERROR = "error"
 
 from satrap.edictum.simple_session.recovery import store_for_session, prepare_session_recovery
 from satrap.core.framework.Base.execution.engine import configuration
+from satrap.core.framework.Base.execution.inbox import (
+    BACKGROUND_TURN_PROMPT, TurnInput, TurnInputLease, TurnInputStore, bind_turn_inputs,
+)
+from satrap.core.framework.Base.execution.store import RunStore
+from satrap.core.type.plugin.background import BackgroundJobNotice
 from satrap.core.utils.media import visual_enabled, MAX_MEDIA_ITEMS, MAX_MEDIA_BYTES
 from satrap.core.config.conversation_data import ConversationDataConflict
 from satrap.core.config.conversation_runtime import perform_data_operation
+
+_ACTIVE_CATALOG_SNAPSHOT: ContextVar[PluginCatalog | None] = ContextVar("chat_active_catalog_snapshot", default=None)
+_DEFAULT_CHAT_MAX_ITERATIONS = 0
+"""Chat 主智能体没有会话覆盖时不限工具调用轮数"""
 
 
 def build_llm(cfg: LLMConfig) -> AsyncLLM:
@@ -160,6 +182,20 @@ class _Conversation:
     """未发送预加载会话的超时清理任务"""
     task: asyncio.Task[Any] | None = None
     """当前正在执行的 run task (None 表示空闲)"""
+    turn_input: TurnInputLease | None = None
+    """当前回复版本的用户输入通道, 收尾或取消时关闭"""
+    input_store: TurnInputStore | None = None
+    """当前主工作流的持久化输入队列, 首次使用时打开"""
+    turn_source: str = "user"
+    """当前展示轮次是用户发送还是后台通知唤起"""
+    wake_pending: bool = False
+    """当前运行时已收到后台完成消息, 等待调度检查"""
+    wake_scheduled: bool = False
+    """是否已安排一次合并后台通知的调度"""
+    wake_paused: bool = False
+    """用户主动停止后暂停自动续跑, 下一次用户输入恢复"""
+    wake_count: int = 0
+    """从最近一次用户输入起连续开启的自动轮次数"""
     pending_model_config: LLMConfig | None = None
     """当前轮次结束后需要应用的最新模型配置"""
     subscribers: set[_SubscriberQueue] = field(
@@ -170,6 +206,12 @@ class _Conversation:
         default_factory=lambda: dict[str, _PendingUserInput]()
     )
     """等待前端回答的 ask_user 请求"""
+    pending_frontend_slots: dict[str, set[str]] = field(
+        default_factory=lambda: dict[str, set[str]]()
+    )
+    """待合并防抖推送的插件名称到挂载点集合映射"""
+    frontend_push_task: asyncio.Task[None] | None = None
+    """当前插件前端状态防抖推送后台任务"""
 
 
 @dataclass(frozen=True)
@@ -336,17 +378,23 @@ class ChatService:
         configured_roots = list(workspace_roots or [])
         if configured_roots == ["."]:
             configured_roots = []   # 旧版自动生成的默认值改为本机磁盘视图
+        self._default_workspace_roots_mode = False
         if not configured_roots:
-            configured_roots = ([Path(f"{drive}:/") for drive in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                 if Path(f"{drive}:/").is_dir()] if os.name == "nt" else [Path("/")])
-        resolved_roots: list[Path] = []
-        for raw_root in configured_roots:
-            root = Path(raw_root).expanduser().resolve()
-            if not root.is_dir():
-                raise ValueError(f"工作区根目录不存在或不是目录: {raw_root}")
-            if root not in resolved_roots:
-                resolved_roots.append(root)
-        if not resolved_roots:
+            if os.name == "nt":
+                # 延后到浏览根目录时再探测盘符, 避免离线网络盘阻塞 Chat 服务启动
+                self._default_workspace_roots_mode = True
+                resolved_roots = []
+            else:
+                resolved_roots = [Path("/").resolve()]
+        else:
+            resolved_roots = []
+            for raw_root in configured_roots:
+                root = Path(raw_root).expanduser().resolve()
+                if not root.is_dir():
+                    raise ValueError(f"工作区根目录不存在或不是目录: {raw_root}")
+                if root not in resolved_roots:
+                    resolved_roots.append(root)
+        if not self._default_workspace_roots_mode and not resolved_roots:
             raise ValueError("至少需要配置一个工作区根目录")
         self._workspace_roots = tuple(resolved_roots)
         denied_roots = [get_data_dir().resolve()]
@@ -355,7 +403,7 @@ class ChatService:
             if denied_root not in denied_roots:
                 denied_roots.append(denied_root)
         self._denied_workspace_roots = tuple(denied_roots)
-        if any(self._is_workspace_denied(root) for root in self._workspace_roots):
+        if not self._default_workspace_roots_mode and any(self._is_workspace_denied(root) for root in self._workspace_roots):
             raise ValueError("工作区根目录不能位于受保护的 .satrap 数据目录内")
         self._conversations: dict[str, _Conversation] = {}
         self._operations: dict[str, _ConversationOperation] = {}
@@ -372,6 +420,178 @@ class ChatService:
         """仅持有者可以释放占用; 取消端完成收尾前保持忙状态"""
         if operation.state != "cancelling" and self._operations.get(conversation_id) is operation:
             self._operations.pop(conversation_id)
+            conv = self._conversations.get(conversation_id)
+            if conv is not None:
+                self._schedule_background_turn(conv)
+
+    def _turn_input_store(self, conversation_id: str) -> TurnInputStore:
+        """
+        读取当前 Chat 主工作流的轮次输入队列
+
+        参数:
+        - conversation_id: 活跃或已卸载的 Chat 会话标识
+        """
+        conv = self._conversations.get(conversation_id)
+        if conv is None:
+            return TurnInputStore(RunStore(self._chat_db_path, conversation_id + "_main"))
+        if conv.input_store is None:
+            conv.input_store = TurnInputStore(store_for_session(conv.session))
+        return conv.input_store
+
+    def _publish_turn_input(self, conv: _Conversation, item: TurnInput) -> None:
+        """
+        广播指定轮次输入状态, 只向当前运行时订阅者发布
+
+        参数:
+        - conv: 当前轮次所属运行时
+        - item: 已持久化的输入状态
+        """
+        if self._conversations.get(conv.conversation_id) is conv:
+            self._broadcast(conv, {"type": "turn_input_update", **item.public()})
+
+    def _receive_background_job(self, conv: _Conversation, notice: BackgroundJobNotice) -> None:
+        """
+        将已结束插件任务送入当前主会话, 由运行时选择消费时点
+
+        参数:
+        - conv: 发起任务的会话实例
+        - notice: 插件生成的任务终态和结果摘要
+        """
+        if self._conversations.get(conv.conversation_id) is not conv:
+            return
+        if notice.kind == "shell":
+            self._broadcast(conv, {"type": "background_job_update", "job_id": notice.job_id,
+                                   "kind": notice.kind, "status": notice.status})
+        if not notice.wake:
+            return
+        if ":pause:" in notice.job_id:
+            conv.wake_paused = False
+            conv.wake_count = 0
+        item = TurnInput(notice.input_id, "subagent_result" if notice.kind == "subagent" else "shell_result",
+                         notice.input_text())
+        try:
+            inbox = self._turn_input_store(conv.conversation_id)
+            if inbox.enqueue(item) or inbox.has_background():
+                conv.wake_pending = True
+                self._schedule_background_turn(conv)
+        except Exception:
+            logger.error(f"[聊天] 后台任务结果入队失败, 会话={conv.conversation_id}, job_id={notice.job_id}\n{traceback.format_exc()}")
+
+    def _schedule_background_turn(self, conv: _Conversation) -> None:
+        """
+        在下一次事件循环调度时合并待处理的后台完成通知
+
+        参数:
+        - conv: 仍在服务中的目标会话
+        """
+        if (not conv.wake_pending or conv.wake_scheduled or conv.wake_paused or conv.wake_count >= 3
+                or conv.conversation_id in self._operations or (conv.task is not None and not conv.task.done())
+                or self._conversations.get(conv.conversation_id) is not conv):
+            return
+        conv.wake_scheduled = True
+
+        async def wake() -> None:
+            """申请一次普通轮次占用, 没有结果可消费时直接释放"""
+            try:
+                await self._wake_background(conv.conversation_id, conv)
+            except Exception:
+                logger.error(f"[聊天] 后台任务唤醒失败, 会话={conv.conversation_id}\n{traceback.format_exc()}")
+            finally:
+                conv.wake_scheduled = False
+
+        asyncio.create_task(wake(), context=Context())
+
+    @_exclusive_conversation_operation
+    async def _wake_background(self, conversation_id: str, expected: _Conversation) -> dict[str, Any]:
+        """
+        为仍待消费的后台结果开启一个可恢复的 Chat 轮次
+
+        参数:
+        - conversation_id: 独占操作使用的会话标识
+        - expected: 产生通知时的会话实例
+        """
+        if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
+            return {"ok": False}
+        inbox = self._turn_input_store(conversation_id)
+        pending = inbox.next_background()
+        expected.wake_pending = pending is not None
+        if not expected.wake_pending:
+            return {"ok": False}
+        self._require_model(expected.model)
+        generation = await self._generation_parameters(expected)
+        if self._conversations.get(conversation_id) is not expected or expected.wake_paused:
+            return {"ok": False}
+        if inbox.store.has_unfinished_run_at_current_history():
+            return {"ok": False}   # 保留结果队列, 等待原任务恢复或放弃后再投递
+        assert pending is not None
+        worktree_id = None
+        try:
+            details = json.loads(pending.text)
+            if isinstance(details, dict):
+                worktree_id = details.get("worktree_id")
+        except json.JSONDecodeError:
+            pass   # 旧宿主投入的纯文本后台通知归属普通工作区
+        if worktree_id is not None:
+            try:
+                worktrees, source = self._worktree_store(expected)
+                await asyncio.to_thread(worktrees.load, worktree_id, source)
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天] 后台结果的工作树不可用, input_id={pending.id}: {error}")
+                inbox.discard_background(pending.id)
+                expected.wake_pending = inbox.has_background()
+                self._broadcast(expected, {"type": MSG_ERROR, "error": "后台作业的工作树不可用, 可通过控制工具查询结果"})
+                return {"ok": False, "code": "workspace_unavailable"}
+        turn = expected.recorder.start_turn(BACKGROUND_TURN_PROMPT)
+        expected.wake_count += 1
+        self._broadcast(expected, {"type": "turn_start", "user_input": BACKGROUND_TURN_PROMPT,
+                                   "turn_source": "background", **turn})
+        self._start_turn_task(
+            expected, turn, self._run_turn(expected, BACKGROUND_TURN_PROMPT, expected.default_think,
+                                           context_start=expected.session.ctx.static_message(), generation_parameters=generation,
+                                           worktree_id=worktree_id),
+            source="background",
+        )
+        return {"ok": True, **turn}
+
+    def _discard_turn_inputs(self, conv: _Conversation) -> None:
+        """
+        关闭当前版本并作废无法继续送达的用户输入
+
+        参数:
+        - conv: 正在完成或停止当前轮次的运行时
+        """
+        lease = conv.turn_input
+        if lease is not None and self._conversations.get(conv.conversation_id) is conv:
+            lease.seal()
+            inbox = self._turn_input_store(conv.conversation_id)
+            for item in inbox.discard_pending(lease.turn_id, lease.variant_index):
+                self._publish_turn_input(conv, item)
+
+    def _attach_turn_inputs(self, conversation_id: str, turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """
+        给展示历史附上对应版本的补充输入和后台轮次来源
+
+        参数:
+        - conversation_id: 读取历史的会话标识
+        - turns: 当前历史窗口中的展示轮次
+        """
+        if not turns:
+            return turns
+        records = self._turn_input_store(conversation_id).history([turn["id"] for turn in turns])
+        by_turn: dict[int, list[dict[str, object]]] = {}
+        for item in records:
+            if item.turn_id is not None:
+                by_turn.setdefault(item.turn_id, []).append(item.public())
+        conv = self._conversations.get(conversation_id)
+        for turn in turns:
+            if turn["id"] in by_turn:
+                turn["turn_inputs"] = by_turn[turn["id"]]
+            meta = turn.get("response_metadata") or {}
+            if meta.get("turn_source") == "background" or turn.get("user_input") == BACKGROUND_TURN_PROMPT or (
+                turn.get("generating") and conv is not None and conv.turn_source == "background"
+            ):
+                turn["turn_source"] = "background"
+        return turns
 
     def _broadcast(self, conv: _Conversation, msg: dict[str, Any]) -> None:
         """
@@ -405,7 +625,8 @@ class ChatService:
         """
         conv = self._conversations.get(conversation_id)
         limit = history_limit + 1 if history_limit is not None else None
-        turns = conv.recorder.snapshot_turns(limit=limit) if conv else self.list_turns(conversation_id, limit=limit, latest=limit is not None, all_variants=limit is None)
+        turns = (self._attach_turn_inputs(conversation_id, conv.recorder.snapshot_turns(limit=limit)) if conv
+                 else self.list_turns(conversation_id, limit=limit, latest=limit is not None, all_variants=limit is None))
         pagination = {}
         if history_limit is not None:
             has_more = len(turns) > history_limit
@@ -490,7 +711,7 @@ class ChatService:
         返回:
         - 保存后的实际状态; 未启用插件, 参数错误或版本冲突时抛出 ValueError
         """
-        from satrap.core.approval.contracts import APPROVAL_MODES
+        from satrap.core.type.approval import APPROVAL_MODES
         from satrap.core.approval.state import session_approval
         if not isinstance(mode, str) or mode not in APPROVAL_MODES or type(expected_revision) is not int:
             raise ValueError("审批模式或权限版本无效")
@@ -620,13 +841,13 @@ class ChatService:
 
         参数:
         - conversation_id: 当前 Chat 会话 ID
-        - value: 正整数上限, None 清除覆盖还原会话定义默认
+        - value: 非负整数上限, 0 表示不限轮数, None 清除覆盖还原默认
 
         返回:
         - 已保存或还原后的最大迭代次数
         """
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
-            raise ValueError("max_iterations 必须是正整数或 null")
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError("max_iterations 必须是非负整数或 null")
         conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
         if conv is None:
             raise ValueError("会话不存在")
@@ -953,6 +1174,7 @@ class ChatService:
                 try:
                     conv.session.reload_llm(llm)
                     conv.session.apply_context_config(config)
+                    conv.session.model_config = model
                     if conv.persisted:
                         conv.recorder.save_meta(model, conv.default_think)
                 except BaseException:
@@ -1201,6 +1423,10 @@ class ChatService:
         self._apply_chat_model_runtime(conv, config)
         logger.info(f"[聊天] 会话模型配置已在本轮结束后刷新: {conv.conversation_id}")
 
+    def _catalog_snapshot(self) -> PluginCatalog:
+        """读取当前操作共享的固定插件目录快照, 避免单次操作反复扫描磁盘。"""
+        return _ACTIVE_CATALOG_SNAPSHOT.get() or self._plugins.catalog.snapshot()
+
     def _runtime_fingerprint(
         self,
         model: str,
@@ -1208,6 +1434,7 @@ class ChatService:
         system_prompt: str | None,
         project_id: str | None,
         temperature: float | None,
+        catalog: PluginCatalog | None = None,
     ) -> str:
         """
         计算会话运行时构建指纹
@@ -1217,14 +1444,16 @@ class ChatService:
         - system_prompt: 系统提示词
         - project_id: 项目 ID
         - temperature: Chat 会话级温度覆盖
+        - catalog: 可选已固定的插件目录快照
 
         返回:
         - str: 模型完整配置, 插件状态和会话设置的稳定哈希
         """
         cfg = self._require_model(model)
+        active_catalog = catalog or self._catalog_snapshot()
         plugin_specs = [
             spec
-            for spec in self._plugins.resolve_specs(PluginConfigManager())
+            for spec in self._plugins.resolve_specs(PluginConfigManager(), catalog=active_catalog)
             if spec.enabled
         ]
         payload: dict[str, Any] = {
@@ -1313,6 +1542,7 @@ class ChatService:
             "thinking_callback": on_thinking,
             "enable_checkpoint": False,
             "recoverable": True,
+            "max_iterations": _DEFAULT_CHAT_MAX_ITERATIONS,
             "default_agent_prompt_enabled": default_agent_prompt_enabled,
         }
         if system_prompt:
@@ -1321,9 +1551,11 @@ class ChatService:
             session_kwargs["db_path"] = self._chat_db_path
 
         session = AsyncSimpleSession(conversation_id, llm, plugin_environment=PluginEnvironment("chat"), **session_kwargs)
-        from satrap.core.log.debug.contracts import DebugObject, bind_debug_object
+        from satrap.core.type.debug import DebugObject
+        from satrap.core.log.debug.context import bind_debug_object
 
         bind_debug_object(session, DebugObject(self._platform_id, "local", "chat", conversation_id))
+        session.model_config = model
         session.apply_context_config(cfg)
         self._apply_project(session, project)
         # 会话存储与项目工作区绑定需在插件安装前完成
@@ -1348,6 +1580,7 @@ class ChatService:
             return await self._request_user_input(conv, question, options)
 
         session.user_input_provider = user_input_provider
+        self._bind_plugin_frontend_notifier(conv)
 
         async def approval_provider(request: ApprovalRequest) -> ApprovalResult:
             """
@@ -1438,23 +1671,29 @@ class ChatService:
         """
         model = await self._initial_model(model)
         conversation_id = uuid.uuid4().hex
-        fingerprint = self._runtime_fingerprint(
-            model,
-            system_prompt=system_prompt,
-            project_id=project_id,
-            temperature=temperature,
-        )
-        await self._create_conversation_runtime(
-            conversation_id,
-            model,
-            system_prompt=system_prompt,
-            think=think,
-            project_id=project_id,
-            temperature=temperature,
-            persisted=True,
-            build_fingerprint=fingerprint,
-            default_agent_prompt_enabled=default_agent_prompt_enabled,
-        )
+        catalog = self._catalog_snapshot()
+        token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+        try:
+            fingerprint = self._runtime_fingerprint(
+                model,
+                system_prompt=system_prompt,
+                project_id=project_id,
+                temperature=temperature,
+                catalog=catalog,
+            )
+            await self._create_conversation_runtime(
+                conversation_id,
+                model,
+                system_prompt=system_prompt,
+                think=think,
+                project_id=project_id,
+                temperature=temperature,
+                persisted=True,
+                build_fingerprint=fingerprint,
+                default_agent_prompt_enabled=default_agent_prompt_enabled,
+            )
+        finally:
+            _ACTIVE_CATALOG_SNAPSHOT.reset(token)
         if default_agent_prompt_enabled:
             await self.set_default_agent_prompt(conversation_id, default_agent_prompt_enabled)
         return conversation_id
@@ -1489,23 +1728,29 @@ class ChatService:
         temperature = validate_temperature(temperature)
         model = existing.model if model is None and existing else await self._initial_model(model)
         target_id = conversation_id or uuid.uuid4().hex
-        fingerprint = self._runtime_fingerprint(
-            model,
-            system_prompt=system_prompt,
-            project_id=project_id,
-            temperature=temperature,
-        )
-        await self._create_conversation_runtime(
-            target_id,
-            model,
-            system_prompt=system_prompt,
-            think=think,
-            project_id=project_id,
-            temperature=temperature,
-            persisted=False,
-            build_fingerprint=fingerprint,
-            default_agent_prompt_enabled=default_agent_prompt_enabled,
-        )
+        catalog = self._catalog_snapshot()
+        token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+        try:
+            fingerprint = self._runtime_fingerprint(
+                model,
+                system_prompt=system_prompt,
+                project_id=project_id,
+                temperature=temperature,
+                catalog=catalog,
+            )
+            await self._create_conversation_runtime(
+                target_id,
+                model,
+                system_prompt=system_prompt,
+                think=think,
+                project_id=project_id,
+                temperature=temperature,
+                persisted=False,
+                build_fingerprint=fingerprint,
+                default_agent_prompt_enabled=default_agent_prompt_enabled,
+            )
+        finally:
+            _ACTIVE_CATALOG_SNAPSHOT.reset(token)
         return target_id
 
     async def _expire_preloaded(self, conversation_id: str, expected: _Conversation) -> None:
@@ -1549,6 +1794,8 @@ class ChatService:
             conv.preload_expiry_task.cancel()
         if conv.task is not None and not conv.task.done() and conv.task is not current_task:
             conv.task.cancel()
+        if conv.frontend_push_task is not None and not conv.frontend_push_task.done() and conv.frontend_push_task is not current_task:
+            conv.frontend_push_task.cancel()
         for pending in list(conv.pending_user_inputs.values()):
             if not pending.future.done():
                 pending.future.cancel()
@@ -1573,10 +1820,11 @@ class ChatService:
         返回:
         - list[PluginRuntimeState]: 插件运行状态
         """
+        catalog = self._catalog_snapshot()
         states: list[PluginRuntimeState] = []
         result = await reconcile_plugin_states_async(
             states,
-            resolve_runtime_specs(session, self._plugins.resolve_specs(PluginConfigManager()), self._plugins.catalog),
+            resolve_runtime_specs(session, self._plugins.resolve_specs(PluginConfigManager(), catalog=catalog), catalog),
             session.install_plugin,
             session.uninstall_plugin,
         )
@@ -1617,11 +1865,11 @@ class ChatService:
         """
         conv = self._conversations.get(conversation_id)
         if conv is not None:
-            return conv.recorder.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants)
+            return self._attach_turn_inputs(conversation_id, conv.recorder.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants))
         # 会话不在内存 (如重启后): 用只读 recorder 查库
         rec = DisplayRecorder(db_path=self._display_db_path, conversation_id=conversation_id)
         try:
-            return rec.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants)
+            return self._attach_turn_inputs(conversation_id, rec.list_turns(limit=limit, before=before, latest=latest, all_variants=all_variants))
         finally:
             rec.close()
 
@@ -1691,19 +1939,43 @@ class ChatService:
         )
         for item in cast(list[dict[str, Any]], result["items"]):
             conversation_id = str(item["conversation_id"])
-            runtime = self._conversations.get(conversation_id)
-            item["active"] = runtime is not None
-            item["generating"] = bool(
-                runtime is not None
-                and runtime.task is not None
-                and not runtime.task.done()
-            )
-            item["waiting_user"] = bool(
-                runtime is not None and runtime.pending_user_inputs
-            )
+            item["active"] = conversation_id in self._conversations
+        self.attach_runtime_states(cast(list[dict[str, Any]], result["items"]))
         result.update(StorageMaintenanceService(self._storage).session_size_snapshot(self._platform_id))
         result["mode"] = "hot"
         return result
+
+    @staticmethod
+    def _is_runtime_generating(runtime: Any) -> bool:
+        return bool(
+            runtime is not None
+            and runtime.task is not None
+            and not runtime.task.done()
+        )
+
+    @staticmethod
+    def _is_runtime_waiting_user(runtime: Any) -> bool:
+        return bool(runtime is not None and runtime.pending_user_inputs)
+
+    def attach_runtime_states(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """为会话目录列表补充内存中实时生成与等待确认状态"""
+        for item in items:
+            conversation_id = str(item.get("conversation_id", ""))
+            runtime = self._conversations.get(conversation_id)
+            item["generating"] = self._is_runtime_generating(runtime)
+            item["waiting_user"] = self._is_runtime_waiting_user(runtime)
+        return items
+
+    def list_conversation_states(self) -> dict[str, list[str]]:
+        """返回内存中正在生成或等待用户确认的会话 ID 列表"""
+        generating: list[str] = []
+        waiting_user: list[str] = []
+        for conversation_id, runtime in self._conversations.items():
+            if self._is_runtime_generating(runtime):
+                generating.append(conversation_id)
+            if self._is_runtime_waiting_user(runtime):
+                waiting_user.append(conversation_id)
+        return {"generating": generating, "waiting_user": waiting_user}
 
     def list_history_archives(self) -> dict[str, Any]:
         """返回 Chat 会话回收站内容"""
@@ -1928,14 +2200,17 @@ class ChatService:
             "thinking_callback": on_thinking,
             "enable_checkpoint": False,
             "recoverable": True,
+            "max_iterations": _DEFAULT_CHAT_MAX_ITERATIONS,
         }
         if self._chat_db_path:
             session_kwargs["db_path"] = self._chat_db_path
 
         session = AsyncSimpleSession(conversation_id, llm, plugin_environment=PluginEnvironment("chat"), **session_kwargs)
-        from satrap.core.log.debug.contracts import DebugObject, bind_debug_object
+        from satrap.core.type.debug import DebugObject
+        from satrap.core.log.debug.context import bind_debug_object
 
         bind_debug_object(session, DebugObject(self._platform_id, "local", "chat", conversation_id))
+        session.model_config = model
         session.apply_context_config(cfg)
         self._apply_project(session, project)
         conv = _Conversation(
@@ -1953,6 +2228,7 @@ class ChatService:
             return await self._request_user_input(conv, question, options)
 
         session.user_input_provider = user_input_provider
+        self._bind_plugin_frontend_notifier(conv)
 
         async def approval_provider(request: ApprovalRequest) -> ApprovalResult:
             """
@@ -1987,6 +2263,8 @@ class ChatService:
 
         if publish:
             self._conversations[conversation_id] = conv
+            conv.wake_pending = self._turn_input_store(conversation_id).has_background()
+            self._schedule_background_turn(conv)
             orphans = self._orphan_queues.pop(conversation_id, None)
             if orphans:
                 conv.subscribers.update(orphans)
@@ -2024,7 +2302,7 @@ class ChatService:
 
             approval_mode = settings.get("approval_mode")
             if "approval_mode" in settings:
-                from satrap.core.approval.contracts import APPROVAL_MODES
+                from satrap.core.type.approval import APPROVAL_MODES
                 if not isinstance(approval_mode, str) or approval_mode not in APPROVAL_MODES:
                     raise ValueError("审批模式必须是 user, auto 或 full-access")
 
@@ -2045,38 +2323,44 @@ class ChatService:
             temperature_raw = settings.get("temperature", conv.temperature)
             temperature = validate_temperature(temperature_raw)
             effective_think = think if think is not None else conv.default_think
-            fingerprint = self._runtime_fingerprint(
-                model,
-                system_prompt=system_prompt,
-                project_id=project_id,
-                temperature=temperature,
-            )
+            catalog = self._catalog_snapshot()
+            token = _ACTIVE_CATALOG_SNAPSHOT.set(catalog)
+            try:
+                fingerprint = self._runtime_fingerprint(
+                    model,
+                    system_prompt=system_prompt,
+                    project_id=project_id,
+                    temperature=temperature,
+                    catalog=catalog,
+                )
 
-            if runtime_missing or fingerprint != conv.build_fingerprint:
-                logger.info(f"[聊天] 预加载运行时缺失或配置已变化, 重新加载会话: {conv.conversation_id}")
-                subscribers = conv.subscribers
-                if not runtime_missing:
-                    if conv.preload_expiry_task is not None:
-                        conv.preload_expiry_task.cancel()
-                    self._conversations.pop(conv.conversation_id, None)
-                    await self._dispose_conversation_runtime(conv)
-                try:
-                    conv = await self._create_conversation_runtime(
-                        conv.conversation_id,
-                        model,
-                        system_prompt=system_prompt,
-                        think=effective_think,
-                        project_id=project_id,
-                        temperature=temperature,
-                        persisted=False,
-                        build_fingerprint=fingerprint,
-                        default_agent_prompt_enabled=prompt_enabled,
-                        preload_lock=lock,
-                        subscribers=subscribers,
-                    )
-                except Exception:
-                    self._storage.purge_session(self._platform_id, conv.conversation_id)
-                    raise
+                if runtime_missing or fingerprint != conv.build_fingerprint:
+                    logger.info(f"[聊天] 预加载运行时缺失或配置已变化, 重新加载会话: {conv.conversation_id}")
+                    subscribers = conv.subscribers
+                    if not runtime_missing:
+                        if conv.preload_expiry_task is not None:
+                            conv.preload_expiry_task.cancel()
+                        self._conversations.pop(conv.conversation_id, None)
+                        await self._dispose_conversation_runtime(conv)
+                    try:
+                        conv = await self._create_conversation_runtime(
+                            conv.conversation_id,
+                            model,
+                            system_prompt=system_prompt,
+                            think=effective_think,
+                            project_id=project_id,
+                            temperature=temperature,
+                            persisted=False,
+                            build_fingerprint=fingerprint,
+                            default_agent_prompt_enabled=prompt_enabled,
+                            preload_lock=lock,
+                            subscribers=subscribers,
+                        )
+                    except Exception:
+                        self._storage.purge_session(self._platform_id, conv.conversation_id)
+                        raise
+            finally:
+                _ACTIVE_CATALOG_SNAPSHOT.reset(token)
 
             if "default_agent_prompt_enabled" in settings or prompt_enabled:
                 self._save_default_agent_prompt(conv, prompt_enabled)
@@ -2094,8 +2378,8 @@ class ChatService:
 
             if "max_iterations" in settings:
                 value = settings["max_iterations"]
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise ValueError("max_iterations 必须是正整数")
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError("max_iterations 必须是非负整数")
                 store = conv.session.plugin_override_store
                 if store is None:
                     raise ValueError("会话覆盖存储尚未就绪")
@@ -2121,6 +2405,74 @@ class ChatService:
             logger.info(f"[聊天] 预加载会话已转为正式会话: {conv.conversation_id}")
             return conv
 
+    def steer(
+        self, conversation_id: str, expected_turn_id: int, expected_variant_index: int, client_message_id: str, text: str,
+    ) -> dict[str, Any]:
+        """
+        将用户补充消息受理到指定的活跃回复版本
+
+        参数:
+        - conversation_id: 目标会话
+        - expected_turn_id: 客户端当前观察到的轮次标识
+        - expected_variant_index: 客户端当前观察到的回复版本
+        - client_message_id: 客户端发送前生成, 重试时保持相同
+        - text: 在下一个模型步骤使用的用户原文
+        """
+        try:
+            text_size = len(text.encode("utf-8"))
+            client_message_id.encode("utf-8")
+        except UnicodeEncodeError:
+            logger.warning(f"[聊天] 补充消息包含无效字符, 会话={conversation_id}")
+            return {"ok": False, "code": "invalid_request", "error": "消息标识及补充文本须为有效 UTF-8 文本"}
+        if (type(expected_turn_id) is not int or expected_turn_id <= 0
+                or type(expected_variant_index) is not int or expected_variant_index < 0
+                or not client_message_id.strip() or len(client_message_id) > 128
+                or not text.strip() or text_size > 16384):
+            logger.warning(f"[聊天] 补充消息参数无效, 会话={conversation_id}")
+            return {"ok": False, "code": "invalid_request", "error": "轮次标识、回复版本、客户端消息标识或文本无效"}
+        conv = self._conversations.get(conversation_id)
+        item = TurnInput(f"user:{client_message_id}", "user_steer", text, expected_turn_id, expected_variant_index)
+        inbox = self._turn_input_store(conversation_id)
+        previous = inbox.get(item.id)
+        if previous is not None:
+            if (previous.turn_id, previous.variant_index, previous.text) != (expected_turn_id, expected_variant_index, text):
+                logger.warning(f"[聊天] 补充消息标识冲突, 会话={conversation_id}")
+                return {"ok": False, "code": "input_conflict", "error": "同一消息标识已用于不同输入"}
+            return {"ok": True, **previous.public()}
+        lease = conv.turn_input if conv is not None else None
+        if (conv is None or lease is None or not lease.accepting or conv.task is None or conv.task.done()
+                or (lease.turn_id, lease.variant_index) != (expected_turn_id, expected_variant_index)):
+            logger.debug(f"[聊天] 补充消息错过目标版本, 会话={conversation_id}, turn_id={expected_turn_id}")
+            return {"ok": False, "code": "turn_conflict", "error": "目标轮次已结束、正在收尾或回复版本已变更"}
+        if sum(entry.kind == "user_steer" for entry in inbox.pending(expected_turn_id, expected_variant_index)) >= 32:
+            return {"ok": False, "code": "input_limit", "error": "本轮排队的补充消息已达上限"}
+        if not inbox.enqueue(item):
+            return {"ok": False, "code": "input_conflict", "error": "消息标识已由其他请求受理"}
+        conv.wake_count = 0
+        self._publish_turn_input(conv, item)
+        return {"ok": True, **item.public()}
+
+    def _start_turn_task(
+        self, conv: _Conversation, turn: Mapping[str, Any], runner: Coroutine[Any, Any, None], *,
+        accepting: bool = True, source: str = "user",
+    ) -> None:
+        """
+        在已占用的 Chat 运行时登记轮次和输入通道
+
+        参数:
+        - conv: 由独占操作占用的会话运行时
+        - turn: 展示记录返回的轮次和回复版本
+        - runner: 负责运行并收尾该轮次的异步任务
+        - accepting: 是否在模型循环启动前即开放补充输入
+        - source: 用户发送或后台完成唤起
+        """
+        conv.turn_source = source
+        conv.turn_input = TurnInputLease(
+            conv.session.ctx.conversation_id, int(turn["turn_id"]), int(turn["variant_index"]),
+            lambda item: self._publish_turn_input(conv, item), accepting=accepting,
+        )
+        conv.task = asyncio.create_task(runner)
+
     @_exclusive_conversation_operation
     async def send(
         self,
@@ -2131,6 +2483,8 @@ class ChatService:
         attachments: list[dict[str, Any]] | None = None,
         preload_settings: dict[str, Any] | None = None,
         expected_model: str | None = None,
+        workspace_mode: str = "shared",
+        base_ref: str | None = None,
     ) -> dict[str, Any]:
         """
         发送消息: 立即返回, run 在后台 task 执行, 流式经 WS 推送
@@ -2142,6 +2496,8 @@ class ChatService:
         - attachments: 附件列表
         - preload_settings: 首次发送时用于校验预加载运行时的最新设置
         - expected_model: 前端已确认的会话绑定, 不一致时先要求同步而不生成
+        - workspace_mode: shared 使用原工作区, worktree 为本轮创建独立检出
+        - base_ref: worktree 模式的本地基础引用, 省略使用 HEAD
 
         同一会话不支持并发 send (上一个 run 未完成时拒绝)
         think 为 None 时使用会话默认 (conversation_meta)
@@ -2151,6 +2507,8 @@ class ChatService:
         """
         if not text.strip() and not attachments:
             return {"ok": False, "error": "消息不能为空"}
+        if workspace_mode not in ("shared", "worktree") or (workspace_mode == "shared" and base_ref is not None):
+            return {"ok": False, "code": "invalid_request", "error": "workspace_mode 或 base_ref 无效"}
 
         settings = preload_settings or {}
         conv = self._conversations.get(conversation_id)
@@ -2205,9 +2563,20 @@ class ChatService:
             att_lines = [f"[附件: {a.get('name', 'file')}]" for a in attachments]
             display_text = "\n".join(att_lines) + "\n" + text if text.strip() else "\n".join(att_lines)
 
+        worktree = None
+        if workspace_mode == "worktree":
+            try:
+                store, source = self._worktree_store(conv)
+                worktree = await asyncio.to_thread(store.create, source, base_ref if base_ref is not None else "HEAD")
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天] 会话 {conversation_id} 创建任务工作树失败: {error}")
+                return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
         turn = conv.recorder.start_turn(text, attachments=attachments)
+        worktree_data = {"worktree_id": worktree.worktree_id, "base_commit": worktree.base_commit} if worktree else {}
+        conv.wake_count = 0
+        conv.wake_paused = False
         from satrap.core.telemetry.capture import bind_scope, record_message
-        from satrap.core.telemetry.contracts import MetricScope
+        from satrap.core.type.telemetry import MetricScope
 
         with bind_scope(service="chat"):
             # 入站与出站使用同一轮次的会话/上下文/模型归属, 只新增新数据, 不回填历史
@@ -2223,9 +2592,11 @@ class ChatService:
                 "user_input": text,
                 "attachments": attachments,
                 **turn,
+                **worktree_data,
             },
         )
-        conv.task = asyncio.ensure_future(
+        self._start_turn_task(
+            conv, turn,
             self._run_turn(
                 conv,
                 display_text,
@@ -2233,15 +2604,65 @@ class ChatService:
                 img_urls=img_urls, video_urls=video_urls,
                 context_start=context_start,
                 generation_parameters=generation_parameters,
-            )
+                worktree_id=worktree.worktree_id if worktree else None,
+            ), accepting=not conv.session.command_handler._is_cmd(text),
         )
-        return {"ok": True, "conversation_id": conversation_id, **turn}
+        return {"ok": True, "conversation_id": conversation_id, **turn, **worktree_data}
+
+    def _worktree_store(self, conv: _Conversation) -> tuple[WorktreeStore, Path]:
+        """为已绑定 Git 项目的 conv 取得会话私有工作树存储和原绑定目录"""
+        env = environment_snapshot(conv.session)
+        if env.session_root is None or env.workspace_root is None or not env.project or env.worktree_id is not None:
+            raise ValueError("当前会话未绑定可用的项目工作区")
+        return WorktreeStore(env.session_root / "cache" / "worktrees"), env.workspace_root
+
+    @_exclusive_conversation_operation
+    async def manage_worktree(self, conversation_id: str, worktree_id: str, operation: str) -> dict[str, Any]:
+        """
+        交付或清理本会话拥有的任务工作树
+
+        参数:
+        - conversation_id: 受宿主管理的会话 ID
+        - worktree_id: 创建任务时返回的工作树 ID
+        - operation: diff 获取补丁或 release 回收干净的工作树
+        """
+        conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
+        if conv is None:
+            return {"ok": False, "error": "会话不存在"}
+        if conv.task is not None and not conv.task.done():
+            return {"ok": False, "code": "workspace_busy", "error": "会话正在运行任务"}
+        try:
+            store, source = self._worktree_store(conv)
+            if operation == "diff":
+                return {"ok": True, **await asyncio.to_thread(store.diff, worktree_id, source)}
+            if operation == "release":
+                with store_for_session(conv.session).connect() as db:
+                    pending = db.execute("""
+                        SELECT 1 FROM agent_runs WHERE scope=? AND status NOT IN ('completed','cancelled')
+                        AND json_extract(payload, '$.origin.worktree_id')=? LIMIT 1
+                    """, (conv.session.ctx.conversation_id, worktree_id)).fetchone()
+                    has_jobs = db.execute("SELECT 1 FROM sqlite_master WHERE name='coding_background_jobs'").fetchone()
+                    unknown = db.execute("""
+                        SELECT 1 FROM coding_background_jobs WHERE scope=? AND worktree_id=? AND kind='shell'
+                        AND status IN ('starting','running','cancelling','interrupted') LIMIT 1
+                    """, (conv.session.ctx.conversation_id, worktree_id)).fetchone() if has_jobs else None
+                if pending is not None:
+                    return {"ok": False, "code": "workspace_busy", "error": "仍有可恢复的任务引用该工作树"}
+                if unknown is not None:
+                    return {"ok": False, "code": "workspace_busy", "error": "工作树中有尚未确认退出的后台命令"}
+                await asyncio.to_thread(store.release, worktree_id, source)
+                return {"ok": True, "worktree_id": worktree_id}
+            return {"ok": False, "code": "invalid_request", "error": "未知工作树操作"}
+        except (OSError, ValueError) as error:
+            logger.warning(f"[聊天] 会话 {conversation_id} 工作树操作失败: {error}")
+            return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
 
     async def _run_turn(
         self, conv: _Conversation, text: str, think: str, *, img_urls: list[str] | None = None,
         video_urls: list[str] | None = None, context_start: int, resume_run_id: str | None = None,
         model_metadata: dict[str, object] | None = None,
         generation_parameters: _GenerationParameters | None = None,
+        worktree_id: str | None = None,
     ) -> None:
         """
         为实际 Chat 执行创建独立诊断请求
@@ -2256,11 +2677,12 @@ class ChatService:
         - resume_run_id: 可选恢复任务
         - model_metadata: 已完成任务回放资料
         - generation_parameters: 已接受轮次的参数快照, 恢复旧任务时保持 None
+        - worktree_id: 本轮使用的受管工作树, 普通轮次省略
         """
         from satrap.core.log.debug.capture import debug_request, record_debug, previous_chat_request
-        from satrap.core.log.debug.contracts import DebugObject
+        from satrap.core.type.debug import DebugObject
         from satrap.core.telemetry.capture import bind_scope
-        from satrap.core.telemetry.contracts import MetricScope
+        from satrap.core.type.telemetry import MetricScope
 
         obj = DebugObject(self._platform_id, "local", "chat", conv.conversation_id)
         version = conv.recorder.recovery_origin()
@@ -2276,9 +2698,10 @@ class ChatService:
                     trace.incomplete = True
             record_debug("chat", "start", metadata={"resume_run_id": resume_run_id,
                          "reply_version": version})
-            await self._run_turn_traced(conv, text, think, img_urls=img_urls, video_urls=video_urls,
-                                        context_start=context_start, resume_run_id=resume_run_id, model_metadata=model_metadata,
-                                        generation_parameters=generation_parameters)
+            with bind_turn_inputs(conv.turn_input):
+                await self._run_turn_traced(conv, text, think, img_urls=img_urls, video_urls=video_urls,
+                                             context_start=context_start, resume_run_id=resume_run_id, model_metadata=model_metadata,
+                                             generation_parameters=generation_parameters, worktree_id=worktree_id)
 
     async def _run_turn_traced(
         self,
@@ -2292,6 +2715,7 @@ class ChatService:
         resume_run_id: str | None = None,
         model_metadata: dict[str, object] | None = None,
         generation_parameters: _GenerationParameters | None = None,
+        worktree_id: str | None = None,
     ) -> None:
         """
         后台执行一轮 run, 结束回填 recorder + 广播完成
@@ -2306,6 +2730,7 @@ class ChatService:
         - resume_run_id: 已校验恢复指纹的任务 ID, 默认创建新执行
         - model_metadata: 已完成任务回放时的旧模型资料, 默认取本轮实际客户端
         - generation_parameters: 本轮接受时固定的生成参数, None 保留恢复任务配置
+        - worktree_id: 在实际模型循环和工具操作期间绑定的工作树标识
         """
         async with conv.plugin_lock:
             if generation_parameters is not None:
@@ -2313,9 +2738,14 @@ class ChatService:
                 # 显式 None 清除上轮覆盖, 整个工具循环不再读取可变偏好
             response_model: dict[str, object] = model_metadata if model_metadata is not None else {
                 "model": conv.model, "model_id": getattr(conv.session.llm, "model", conv.model_id)}
+            if worktree_id:
+                response_model = {**response_model, "worktree_id": worktree_id}
+            if conv.turn_source == "background":
+                response_model = {**response_model, "turn_source": "background"}
             try:
                 await self._refresh_session_plugins(conv)
-                conv.session.recovery_origin = conv.recorder.recovery_origin()
+                conv.session.recovery_origin = {**conv.recorder.recovery_origin(),
+                                                **({"worktree_id": worktree_id} if worktree_id else {})}
                 file_owner = conv.recorder.recovery_origin()
 
                 async def receive_file(artifact: FileArtifact) -> dict[str, object]:
@@ -2331,9 +2761,17 @@ class ChatService:
                     conv.recorder.add_output_file(artifact.public(), file_owner)
                     return {"ok": True, "status": "available", "file": artifact.public()}
 
-                with bind_file_receiver(receive_file):
+                with bind_file_receiver(receive_file), ExitStack() as stack:
+                    if worktree_id:
+                        store, source = self._worktree_store(conv)
+                        _, root = await asyncio.to_thread(store.load, worktree_id, source)
+                        stack.enter_context(bind_task_worktree(conv.session, source, root, worktree_id))
+                        lease = acquire_worktree_lease()
+                        assert lease is not None
+                        stack.enter_context(lease)
                     result = (await conv.session.resume_run(resume_run_id) if resume_run_id is not None
                               else await conv.session.run(text, img_urls=img_urls, video_urls=video_urls, thinking=think))
+                self._discard_turn_inputs(conv)
                 answer = result.message if isinstance(result, CommandAction) else result
                 from satrap.core.log.debug.capture import record_debug
 
@@ -2352,7 +2790,8 @@ class ChatService:
                 record_session_completed()
                 self._broadcast(
                     conv,
-                    {"type": MSG_TURN_DONE, "answer": answer, "context_stats": context_stats, **completed},
+                    {"type": MSG_TURN_DONE, "answer": answer, "context_stats": context_stats, **completed,
+                     **({"turn_source": "background"} if conv.turn_source == "background" else {})},
                 )
                 record_debug("chat_delivery", "end", status="queued", metadata={"client_acknowledged": False, "context_stats": context_stats})
             except asyncio.CancelledError:
@@ -2399,8 +2838,21 @@ class ChatService:
         return {"ok": True, **store_for_session(conv.session).summaries(limit, cursor, unfinished)}
 
     @_exclusive_conversation_operation
-    async def manage_run(self, conversation_id: str, run_id: str, action: str, step_id: str = "") -> dict[str, Any]:
-        """恢复和取消均复用现有会话占用及插件互斥"""
+    async def manage_run(self, conversation_id: str, run_id: str, action: str, step_id: str = "",
+                         agent_id: str = "") -> dict[str, Any]:
+        """
+        使用宿主会话和插件互斥执行任务管理
+
+        参数:
+        - conversation_id: 当前 Chat 会话标识
+        - run_id: 要操作的执行轮次
+        - action: 恢复、取消或确认未知步骤重试
+        - step_id: 人工确认针对的稳定步骤键, 其他操作省略
+        - agent_id: 指定所属子会话, 空字符串操作主会话执行
+
+        返回:
+        - 任务操作结果或可展示的错误
+        """
 
         conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
         if conv is None:
@@ -2410,10 +2862,18 @@ class ChatService:
         async with conv.plugin_lock:
             try:
                 await conv.session.initialize()
-                store = store_for_session(conv.session)
+                if agent_id:
+                    return await self._manage_subagent_run(conv, agent_id, run_id, action, step_id)
+                inbox = self._turn_input_store(conversation_id)
+                store = inbox.store
+                conv.wake_pending = inbox.has_background()   # 重启后从持久队列恢复待投递状态
                 run = store.get(run_id)
                 if action == "abort":
                     await conv.session.abort_run(run_id)
+                    origin = run["payload"].get("origin") or {}
+                    if "turn_id" in origin and "variant_index" in origin:
+                        for item in inbox.discard_pending(int(origin["turn_id"]), int(origin["variant_index"])):
+                            self._publish_turn_input(conv, item)
                     return {"ok": True}
                 if action == "authorize_retry":
                     await conv.session.retry_uncertain_step(run_id, step_id)
@@ -2421,12 +2881,23 @@ class ChatService:
                 if action != "resume":
                     return {"ok": False, "error": "未知任务操作"}
                 await self._refresh_session_plugins(conv)
-                prepare_session_recovery(conv.session)
+                origin = run["payload"].get("origin", {})
+                worktree_id = origin.get("worktree_id")
+                try:
+                    with ExitStack() as stack:
+                        if worktree_id is not None:
+                            worktrees, source = self._worktree_store(conv)
+                            _, workspace = await asyncio.to_thread(worktrees.load, worktree_id, source)
+                            stack.enter_context(bind_task_worktree(conv.session, source, workspace, worktree_id))
+                        prepare_session_recovery(conv.session)
+                except (OSError, ValueError) as error:
+                    logger.warning(f"[聊天] 恢复任务 {run_id} 的工作树失败: {error}")
+                    return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
                 if run["status"] == "cancelled":
                     return {"ok": False, "error": "任务已取消"}
                 if run["status"] == "completed" and run["payload"].get("committed_context_fingerprint") != store.history_signature():
                     return {"ok": False, "error": "任务完成后会话历史已改变, 不能回填旧轮次"}
-                workflow = conv.session._wf
+                workflow = getattr(conv.session, "_wf", None)
                 if workflow is None:
                     return {"ok": False, "error": "会话工作流未初始化"}
                 if run["status"] != "completed" and (
@@ -2434,17 +2905,444 @@ class ChatService:
                     or run["config_fingerprint"] != configuration(workflow)
                 ):
                     return {"ok": False, "error": "历史或执行配置已改变, 请使用重新生成或分支"}
-                origin = run["payload"].get("origin", {})
                 turn = conv.recorder.resume_turn(int(origin["turn_id"]), int(origin["variant_index"]))
                 old_metadata = turn.get("response_metadata") or {}
                 replay_model = {key: old_metadata[key] for key in ("model", "model_id") if key in old_metadata} if run["status"] == "completed" else None
                 context_start = int(run["payload"].get("context_start", conv.session.ctx.static_message()))
                 self._broadcast(conv, {"type": "turn_start", "retry": True, "resumed": True, **turn})
-                conv.task = asyncio.ensure_future(self._run_turn(conv, "", conv.default_think,
-                                                                context_start=context_start, resume_run_id=run_id, model_metadata=replay_model))
+                self._start_turn_task(
+                    conv, turn, self._run_turn(conv, "", conv.default_think,
+                                              context_start=context_start, resume_run_id=run_id, model_metadata=replay_model,
+                                              worktree_id=worktree_id),
+                    accepting=False, source="background" if run["payload"].get("user_input") == BACKGROUND_TURN_PROMPT else "user",
+                )
                 return {"ok": True, **turn}
             except (ValueError, RuntimeError, KeyError) as exc:
                 return {"ok": False, "error": str(exc)}
+
+    async def _manage_subagent_run(
+        self, conv: _Conversation, agent_id: str, run_id: str, action: str, step_id: str,
+    ) -> dict[str, Any]:
+        """在原工作树中授权或恢复用户指定的子代理执行"""
+        from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import AsyncSubagentControlTool
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        await self._refresh_session_plugins(conv)
+        manager = conv.session.tools_manager
+        tool = manager.tools.get("subagent_control")
+        guard = manager.effectiveness_guard
+        if (not isinstance(tool, AsyncSubagentControlTool) or not tool.is_enabled()
+                or guard is not None and not guard("subagent_control")):
+            return {"ok": False, "code": "context_unavailable", "error": "子代理控制工具当前未启用"}
+        try:
+            row, _ = tool.host_target(agent_id, run_id)
+            if action == "authorize_retry":
+                async with self._bind_subagent_workspace(conv, row["worktree_id"], row["workspace"]):
+                    await asyncio.to_thread(tool.authorize_uncertain_step, agent_id, run_id, step_id)
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": str(row.get("dispatch") or agent_id),
+                    "agent_id": agent_id,
+                    "status": "interrupted",
+                })
+                return {"ok": True, "agent_id": agent_id, "run_id": run_id}
+            if action == "resume":
+                res = await tool.execute("resume", agent_id=agent_id, run_id=run_id)
+                if not res.get("ok"):
+                    return {**res, "code": res.get("error_type")}
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": str(row.get("dispatch") or agent_id),
+                    "agent_id": agent_id,
+                    "status": str(res.get("status") or "running"),
+                })
+                return res
+            return {"ok": False, "error": "未知子代理任务操作"}
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
+
+    @asynccontextmanager
+    async def _bind_subagent_workspace(
+        self, conv: _Conversation, worktree_id: str | None, expected_root: str,
+    ) -> AsyncIterator[None]:
+        """
+        从当前会话私有登记重新绑定子会话的项目或受管工作树
+
+        参数:
+        - conv: 当前工具所属的宿主会话
+        - worktree_id: 已核验归属的子会话记录中的工作树 ID, None 表示原项目
+        - expected_root: 已保存的子会话工作区, 只用于确认受管目录
+        """
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        with bind_default_workspace(), ExitStack() as stack:
+            try:
+                env = environment_snapshot(conv.session)
+                if worktree_id is not None:
+                    worktrees, source = self._worktree_store(conv)
+                    _, workspace = await asyncio.to_thread(worktrees.load, worktree_id, source)
+                    stack.enter_context(bind_task_worktree(conv.session, source, workspace, worktree_id))
+                    lease = acquire_worktree_lease()
+                    if lease is not None:
+                        stack.enter_context(lease)
+                elif not env.project and env.sandbox_root is not None and expected_root == str(env.sandbox_root):
+                    await asyncio.to_thread(env.sandbox_root.mkdir, parents=True, exist_ok=True)
+            except (OSError, RuntimeError, ValueError) as error:
+                logger.warning(f"[聊天] 无法绑定子代理工作区 worktree={worktree_id}: {error}")
+                raise SubagentControlError("workspace_unavailable", "子代理的原工作区已不可用") from error
+            yield
+
+    def _ensure_conversation_exists(self, conversation_id: str) -> None:
+        """确认目标对话存在 (运行中或已持久化)"""
+        if conversation_id not in self._conversations and get_conversation_meta(conversation_id, db_path=self._display_db_path) is None:
+            raise KeyError(f"会话不存在: {conversation_id}")
+
+    async def list_subagents(self, conversation_id: str, *, limit: int = 30, cursor: str = "") -> dict[str, Any]:
+        """
+        只读列出当前会话的持久子代理摘要与最近后台 Shell 作业
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - limit: 子代理分页上限
+        - cursor: 上一页末尾 agent_id 游标
+
+        返回:
+        - 含 agents, next_cursor 与 shell_jobs 的字典
+        """
+        self._ensure_conversation_exists(conversation_id)
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentStore
+
+        def _query() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            """在工作线程中读取持久子代理及后台 Shell 快照"""
+            store = SubagentStore(self._chat_db_path, conversation_id)
+            agents_page = store.list_with_meta(None, limit, cursor)
+            shell_jobs: list[dict[str, Any]] = []
+            with store.parent.connect() as db:
+                has_table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coding_background_jobs'"
+                ).fetchone()
+                if has_table is not None:
+                    rows = db.execute(
+                        """SELECT id, status, execution, worktree_id, task_id, snapshot, updated_at
+                        FROM coding_background_jobs
+                        WHERE scope=? AND kind='shell' AND owner='null'
+                        ORDER BY updated_at DESC, id DESC LIMIT 20""",
+                        (conversation_id,),
+                    ).fetchall()
+                    for row in rows:
+                        snap_raw = store._parse_json_safe(row["snapshot"])
+                        snap = snap_raw if isinstance(snap_raw, dict) else {}
+                        stdout, _ = store._truncate_text(snap.get("stdout"), 2000)
+                        stderr, _ = store._truncate_text(snap.get("stderr"), 2000)
+                        shell_jobs.append({
+                            "job_id": str(row["id"]),
+                            "status": str(row["status"]),
+                            "execution": int(row["execution"]),
+                            "worktree_id": row["worktree_id"],
+                            "task_id": row["task_id"],
+                            "updated_at": float(row["updated_at"]),
+                            "exit_code": snap.get("exit_code"),
+                            "error": str(snap.get("error") or ""),
+                            "stdout": stdout,
+                            "stderr": stderr,
+                        })
+            return agents_page, shell_jobs
+
+        agents_page, shell_jobs = await asyncio.to_thread(_query)
+        conv = self._conversations.get(conversation_id)
+        if conv is not None:
+            shell_tool = conv.session.tools_manager.tools.get("shell_control")
+            live_jobs = getattr(getattr(shell_tool, "_jobs", None), "_jobs", None)
+            if isinstance(live_jobs, dict):
+                for entry in shell_jobs:
+                    live = live_jobs.get(entry["job_id"])
+                    if live is not None:
+                        snap = live.snapshot(output=True)
+                        entry["status"] = str(snap.get("status") or entry["status"])
+                        entry["stdout"] = str(snap.get("stdout") or "")[-2000:]
+                        entry["stderr"] = str(snap.get("stderr") or "")[-2000:]
+                        if "exit_code" in snap:
+                            entry["exit_code"] = snap["exit_code"]
+        return {**agents_page, "shell_jobs": shell_jobs}
+
+    async def get_subagent_detail(self, conversation_id: str, agent_id: str, *, run_id: str = "") -> dict[str, Any]:
+        """
+        只读读取单个持久子代理的轮次历史, 检查点步骤与完整对话上下文
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - agent_id: 子代理 ID
+        - run_id: 可选指定轮次, 留空取最新轮次
+
+        返回:
+        - 含 agent, runs, steps, messages, turn_inputs 的完整详情
+        """
+        self._ensure_conversation_exists(conversation_id)
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError, SubagentStore
+
+        def _query() -> dict[str, Any]:
+            """在工作线程读取子代理详情"""
+            store = SubagentStore(self._chat_db_path, conversation_id)
+            return store.detail(agent_id, owner=None, run_id=run_id)
+
+        try:
+            return await asyncio.to_thread(_query)
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
+
+    async def pause_subagent(self, conversation_id: str, agent_id: str) -> dict[str, Any]:
+        """
+        由用户主动暂停运行中的子代理, 保留可恢复检查点并唤醒主智能体说明情况
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - agent_id: 要暂停的持久子代理 ID
+
+        返回:
+        - 暂停后的状态描述或不可用/冲突错误
+        """
+        from satrap.expend.plugins.satrap_coding.tools.subagent_jobs import AsyncSubagentControlTool
+        from satrap.expend.plugins.satrap_coding.tools.subagent_store import SubagentControlError
+
+        conv = self._conversations.get(conversation_id)
+        if conv is None:
+            return {"ok": False, "code": "context_unavailable", "error": "会话未在运行中，子代理已离线"}
+        manager = conv.session.tools_manager
+        tool = manager.tools.get("subagent_control")
+        guard = manager.effectiveness_guard
+        if (not isinstance(tool, AsyncSubagentControlTool) or not tool.is_enabled()
+                or (guard is not None and not guard("subagent_control"))):
+            return {"ok": False, "code": "context_unavailable", "error": "子代理控制工具当前未启用"}
+        try:
+            result = await tool.pause_by_user(agent_id)
+        except SubagentControlError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
+        self._broadcast(conv, {
+            "type": MSG_SUBAGENT_JOB_UPDATE,
+            "job_id": str(result.get("job_id") or agent_id),
+            "agent_id": agent_id,
+            "status": str(result.get("status") or "interrupted"),
+            "paused_by_user": True,
+        })
+        return result
+
+    async def _ensure_conversation_runtime(self, conversation_id: str) -> _Conversation | None:
+        """获取内存中的会话实例, 必要时按已持久化会话 ID 恢复"""
+        self._ensure_conversation_exists(conversation_id)
+        conv = self._conversations.get(conversation_id)
+        if conv is not None:
+            return conv
+        try:
+            return await self._resume_conversation(conversation_id)
+        except ValueError:
+            return None
+
+    async def get_workspace_changes(
+        self,
+        conversation_id: str,
+        *,
+        scope: str = "workspace",
+        task_id: str = "",
+        path: str = "",
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """
+        只读获取当前会话的 Git 工作区变更或按任务归属的文件变更清单
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - scope: 查询范围, 支持 workspace 或 task
+        - task_id: scope=task 时的目标任务 ID, 缺省取最近有变更的任务
+        - path: 可选相对路径筛选
+        - offset: scope=task 时的分页偏移
+
+        返回:
+        - 含变更列表, 任务摘要及可撤销状态的字典
+        """
+        if scope not in ("workspace", "task"):
+            return {"ok": False, "scope": scope, "error": "scope 仅支持 workspace 或 task"}
+        conv = await self._ensure_conversation_runtime(conversation_id)
+        if conv is None:
+            return {"ok": False, "scope": scope, "error": "会话暂不可用"}
+        from satrap.expend.plugins.satrap_coding.tools.paths import _tool_root
+        from satrap.expend.plugins.satrap_coding.tools.workspace_diff import AsyncWorkspaceDiffTool
+
+        manager = conv.session.tools_manager
+        diff_tool = manager.tools.get("workspace_diff")
+        if not isinstance(diff_tool, AsyncWorkspaceDiffTool) or not diff_tool.is_enabled():
+            return {"ok": False, "scope": scope, "error": "编程工作区工具未启用或当前模型未配置工作区"}
+
+        def _collect_tasks(root: Path) -> list[dict[str, Any]]:
+            """汇总当前工作区下最近的执行任务及可撤销状态"""
+            task_changes = diff_tool._task_changes
+            if task_changes is None:
+                return []
+            summaries: list[dict[str, Any]] = []
+            with store_for_session(conv.session).connect() as db:
+                has_runs = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'"
+                ).fetchone()
+                if has_runs is None:
+                    return []
+                rows = db.execute(
+                    "SELECT id, status, created_at FROM agent_runs WHERE scope=? ORDER BY created_at DESC LIMIT 30",
+                    (conv.session.ctx.conversation_id,),
+                ).fetchall()
+            for row in rows:
+                run_id = str(row["id"])
+                try:
+                    entries = task_changes.read(root, run_id)
+                except ValueError:
+                    continue
+                if not entries:
+                    continue
+                undoable = False
+                undone = False
+                try:
+                    undo_state = task_changes.undo(root, run_id).read()
+                    if undo_state is not None:
+                        undone = undo_state.get("receipt") is not None
+                        undoable = (
+                            not undone
+                            and not undo_state.get("pending")
+                            and not undo_state.get("blocked")
+                            and bool(undo_state.get("paths"))
+                        )
+                except (OSError, ValueError):
+                    pass
+                preview_paths = [str(item.get("new_path") or item.get("path") or "") for item in entries[:4]]
+                summaries.append({
+                    "task_id": run_id,
+                    "status": str(row["status"]),
+                    "created_at": float(row["created_at"]),
+                    "file_count": len(entries),
+                    "files_preview": [item for item in preview_paths if item],
+                    "undoable": undoable,
+                    "undone": undone,
+                })
+            return summaries
+
+        try:
+            root = await asyncio.to_thread(_tool_root, diff_tool)
+            tasks = await asyncio.to_thread(_collect_tasks, root)
+        except (OSError, ValueError) as error:
+            return {"ok": False, "scope": scope, "error": str(error), "tasks": []}
+
+        if scope == "task":
+            target_task = task_id.strip() or (str(tasks[0]["task_id"]) if tasks else "")
+            if not target_task:
+                return {
+                    "ok": True,
+                    "scope": "task",
+                    "task_id": "",
+                    "changes": [],
+                    "next_offset": None,
+                    "tasks": tasks,
+                    "undoable": False,
+                    "undone": False,
+                }
+            raw = await diff_tool.execute(path=path, scope="task", task_id=target_task, offset=offset)
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return {"ok": False, "scope": "task", "task_id": target_task, "error": raw, "tasks": tasks}
+            matched = next((item for item in tasks if item["task_id"] == target_task), None)
+            return {
+                "ok": True,
+                **parsed,
+                "tasks": tasks,
+                "undoable": bool(matched and matched["undoable"]),
+                "undone": bool(matched and matched["undone"]),
+            }
+
+        raw = await diff_tool.execute(path=path, scope="workspace")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "scope": "workspace", "error": raw, "tasks": tasks}
+        return {"ok": True, **parsed, "tasks": tasks}
+
+    @_exclusive_conversation_operation
+    async def undo_workspace_task(
+        self,
+        conversation_id: str,
+        task_id: str,
+        *,
+        operation: str = "preview",
+        preview_id: str = "",
+    ) -> dict[str, Any]:
+        """
+        由用户在前端触发预览或执行指定任务的文件安全撤销
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+        - task_id: 目标执行任务 ID
+        - operation: preview 预览或 apply 确认执行
+        - preview_id: apply 时须传入与最近预览一致的标识
+
+        返回:
+        - 含 ok, status, preview_id, files 等撤销回执的字典
+        """
+        if operation not in ("preview", "apply"):
+            return {"ok": False, "code": "invalid_request", "error": "operation 仅支持 preview 或 apply"}
+        conv = self._conversations.get(conversation_id) or await self._resume_conversation(conversation_id)
+        if conv is None:
+            return {"ok": False, "error": "会话不存在"}
+        if conv.task is not None and not conv.task.done():
+            return {"ok": False, "code": "workspace_busy", "error": "会话正在运行任务，请完成后再撤销"}
+        from satrap.expend.plugins.satrap_coding.tools.workspace_undo import AsyncWorkspaceUndoTool
+
+        undo_tool = conv.session.tools_manager.tools.get("workspace_undo")
+        if not isinstance(undo_tool, AsyncWorkspaceUndoTool) or not undo_tool.is_enabled():
+            return {"ok": False, "code": "workspace_unavailable", "error": "安全撤销工具当前未启用"}
+        return await undo_tool.run_for_user(task_id, operation=operation, preview_id=preview_id)
+
+    async def list_worktrees(self, conversation_id: str) -> dict[str, Any]:
+        """
+        列举当前会话绑定的 Git 项目下所有受管工作树状态
+
+        参数:
+        - conversation_id: 目标 Chat 会话标识
+
+        返回:
+        - 含 supported 与 worktrees 列表的字典
+        """
+        conv = await self._ensure_conversation_runtime(conversation_id)
+        if conv is None:
+            return {"ok": True, "supported": False, "worktrees": []}
+        try:
+            store, source = self._worktree_store(conv)
+        except ValueError:
+            return {"ok": True, "supported": False, "worktrees": []}
+
+        records = await asyncio.to_thread(store.list_records, source)
+
+        def _active_worktrees() -> set[str]:
+            """查询仍被未终结任务或运行中 Shell 引用的工作树 ID"""
+            active_ids: set[str] = set()
+            with store_for_session(conv.session).connect() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'").fetchone():
+                    rows = db.execute(
+                        """SELECT DISTINCT json_extract(payload, '$.origin.worktree_id') AS wid
+                        FROM agent_runs WHERE scope=? AND status NOT IN ('completed','cancelled')""",
+                        (conv.session.ctx.conversation_id,),
+                    ).fetchall()
+                    active_ids.update(str(row["wid"]) for row in rows if row["wid"])
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coding_background_jobs'").fetchone():
+                    rows = db.execute(
+                        """SELECT DISTINCT worktree_id FROM coding_background_jobs
+                        WHERE scope=? AND worktree_id IS NOT NULL AND status IN ('starting','running','cancelling','interrupted')""",
+                        (conv.session.ctx.conversation_id,),
+                    ).fetchall()
+                    active_ids.update(str(row["worktree_id"]) for row in rows if row["worktree_id"])
+            return active_ids
+
+        in_use_ids = await asyncio.to_thread(_active_worktrees)
+        worktrees = [
+            {**item, "in_use": str(item["worktree_id"]) in in_use_ids}
+            for item in records
+        ]
+        return {"ok": True, "supported": True, "worktrees": worktrees}
 
     @_exclusive_conversation_operation
     async def retry(self, conversation_id: str, think: str | None = None, *, expected_model: str | None = None) -> dict[str, Any]:
@@ -2496,6 +3394,15 @@ class ChatService:
         if not latest:
             return {"ok": False, "error": "没有可重试的轮次"}
         attachments = cast(list[dict[str, Any]] | None, latest[-1].get("attachments"))
+        metadata = latest[-1].get("response_metadata") or {}
+        worktree_id = metadata.get("worktree_id")
+        if worktree_id is not None:
+            try:
+                store, source = self._worktree_store(conv)
+                await asyncio.to_thread(store.load, worktree_id, source)
+            except (OSError, ValueError) as error:
+                logger.warning(f"[聊天重试] 工作树不可用, 会话={conversation_id}: {error}")
+                return {"ok": False, "code": "workspace_unavailable", "error": str(error)}
         try:
             img_urls, video_urls = self._attachment_media(conv, attachments)
             generation_parameters = await self._generation_parameters(conv)
@@ -2524,9 +3431,13 @@ class ChatService:
                     int(retry_turn["previous_variant"]),
                     previous_context,
                 )
-            if previous_context is None or previous_context:
-                await conv.session.ctx.del_last_chat(1)
+            await self._remove_variant_context(conv, previous_context, original_context)
             text = str(retry_turn["user_input"])
+            source = "background" if text == BACKGROUND_TURN_PROMPT else "user"
+            if source == "background":
+                self._turn_input_store(conversation_id).copy_background_for_retry(
+                    int(retry_turn["turn_id"]), int(retry_turn["previous_variant"]), int(retry_turn["variant_index"]),
+                )
             display_text = text
             if attachments:
                 att_lines = [f"[附件: {item.get('name', 'file')}]" for item in attachments]
@@ -2543,9 +3454,12 @@ class ChatService:
                     "turn_id": retry_turn["turn_id"],
                     "turn_index": retry_turn["turn_index"],
                     "variant_index": retry_turn["variant_index"],
+                    **({"turn_source": "background"} if source == "background" else {}),
+                    **({"worktree_id": worktree_id} if worktree_id else {}),
                 },
             )
-            conv.task = asyncio.ensure_future(
+            self._start_turn_task(
+                conv, retry_turn,
                 self._run_turn(
                     conv,
                     display_text,
@@ -2553,7 +3467,8 @@ class ChatService:
                     img_urls=img_urls, video_urls=video_urls,
                     context_start=context_start,
                     generation_parameters=generation_parameters,
-                )
+                    worktree_id=worktree_id,
+                ), accepting=not conv.session.command_handler._is_cmd(text), source=source,
             )
             return {
                 "ok": True,
@@ -2570,6 +3485,24 @@ class ChatService:
             if isinstance(e, asyncio.CancelledError):
                 raise
             return {"ok": False, "error": f"回退模型上下文失败: {e}"}
+
+    async def _remove_variant_context(
+        self, conv: _Conversation, delta: list[dict[str, Any]] | None, current: list[dict[str, Any]],
+    ) -> None:
+        """
+        回退一整个展示版本, 包括同一轮追加的用户和任务输入
+
+        参数:
+        - conv: 锁保护下将要切换回复版本的会话
+        - delta: 展示记录保存的该版本模型消息增量, None 表示旧记录缺少增量
+        - current: 用于确认多输入版本仍位于历史末尾的原工作流快照
+        """
+        if delta == []:
+            return
+        turns = sum(message.get("role") == "user" for message in delta or ())
+        if turns > 1 and delta is not None and current[-len(delta):] != delta:
+            raise ValueError("回复版本的多条输入与当前模型历史不匹配")
+        await conv.session.ctx.del_last_chat(max(turns, 1))
 
     @_exclusive_conversation_operation
     async def select_variant(
@@ -2590,7 +3523,7 @@ class ChatService:
         - 原有切换结果, 诊断开关不影响业务路径
         """
         from satrap.core.log.debug.capture import debug_request, record_debug
-        from satrap.core.log.debug.contracts import DebugObject
+        from satrap.core.type.debug import DebugObject
 
         with debug_request(DebugObject(self._platform_id, "local", "chat", conversation_id), "variant-" + uuid.uuid4().hex,
                            context_id=conversation_id, input_data={"turn_index": turn_index, "variant_index": variant_index}) as trace:
@@ -2640,8 +3573,7 @@ class ChatService:
         async with conv.plugin_lock:
             original_context = copy.deepcopy(conv.session.ctx.get_context())
             try:
-                if current_context is None or current_context:
-                    await conv.session.ctx.del_last_chat(1)
+                await self._remove_variant_context(conv, current_context, original_context)
                 if target_context:
                     await conv.session.ctx.add_turn_messages(target_context)
                 turn = conv.recorder.activate_variant(turn_index, variant_index)
@@ -2736,7 +3668,7 @@ class ChatService:
         - 原 Fork 结果, 诊断不复制原链路或对象开关
         """
         from satrap.core.log.debug.capture import debug_request, record_debug
-        from satrap.core.log.debug.contracts import DebugObject
+        from satrap.core.type.debug import DebugObject
 
         with debug_request(DebugObject(self._platform_id, "local", "chat", conversation_id), "fork-" + uuid.uuid4().hex,
                            context_id=conversation_id, input_data={"action": "fork", "turn_index": turn_index}) as trace:
@@ -2780,7 +3712,10 @@ class ChatService:
                 async with new_conv.plugin_lock:
                     await self._refresh_session_plugins(new_conv)
                 context_messages = src.recorder.active_context_before(turn_index)
-                copied = src.recorder.copy_turns_to(new_conv.recorder, turn_index)
+                turn_copies: dict[tuple[int, int], int] = {}
+                copied = src.recorder.copy_turns_to(new_conv.recorder, turn_index, turn_copies=turn_copies)
+                if turn_copies:
+                    self._turn_input_store(new_cid).copy_display_history(self._turn_input_store(conversation_id), turn_copies)
                 source_root = self._storage.session_artifacts(self._platform_id, conversation_id)
                 target_root = self._storage.session_artifacts(self._platform_id, new_cid)
 
@@ -2820,8 +3755,9 @@ class ChatService:
         session.command_history_enabled = session.plugin_override_store.read(session.session_id, "session.commands")["overrides"].get("command_history_enabled", False)
         session.default_agent_prompt_enabled = session.plugin_override_store.read(session.session_id, "session.agent_prompt")["overrides"].get("default_agent_prompt_enabled", session.default_agent_prompt_enabled)
         engine_overrides = session.plugin_override_store.read(session.session_id, "session.engine")["overrides"]
-        if type(engine_overrides.get("max_iterations")) is int and engine_overrides["max_iterations"] >= 1:
-            session.default_max_iterations = engine_overrides["max_iterations"]
+        max_iterations = engine_overrides.get("max_iterations")
+        if type(max_iterations) is int and max_iterations >= 0:
+            session.default_max_iterations = max_iterations
         session.plugin_model_manager = self._model_cfg
         session.storage_layout = self._storage
         session.storage_platform_id = self._platform_id
@@ -2964,12 +3900,87 @@ class ChatService:
             raise ValueError(f"路径不存在或不是目录: {path}")
         if self._is_workspace_denied(candidate):
             raise ValueError("路径位于受保护的 .satrap 数据目录内")
+        if self._default_workspace_roots_mode:
+            if not candidate.anchor:
+                raise ValueError(f"路径越出允许的工作区根目录: {path}")
+            return candidate
         if not any(
             candidate == root or candidate.is_relative_to(root)
             for root in self._workspace_roots
         ):
             raise ValueError(f"路径越出允许的工作区根目录: {path}")
         return candidate
+
+    _REMOTE_DRIVE_PREFIXES = (
+        "\\Device\\LanmanRedirector\\",
+        "\\Device\\Mup\\",
+        "\\Device\\WebDavRedirector\\",
+        "\\Device\\RdpDr\\",
+    )
+
+    def _enumerate_default_workspace_roots(self) -> tuple[Path, ...]:
+        """按需枚举本机可用工作区根目录, 对网络映射盘设短超时避免离线盘长时间阻塞。"""
+        if os.name != "nt":
+            root = Path("/").resolve()
+            return () if self._is_workspace_denied(root) else (root,)
+        import ctypes
+        import threading
+
+        kernel32 = ctypes.windll.kernel32
+        mask = int(kernel32.GetLogicalDrives())
+        local_drives: list[str] = []
+        remote_drives: list[str] = []
+        buf = ctypes.create_unicode_buffer(1024)
+        for index in range(26):
+            if not (mask & (1 << index)):
+                continue
+            drive = chr(65 + index)
+            if kernel32.QueryDosDeviceW(f"{drive}:", buf, 1024) and buf.value.startswith(self._REMOTE_DRIVE_PREFIXES):
+                remote_drives.append(drive)
+            else:
+                local_drives.append(drive)
+
+        roots: list[Path] = []
+        for drive in local_drives:
+            candidate = Path(f"{drive}:/")
+            try:
+                if candidate.is_dir() and not self._is_workspace_denied(candidate):
+                    roots.append(candidate)
+            except OSError:
+                continue
+
+        if remote_drives:
+            reachable: dict[str, bool] = {}
+            done = threading.Event()
+            remaining_count = len(remote_drives)
+            lock = threading.Lock()
+
+            def _probe(drive_letter: str) -> None:
+                nonlocal remaining_count
+                ok = False
+                try:
+                    ok = Path(f"{drive_letter}:/").is_dir()
+                except OSError:
+                    ok = False
+                with lock:
+                    reachable[drive_letter] = ok
+                    remaining_count -= 1
+                    if remaining_count <= 0:
+                        done.set()
+
+            for drive in remote_drives:
+                threading.Thread(target=_probe, args=(drive,), daemon=True).start()
+            done.wait(timeout=0.25)
+            with lock:
+                snapshot = dict(reachable)
+            for drive in remote_drives:
+                if snapshot.get(drive):
+                    candidate = Path(f"{drive}:/")
+                    if not self._is_workspace_denied(candidate):
+                        roots.append(candidate)
+
+        roots.sort(key=lambda item: str(item))
+        return tuple(roots)
 
     def _is_workspace_denied(self, path: Path) -> bool:
         """
@@ -3002,9 +4013,10 @@ class ChatService:
         - dict[str, object]: 目录浏览结果
         """
         if not path.strip():
+            default_roots = self._enumerate_default_workspace_roots() if self._default_workspace_roots_mode else self._workspace_roots
             roots = [
                 {"name": root.name or str(root), "path": str(root)}
-                for root in self._workspace_roots
+                for root in default_roots
             ]
             return {"ok": True, "path": "", "parent": None, "dirs": roots}
         try:
@@ -3026,9 +4038,12 @@ class ChatService:
                 if (
                     resolved_child.is_dir()
                     and not self._is_workspace_denied(resolved_child)
-                    and any(
-                        resolved_child == root or resolved_child.is_relative_to(root)
-                        for root in self._workspace_roots
+                    and (
+                        self._default_workspace_roots_mode
+                        or any(
+                            resolved_child == root or resolved_child.is_relative_to(root)
+                            for root in self._workspace_roots
+                        )
                     )
                 ):
                     dirs.append({"name": child.name, "path": str(resolved_child)})
@@ -3036,7 +4051,7 @@ class ChatService:
                 continue
 
         parent: str | None
-        if p in self._workspace_roots:
+        if (self._default_workspace_roots_mode and p == Path(p.anchor)) or p in self._workspace_roots:
             parent = ""
         else:
             parent = str(p.parent)
@@ -3544,6 +4559,307 @@ class ChatService:
             return {"ok": False, "error": str(e)}
         return self._plugin_update_result(await self._reconcile_chat_plugins())
 
+    def _frontend_environment(self, conversation_id: str) -> EnvironmentSnapshot | None:
+        """为前端只读与动作调用解析对应对话的工作区与会话根目录快照"""
+        cid = conversation_id.strip()
+        if not cid:
+            return None
+        conv = self._conversations.get(cid)
+        if conv is not None:
+            env = environment_snapshot(conv.session)
+            if env.session_root is not None:
+                return env
+        meta = get_conversation_meta(cid, db_path=self._display_db_path)
+        session_root = self._storage.session_root(self._platform_id, cid)
+        if meta is None and not session_root.exists():
+            return None
+        project_id = str(meta.get("project_id") or "") if meta else ""
+        return EnvironmentSnapshot(
+            session_root=session_root,
+            sandbox_root=session_root / "sandbox",
+            upload_root=session_root / "uploads",
+            artifacts_root=session_root / "artifacts",
+            scope=f"{self._platform_id}:{cid}",
+            project=project_id,
+        )
+
+    def _resolve_plugin_notify_slots(self, plugin_name: str, slots: tuple[str, ...]) -> tuple[str, ...]:
+        """将插件通知的挂载点集合过滤为该插件实际已声明的会话插槽"""
+        entry = self._plugins.catalog.get(plugin_name)
+        if entry is None or entry.frontend is None:
+            return ()
+        candidates = slots or ("chat-sidebar", "chat-dock", "chat-bar")
+        return tuple(slot for slot in candidates if slot in entry.frontend.slots)
+
+    def _schedule_plugin_frontend_push(
+        self,
+        conv: _Conversation,
+        plugin_name: str,
+        slots: tuple[str, ...] = (),
+    ) -> None:
+        """合并短时间内的插件前端刷新通知并调度防抖 WS 广播"""
+        target_slots = self._resolve_plugin_notify_slots(plugin_name, slots)
+        if not target_slots:
+            return
+        conv.pending_frontend_slots.setdefault(plugin_name, set()).update(target_slots)
+        if conv.frontend_push_task is not None and not conv.frontend_push_task.done():
+            return
+        conv.frontend_push_task = asyncio.create_task(self._flush_plugin_frontend_push(conv))
+
+    async def _flush_plugin_frontend_push(self, conv: _Conversation) -> None:
+        """防抖后拉取待刷新插件挂载点最新视图并向对话订阅者广播"""
+        try:
+            await asyncio.sleep(0.05)
+            while conv.pending_frontend_slots:
+                batch = {
+                    name: tuple(sorted(slot_set))
+                    for name, slot_set in conv.pending_frontend_slots.items()
+                    if slot_set
+                }
+                conv.pending_frontend_slots.clear()
+                for plugin_name, slot_list in batch.items():
+                    for slot in slot_list:
+                        payload = await self.get_plugin_frontend_slot(
+                            slot,
+                            conversation_id=conv.conversation_id,
+                            plugin_name=plugin_name,
+                        )
+                        items = payload.get("items") or []
+                        self._broadcast(conv, {
+                            "type": MSG_PLUGIN_FRONTEND_UPDATE,
+                            "plugin": plugin_name,
+                            "slot": slot,
+                            "item": items[0] if items else None,
+                        })
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(f"[聊天] 推送会话 {conv.conversation_id} 插件前端状态失败: {error}")
+        finally:
+            if conv.frontend_push_task is asyncio.current_task():
+                conv.frontend_push_task = None
+
+    def _bind_plugin_frontend_notifier(self, conv: _Conversation) -> None:
+        """将插件状态变更和后台探索结束通知绑定到当前会话实例"""
+        loop = asyncio.get_running_loop()
+
+        def plugin_frontend_notifier(plugin_name: str, slots: tuple[str, ...]) -> None:
+            """跨同步工具线程安全触发防抖前端广播"""
+            try:
+                if asyncio.get_running_loop() is loop:
+                    self._schedule_plugin_frontend_push(conv, plugin_name, slots)
+                    return
+            except RuntimeError:
+                pass
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self._schedule_plugin_frontend_push, conv, plugin_name, slots)
+
+        setattr(conv.session, "plugin_frontend_notifier", plugin_frontend_notifier)
+
+        def subagent_job_notifier(job_id: str, status: str) -> None:
+            """
+            在宿主循环广播当前会话的后台探索终态或用户暂停通知
+
+            参数:
+            - job_id: 会话内的后台任务标识
+            - status: 当前批次终态或暂停状态
+            """
+            if self._conversations.get(conv.conversation_id) is conv:
+                self._broadcast(conv, {
+                    "type": MSG_SUBAGENT_JOB_UPDATE,
+                    "job_id": job_id,
+                    "status": status,
+                    **({"paused_by_user": True} if ":pause:" in job_id else {}),
+                })
+
+        conv.session.subagent_job_notifier = subagent_job_notifier
+        conv.session.background_job_notifier = lambda notice: self._receive_background_job(conv, notice)
+        setattr(conv.session, "bind_subagent_workspace", lambda worktree_id, root: self._bind_subagent_workspace(conv, worktree_id, root))
+
+    def _plugin_frontend_host(
+        self,
+        name: str,
+        *,
+        catalog: PluginCatalog | None = None,
+        config_manager: PluginConfigManager | None = None,
+        conversation_id: str = "",
+    ) -> StandalonePluginHost:
+        """
+        构造供插件前端只读与动作调用使用的独立宿主容器
+
+        参数:
+        - name: 目标插件名称
+        - catalog: 可选插件目录实例
+        - config_manager: 可选配置管理器
+        - conversation_id: 可选当前对话 ID
+
+        返回:
+        - 绑定当前 Chat 存储, 模型配置与环境快照的独立宿主对象
+        """
+        conv = self._conversations.get(conversation_id) if conversation_id else None
+        notifier = cast("Callable[[str, tuple[str, ...]], None] | None", getattr(conv.session, "plugin_frontend_notifier", None)) if conv is not None else None
+        return StandalonePluginHost(
+            name,
+            _storage_layout=self._storage,
+            _model_reader=self._model_cfg,
+            _config_manager=config_manager or PluginConfigManager(),
+            _catalog=catalog or self._plugins.catalog,
+            _environment=self._frontend_environment(conversation_id),
+            _ui_notifier=notifier,
+        )
+
+    def _resolve_frontend_model(self, model_config: str, conversation_id: str) -> str:
+        """解析前端上下文当前对应的逻辑模型配置名"""
+        explicit = model_config.strip()
+        if explicit:
+            return explicit
+        if conversation_id and conversation_id in self._conversations:
+            conv = self._conversations[conversation_id]
+            return str(getattr(conv.session, "model_config", "") or conv.model or "")
+        return str(self._settings.read()["default_model"] or "")
+
+    async def get_plugin_frontend_slot(
+        self,
+        slot: str,
+        *,
+        conversation_id: str = "",
+        model_config: str = "",
+        plugin_name: str = "",
+    ) -> dict[str, Any]:
+        """
+        读取所有已启用且声明了指定挂载点的 Chat 插件前端数据
+
+        参数:
+        - slot: 目标挂载点名称
+        - conversation_id: 可选当前对话 ID
+        - model_config: 可选当前模型配置名
+        - plugin_name: 可选限定查询的单个插件名
+
+        返回:
+        - 含挂载点名称, 模型名与插件渲染条目列表的字典
+        """
+        if slot not in FRONTEND_SLOTS:
+            raise ValueError(f"不支持的前端挂载点: {slot}")
+        resolved_model = self._resolve_frontend_model(model_config, conversation_id)
+        mgr = PluginConfigManager()
+        specs = {spec.name: spec for spec in self._plugins.resolve_specs(mgr)}
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=resolved_model,
+            session_type="chat",
+        )
+        items: list[dict[str, Any]] = []
+        if plugin_name:
+            target = self._plugins.catalog.get(plugin_name)
+            entries = [target] if target is not None else []
+        else:
+            entries = self._plugins.catalog.scan()
+        for entry in entries:
+            if entry.frontend is None or slot not in entry.frontend.slots:
+                continue
+            spec = specs.get(entry.name)
+            if spec is None or not spec.enabled:
+                continue
+            config = mgr.load_global(entry.name, entry.config_schema)
+            host = self._plugin_frontend_host(entry.name, config_manager=mgr, conversation_id=conversation_id)
+            state_result = await asyncio.to_thread(
+                PluginFrontendRuntime.read_slot_state,
+                entry,
+                context,
+                config=config,
+                plugin_host=host,
+            )
+            sidebar_panels = entry.frontend.sidebar_panels
+            has_multi_panels = len(sidebar_panels) > 1 or any(panel.id for panel in sidebar_panels)
+            items.append({
+                "plugin": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                **({"sidebar": entry.frontend.sidebar.to_payload()} if entry.frontend.sidebar is not None else {}),
+                **({"sidebar_panels": [panel.to_payload() for panel in sidebar_panels]} if has_multi_panels else {}),
+                "components": [comp.to_payload() for comp in entry.frontend.slots[slot]],
+                "actions": {act_name: act.to_payload() for act_name, act in entry.frontend.actions.items()},
+                "data": state_result.get("data", {}),
+                **({"error": state_result["error"]} if "error" in state_result else {}),
+            })
+        return {
+            "ok": True,
+            "slot": slot,
+            "model_config": resolved_model,
+            "items": items,
+        }
+
+    async def invoke_plugin_frontend_action(
+        self,
+        name: str,
+        action: str,
+        params: Mapping[str, Any],
+        *,
+        slot: str = "chat-bar",
+        conversation_id: str = "",
+        model_config: str = "",
+    ) -> dict[str, Any]:
+        """
+        触发 Chat 已启用插件的声明式前端动作, 配置更新时热同步活动会话
+
+        参数:
+        - name: 插件名称
+        - action: 动作名称
+        - params: 前端提交的参数字典
+        - slot: 触发来源挂载点
+        - conversation_id: 可选当前对话 ID
+        - model_config: 可选当前模型配置名
+
+        返回:
+        - 含 ok, message, config_updated, 最新 data 及可选 runtime 的字典
+        """
+        if slot not in FRONTEND_SLOTS:
+            raise ValueError(f"不支持的前端挂载点: {slot}")
+        entry = self._plugins.catalog.get(name)
+        if entry is None:
+            raise KeyError(f"插件不存在: {name}")
+        mgr = PluginConfigManager()
+        specs = {spec.name: spec for spec in self._plugins.resolve_specs(mgr)}
+        spec = specs.get(name)
+        if spec is None or not spec.enabled:
+            raise ValueError(f"插件未启用: {name}")
+        resolved_model = self._resolve_frontend_model(model_config, conversation_id)
+        context = FrontendViewContext(
+            slot=slot,
+            conversation_id=conversation_id,
+            model_config=resolved_model,
+            session_type="chat",
+        )
+        config = mgr.load_global(name, entry.config_schema)
+        host = self._plugin_frontend_host(name, config_manager=mgr, conversation_id=conversation_id)
+        result = await asyncio.to_thread(
+            PluginFrontendRuntime.invoke_action,
+            entry,
+            action,
+            params,
+            context,
+            config=config,
+            plugin_host=host,
+        )
+        runtime_payload: dict[str, Any] | None = None
+        if result.get("config_updated"):
+            runtime = await self._reconcile_chat_plugins(plugin_name=name)
+            runtime_payload = self._plugin_update_result(runtime)
+        if conversation_id and conversation_id in self._conversations and entry.frontend is not None:
+            sibling_slots = tuple(
+                candidate for candidate in ("chat-sidebar", "chat-dock", "chat-bar")
+                if candidate != slot and candidate in entry.frontend.slots
+            )
+            if sibling_slots:
+                self._schedule_plugin_frontend_push(self._conversations[conversation_id], name, sibling_slots)
+        return {
+            "ok": bool(result.get("ok", True)),
+            "plugin": name,
+            **result,
+            **({"runtime": runtime_payload} if runtime_payload is not None else {}),
+        }
+
     # ---------- 记忆管理 ----------
 
     def list_memories(self, scope: str) -> dict[str, Any]:
@@ -3700,6 +5016,10 @@ class ChatService:
         if operation and operation.state == "cancelling":
             return {"ok": False, "error": "任务正在取消"}
         was_running = operation is None or operation.state == "running"
+        if conv is not None:
+            conv.wake_paused = True
+            if conv.turn_input is not None:
+                conv.turn_input.seal()
         if operation:
             operation.state = "cancelling"
         task.cancel()
@@ -3711,6 +5031,7 @@ class ChatService:
             if operation and self._operations.get(conversation_id) is operation:
                 self._operations.pop(conversation_id)
         if conv and was_running:
+            self._discard_turn_inputs(conv)
             completed = conv.recorder.end_turn("", response_metadata={"model": conv.model, "model_id": conv.model_id}) or {}
             self._broadcast(conv, {"type": MSG_TURN_DONE, "answer": "", **completed})
         logger.info(f"[聊天] 会话 {conversation_id} 已取消")

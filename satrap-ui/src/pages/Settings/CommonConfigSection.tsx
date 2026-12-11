@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Copy, FileText, RefreshCw, Save, Server, Wand2 } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Field, IconButton, Input, Skeleton, toast } from '@/components/kit';
+import { copyTextToClipboard } from '@/utils/clipboard';
+import { Badge, Button, Field, IconButton, Input, NumericInput, Skeleton, toast } from '@/components/kit';
 import { Banner, ConfirmDialog, SectionCard } from './shared';
 import { initialCommonConfig, type CommonConfig } from './types';
 
@@ -18,7 +19,7 @@ interface Props {
   saving: boolean;
   onChange: (value: CommonConfig) => void;
   onSave: () => Promise<boolean>;
-  onReload: () => void;
+  onReload: () => Promise<boolean>;
   onCreateDefault: () => Promise<boolean>;
   onDirty: (dirty: boolean) => void;
   register: (actions: { save: () => Promise<boolean>; undo: () => void }) => void;
@@ -80,14 +81,16 @@ export function CommonConfigSection(props: Props) {
 
   useEffect(() => { register({ save: performSave, undo }); }, [register, performSave, undo]);
 
-  const reload = useCallback(() => {
+  const reload = useCallback(async () => {
     setRefreshing(true);
     setConfirmReload(false);
-    onReload();
-    window.setTimeout(() => {
+    try {
+      const ok = await onReload();
+      if (ok) toast.success('已重新读取配置文件');
+      else toast.error('重新读取配置文件失败');
+    } finally {
       setRefreshing(false);
-      toast.success('已重新读取配置文件');
-    }, 500);
+    }
   }, [onReload]);
 
   const createDefault = async () => {
@@ -102,7 +105,7 @@ export function CommonConfigSection(props: Props) {
         {dirty && <Badge tone="orange" dot>有未保存修改</Badge>}
         {loading && <Badge tone="neutral" dot>读取中…</Badge>}
         <Button variant="ghost" size="sm" icon={<RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin-slow')} />}
-          loading={refreshing} disabled={loading || saving} onClick={() => (dirty ? setConfirmReload(true) : reload())}>重新读取</Button>
+          loading={refreshing} disabled={loading || saving} onClick={() => (dirty ? setConfirmReload(true) : void reload())}>重新读取</Button>
       </>}>
 
       <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-line bg-glass px-3.5 py-2.5">
@@ -112,7 +115,11 @@ export function CommonConfigSection(props: Props) {
         <span className="flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
           <FileText className="h-3.5 w-3.5 flex-none" />
           <code className="truncate font-mono text-[11.5px] text-fg-2" title={path || undefined}>{path || '尚未读取配置路径'}</code>
-          {path && <IconButton label="复制配置文件路径" size="sm" className="!h-6 !w-6" onClick={() => { void navigator.clipboard?.writeText(path); toast.success('路径已复制'); }}>
+          {path && <IconButton label="复制配置文件路径" size="sm" className="!h-6 !w-6" onClick={() => {
+            void copyTextToClipboard(path)
+              .then(() => toast.success('路径已复制'))
+              .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
+          }}>
             <Copy className="h-3 w-3" />
           </IconButton>}
         </span>
@@ -151,32 +158,32 @@ export function CommonConfigSection(props: Props) {
             <Input value={draft.host} disabled={disabled} onChange={(event) => set('host', event.target.value)} placeholder="127.0.0.1" />
           </Field>
           <Field label="API Port" required error={errors.port} hint={errors.port ? undefined : '后端 HTTP API 监听端口'}>
-            <Input type="number" min={1} max={65535} value={draft.port} disabled={disabled}
-              onChange={(event) => set('port', Number(event.target.value))} />
+            <NumericInput min={1} max={65535} step={1} value={draft.port} disabled={disabled}
+              onValueChange={(next) => { if (next !== undefined) set('port', next); }} />
           </Field>
           <Field label="默认会话类型" required error={errors.defaultSessionType} hint="新会话未指定时使用的会话类, 例如 agent">
             <Input value={draft.defaultSessionType} disabled={disabled} onChange={(event) => set('defaultSessionType', event.target.value)} />
           </Field>
           <Field label="最大会话数" error={errors.maxSessions} hint="同时存在的会话上限, 超出后最久未活跃的会话会被回收">
-            <Input type="number" min={1} value={draft.maxSessions} disabled={disabled}
-              onChange={(event) => set('maxSessions', Number(event.target.value))} />
+            <NumericInput min={1} step={1} value={draft.maxSessions} disabled={disabled}
+              onValueChange={(next) => { if (next !== undefined) set('maxSessions', next); }} />
           </Field>
           <Field label="会话闲置超时 (秒)" error={errors.idleTimeout} hint="超过该时间没有消息的会话会进入休眠">
-            <Input type="number" min={1} value={draft.idleTimeout} disabled={disabled}
-              onChange={(event) => set('idleTimeout', Number(event.target.value))} />
+            <NumericInput min={1} step={1} value={draft.idleTimeout} disabled={disabled}
+              onValueChange={(next) => { if (next !== undefined) set('idleTimeout', next); }} />
           </Field>
           <Field label="单轮会话限时 (秒)" error={errors.sessionTimeout} hint="留空表示无限制; 包含模型调用、工具执行与审批等待">
-            <Input type="number" min={0.1} step="any" placeholder="无限制" disabled={disabled}
+            <NumericInput allowEmpty min={0.1} step="any" placeholder="无限制" disabled={disabled}
               value={draft.sessionTimeout === null ? '' : draft.sessionTimeout}
-              onChange={(event) => set('sessionTimeout', event.target.value === '' ? null : Number(event.target.value))} />
+              onValueChange={(next) => set('sessionTimeout', next === undefined ? null : next)} />
           </Field>
           <Field label="限流速率 (次/秒)" error={errors.rateLimit} hint="每个平台用户每秒允许发起的新请求数">
-            <Input type="number" min={1} value={draft.rateLimit} disabled={disabled}
-              onChange={(event) => set('rateLimit', Number(event.target.value))} />
+            <NumericInput min={1} step={1} value={draft.rateLimit} disabled={disabled}
+              onValueChange={(next) => { if (next !== undefined) set('rateLimit', next); }} />
           </Field>
           <Field label="限流突发数" error={errors.rateBurst} hint={errors.rateBurst ? undefined : '允许短时间超过速率的请求数, 应不小于限流速率'}>
-            <Input type="number" min={1} value={draft.rateBurst} disabled={disabled}
-              onChange={(event) => set('rateBurst', Number(event.target.value))} />
+            <NumericInput min={1} step={1} value={draft.rateBurst} disabled={disabled}
+              onValueChange={(next) => { if (next !== undefined) set('rateBurst', next); }} />
           </Field>
         </div>
       </>)}
@@ -208,7 +215,7 @@ export function CommonConfigSection(props: Props) {
       </div>
 
       <ConfirmDialog open={confirmReload} onClose={() => setConfirmReload(false)} danger confirmLabel="放弃修改并读取"
-        title="放弃未保存的修改?" description="重新读取会丢弃当前表单中的所有改动。" onConfirm={reload}>
+        title="放弃未保存的修改?" description="重新读取会丢弃当前表单中的所有改动。" onConfirm={() => void reload()}>
         <p className="text-sm text-fg-2">已保存的配置文件不会被修改。</p>
       </ConfirmDialog>
     </SectionCard>

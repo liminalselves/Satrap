@@ -478,7 +478,9 @@ def test_explicit_retry_only_for_uncertain_tool(tmp_path):
         store.authorize_retry(run, "tool:0:0")
     store.update(run, status="needs_attention")
     store.authorize_retry(run, "tool:0:0")
-    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "retry"
+    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "approved_retry"
+    store.consume_retry(run, "tool:0:0")
+    assert _must_step(store, run, "tool:0:0")["recovery_policy"] == "manual"
     store.abort(run)
     assert store.get(run)["status"] == "cancelled"
 
@@ -827,6 +829,35 @@ def test_archive_preserves_requests_and_rejects_foreign_body(tmp_path):
     with pytest.raises(ValueError):
         restore_session_domain(store.database, "a", snapshot)
 
+
+def test_turn_inputs_commit_with_model_step_and_survive_archive(tmp_path):
+    """补充输入原子绑定模型步骤, 归档删除和恢复保持其消费关系"""
+    from satrap.core.framework.Base.execution.inbox import TurnInput, TurnInputLease, TurnInputStore
+
+    store = RunStore(tmp_path / "turn-inputs.db", "a_main")
+    inbox = TurnInputStore(store)
+    run = store.create({}, "context", "config")
+    item = TurnInput("user:steer", "user_steer", "补充消息", 4, 1)
+    assert inbox.enqueue(item)
+    lease = TurnInputLease(store.scope, 4, 1, lambda _: None)
+    actual = request([item.model_message()])
+    wrong = TurnInput("missing", "user_steer", "不存在", 4, 1)
+    with pytest.raises(RunConflictError):
+        store.start_model_step(run, "model:0", actual, inputs=(item, wrong), input_lease=lease)
+    assert store.step(run, "model:0") is None
+    assert inbox.pending(4, 1) == [item]
+
+    store.start_model_step(run, "model:0", actual, inputs=(item,), input_lease=lease)
+    assert inbox.pending(4, 1) == []
+    archived = snapshot_session_domain(store.database, "a")
+    delete_session_domain_rows(store.database, "a")
+    assert inbox.history([4]) == []
+    restore_session_domain(store.database, "a", archived)
+    replayed = inbox.saved_step(run, "model:0")
+    assert [item.model_message() for item in replayed] == actual["messages"]
+    assert replayed[0].public()["status"] == "applied"
+
+
 def test_pagination_stable_ties_scope_filters_and_no_payload_reads(tmp_path):
     store = RunStore(tmp_path / "p.db", "a")
     runs = [store.create({"secret": "正文"}, "c", "f") for _ in range(43)]
@@ -857,7 +888,8 @@ def test_pagination_stable_ties_scope_filters_and_no_payload_reads(tmp_path):
 
 @pytest.mark.parametrize("module,names,policy", [
     (coding_tools, ("ReadFileTool", "ListDirTool", "GlobFilesTool", "GrepFilesTool"), "retry"),
-    (coding_tools, ("WriteFileTool", "EditFileTool", "SearchReplaceTool", "TodoWriteTool", "AskUserTool", "ShellTool", "SubAgentTool"), "manual"),
+    (coding_tools, ("WriteFileTool", "EditFileTool", "SearchReplaceTool", "ApplyPatchTool",
+                    "TodoWriteTool", "AskUserTool", "ShellTool", "SubAgentTool"), "manual"),
     (base_tools, ("ReadDocumentTool",), "retry"),
     (memory_tools, ("ListMemoriesTool", "GetMemoryTool"), "retry"),
     (memory_tools, ("AddMemoryTool", "UpdateMemoryTool", "DeleteMemoryTool"), "manual"),

@@ -6,7 +6,9 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   Gauge,
+  GitBranch,
   GitFork,
   Loader2,
   RotateCcw,
@@ -15,6 +17,8 @@ import {
 } from 'lucide-react';
 import type { ToolCall } from '@/api/chat';
 import { CopyButton } from '@/components/ui/CopyButton';
+import { Collapse } from '@/components/kit/Collapse';
+import { Button } from '@/components/ui/Button';
 import { Logo } from '@/components/common/Logo';
 import { cn } from '@/utils/cn';
 import { MediaAttachment } from './MediaAttachment';
@@ -24,10 +28,16 @@ import type { ChatMessage } from './types';
 
 const LazyMarkdownContent = lazy(() => import('./MarkdownContent'));
 
-const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+const MarkdownContent = memo(function MarkdownContent({
+  content,
+  streaming,
+}: {
+  content: string;
+  streaming?: boolean;
+}) {
   return (
     <Suspense fallback={<div className="markdown-body whitespace-pre-wrap">{content}</div>}>
-      <LazyMarkdownContent content={content} />
+      <LazyMarkdownContent content={content} streaming={streaming} />
     </Suspense>
   );
 });
@@ -58,19 +68,38 @@ function ToolStatusIcon({ success }: { success: boolean | null }) {
   return <XCircle className="h-3 w-3 text-red" />;
 }
 
-function ToolChipRow({ tools }: { tools: ToolCall[] }) {
+function ToolChipRow({
+  tools,
+  onOpenSubagent,
+}: {
+  tools: ToolCall[];
+  onOpenSubagent?: (agentId?: string) => void;
+}) {
   return (
     <div className="flex w-full max-w-full flex-wrap gap-1.5">
-      {tools.map((tool, index) => (
-        <div
-          key={tool.call_id || `${tool.seq}-${index}`}
-          className="tint-teal inline-flex max-w-full items-center gap-2 rounded-full border border-[rgb(var(--tint)/0.2)] bg-[rgb(var(--tint)/0.08)] py-1 pl-1.5 pr-2.5 text-xs"
-        >
-          <span className="grid h-5 w-5 flex-none place-items-center rounded-full bg-[rgb(var(--tint)/0.16)] text-tint"><Wrench className="h-3 w-3" /></span>
-          <span className="truncate font-mono font-medium text-fg">{tool.name}</span>
-          <ToolStatusIcon success={tool.success} />
-        </div>
-      ))}
+      {tools.map((tool, index) => {
+        const isSubagent = tool.name === 'subagent' || tool.name === 'subagent_control';
+        return (
+          <div
+            key={tool.call_id || `${tool.seq}-${index}`}
+            className="tint-teal inline-flex max-w-full items-center gap-2 rounded-full border border-[rgb(var(--tint)/0.2)] bg-[rgb(var(--tint)/0.08)] py-1 pl-1.5 pr-2.5 text-xs"
+          >
+            <span className="grid h-5 w-5 flex-none place-items-center rounded-full bg-[rgb(var(--tint)/0.16)] text-tint"><Wrench className="h-3 w-3" /></span>
+            <span className="truncate font-mono font-medium text-fg">{tool.name}</span>
+            <ToolStatusIcon success={tool.success} />
+            {isSubagent && onOpenSubagent && (
+              <button
+                type="button"
+                onClick={() => onOpenSubagent()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[rgb(var(--rgb-accent)/0.14)] px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-[rgb(var(--rgb-accent)/0.24)]"
+              >
+                <Cpu className="h-3 w-3" />
+                查看子代理
+              </button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -125,31 +154,40 @@ function formatTokenCountWithUnit(value: number | null | undefined): string {
 }
 
 function ContextStatsPanel({ stats }: { stats: NonNullable<ChatMessage['contextStats']> }) {
+  const [open, setOpen] = useState(false);
   const last = stats.last_request;
   const displayInput = last.api_input_tokens ?? last.effective_input_tokens;
   return (
-    <details className="surface w-full max-w-xl px-3 py-2 text-xs">
-      <summary className="flex cursor-pointer select-none items-center gap-1.5 text-fg-3">
-        <Gauge className="h-3.5 w-3.5" />
+    <div className="w-full max-w-xl rounded-xl border border-line bg-glass px-3 py-2 text-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full cursor-pointer select-none items-center gap-1.5 text-left text-fg-3 transition-colors hover:text-fg-2"
+      >
+        <Gauge className="h-3.5 w-3.5 shrink-0" />
         <span className="num">上下文 {formatTokenCount(displayInput)} Token</span>
         <span>·</span>
         <span>{CONTEXT_STRATEGY_LABELS[last.strategy] ?? last.strategy}</span>
         {last.compressed && <span className="text-orange">· 已压缩</span>}
-      </summary>
-      <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-fg-2 sm:grid-cols-3">
-        <span>API 输入: {formatTokenCount(last.api_input_tokens)}</span>
-        <span>API 输出: {formatTokenCount(last.api_output_tokens)}</span>
-        <span>本轮总量: {formatTokenCount(stats.total_api_tokens)}</span>
-        <span>末次缓存命中: {formatTokenCountWithUnit(last.api_cached_tokens)}</span>
-        <span>本轮累计缓存命中: {formatTokenCountWithUnit(stats.total_api_cached_tokens)}</span>
-        <span>模型请求: {stats.request_count}</span>
-        <span>完整历史: {last.original_turns} 轮</span>
-        <span>实际发送: {last.prepared_turns} 轮</span>
-        <span>发送前计数: {TOKEN_SOURCE_LABELS[last.preflight_token_source] ?? last.preflight_token_source}</span>
-        <span>发送前估算: {formatTokenCount(last.effective_input_tokens)}</span>
-        <span>历史预算: {formatTokenCount(last.history_budget)}</span>
-      </div>
-    </details>
+        <ChevronDown className={cn('ml-auto h-3.5 w-3.5 shrink-0 text-fg-4 transition-transform duration-300', open && 'rotate-180')} />
+      </button>
+      <Collapse open={open}>
+        <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-fg-2 sm:grid-cols-3">
+          <span>API 输入: {formatTokenCount(last.api_input_tokens)}</span>
+          <span>API 输出: {formatTokenCount(last.api_output_tokens)}</span>
+          <span>本轮总量: {formatTokenCount(stats.total_api_tokens)}</span>
+          <span>末次缓存命中: {formatTokenCountWithUnit(last.api_cached_tokens)}</span>
+          <span>本轮累计缓存命中: {formatTokenCountWithUnit(stats.total_api_cached_tokens)}</span>
+          <span>模型请求: {stats.request_count}</span>
+          <span>完整历史: {last.original_turns} 轮</span>
+          <span>实际发送: {last.prepared_turns} 轮</span>
+          <span>发送前计数: {TOKEN_SOURCE_LABELS[last.preflight_token_source] ?? last.preflight_token_source}</span>
+          <span>发送前估算: {formatTokenCount(last.effective_input_tokens)}</span>
+          <span>历史预算: {formatTokenCount(last.history_budget)}</span>
+        </div>
+      </Collapse>
+    </div>
   );
 }
 
@@ -195,6 +233,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry,
   onFork,
   onSelectVariant,
+  onOpenSubagent,
 }: {
   message: ChatMessage;
   conversationId: string;
@@ -202,6 +241,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry?: () => void;
   onFork?: (turnIndex: number) => void;
   onSelectVariant?: (turnIndex: number, variantIndex: number) => void;
+  onOpenSubagent?: (agentId?: string) => void;
 }) {
   const isUser = message.role === 'user';
   const variants = useMemo(
@@ -260,7 +300,33 @@ export const MessageBubble = memo(function MessageBubble({
     </div>
   );
 
+  if (isUser && message.turnSource === 'background') {
+    return (
+      <div
+        data-message-id={message.id}
+        data-turn-source="background"
+        className="chat-message-item flex justify-center py-0.5"
+      >
+        <div className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-full border border-line/70 bg-glass px-3 py-1 text-[11px] text-fg-2">
+          <Cpu className="h-3.5 w-3.5 text-teal" />
+          <span>后台任务已完成 · 自动续跑</span>
+          {message.worktreeId && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-fg-3">
+              <GitBranch className="h-2.5 w-2.5" />
+              {message.worktreeId.slice(0, 8)}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (isUser) {
+    const steerStatusLabel: Record<string, { text: string; cls: string }> = {
+      queued: { text: '排队中', cls: 'bg-[rgb(var(--rgb-accent)/0.14)] text-accent border-[rgb(var(--rgb-accent)/0.3)]' },
+      applied: { text: '已应用', cls: 'bg-[rgb(var(--rgb-teal)/0.14)] text-teal border-[rgb(var(--rgb-teal)/0.3)]' },
+      discarded: { text: '已忽略', cls: 'bg-surface-2 text-fg-4 border-line/60' },
+    };
     return (
       <div data-message-id={message.id} className="chat-message-item group flex justify-end">
         <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5 sm:max-w-[78%]">
@@ -275,6 +341,31 @@ export const MessageBubble = memo(function MessageBubble({
             <div className="rounded-[20px] rounded-br-md border border-[rgb(var(--rgb-accent)/0.35)] bg-[linear-gradient(135deg,rgb(var(--rgb-accent)/0.88),rgb(var(--rgb-accent)/0.66))] px-4 py-2.5 text-[14.5px] leading-7 text-white whitespace-pre-wrap break-words shadow-[0_10px_30px_-12px_rgb(var(--rgb-accent)/0.8),inset_0_1px_0_rgba(255,255,255,0.25)]">
               {message.content}
               {message.streaming && <span className="chat-caret" aria-hidden />}
+            </div>
+          )}
+          {message.worktreeId && (
+            <div className="inline-flex items-center gap-1 rounded-full border border-line/70 bg-glass px-2 py-0.5 text-[10.5px] text-fg-3">
+              <GitBranch className="h-3 w-3 text-teal" />
+              <span>独立 Worktree</span>
+              <span className="font-mono">{message.worktreeId.slice(0, 8)}</span>
+            </div>
+          )}
+          {message.turnInputs && message.turnInputs.length > 0 && (
+            <div className="flex max-w-full flex-col items-end gap-1" data-turn-inputs>
+              {message.turnInputs.map((input) => {
+                const badge = steerStatusLabel[input.status] ?? steerStatusLabel.queued;
+                return (
+                  <div
+                    key={input.input_id}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-line/70 bg-glass px-2.5 py-1 text-[11.5px] text-fg-2"
+                  >
+                    <span className={cn('shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] leading-none', badge.cls)}>
+                      {badge.text}
+                    </span>
+                    <span className="truncate">{input.text}</span>
+                  </div>
+                );
+              })}
             </div>
           )}
           {actions}
@@ -305,12 +396,12 @@ export const MessageBubble = memo(function MessageBubble({
                 return <ThinkingBlock key={`thinking-${group.index}`} thinking={group.content} live={message.streaming && group.index === message.segments!.length - 1} />;
               }
               if (group.type === 'tools') {
-                return <ToolChipRow key={`tools-${group.index}`} tools={group.tools} />;
+                return <ToolChipRow key={`tools-${group.index}`} tools={group.tools} onOpenSubagent={onOpenSubagent} />;
               }
               const isLastGroup = group.index === message.segments!.length - 1;
               return (
                 <div key={`content-${group.index}`} className="min-w-0 max-w-full text-[14.5px] leading-7 text-fg break-words">
-                  <MarkdownContent content={group.content} />
+                  <MarkdownContent content={group.content} streaming={Boolean(message.streaming && isLastGroup)} />
                   {message.streaming && isLastGroup && <span className="chat-caret" aria-hidden />}
                 </div>
               );
@@ -323,11 +414,11 @@ export const MessageBubble = memo(function MessageBubble({
               <ThinkingBlock thinking={message.thinking} live={message.streaming && !message.content} />
             )}
             {message.toolCalls && message.toolCalls.length > 0 && (
-              <ToolChipRow tools={message.toolCalls} />
+              <ToolChipRow tools={message.toolCalls} onOpenSubagent={onOpenSubagent} />
             )}
             {hasContent && (
               <div className="min-w-0 max-w-full text-[14.5px] leading-7 text-fg break-words">
-                <MarkdownContent content={message.content} />
+                <MarkdownContent content={message.content} streaming={Boolean(message.streaming)} />
                 {message.streaming && <span className="chat-caret" aria-hidden />}
               </div>
             )}
@@ -355,6 +446,48 @@ export const MessageBubble = memo(function MessageBubble({
   );
 });
 
+export const ChatMessageList = memo(function ChatMessageList({
+  messages,
+  conversationId,
+  hasOlder,
+  onLoadOlder,
+  onRetry,
+  onFork,
+  onSelectVariant,
+  onOpenSubagent,
+}: {
+  messages: ChatMessage[];
+  conversationId: string;
+  hasOlder?: boolean;
+  onLoadOlder: () => void;
+  onRetry: () => void;
+  onFork: (turnIndex: number) => void;
+  onSelectVariant: (turnIndex: number, variantIndex: number) => void;
+  onOpenSubagent?: (agentId?: string) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-6 md:gap-7">
+      {hasOlder && (
+        <div className="flex justify-center">
+          <Button variant="ghost" size="sm" onClick={onLoadOlder}>加载更早消息</Button>
+        </div>
+      )}
+      {messages.map((msg, idx) => (
+        <MessageBubble
+          key={msg.renderKey ?? msg.id}
+          message={msg}
+          conversationId={conversationId}
+          isLast={idx === messages.length - 1}
+          onRetry={onRetry}
+          onFork={onFork}
+          onSelectVariant={onSelectVariant}
+          onOpenSubagent={onOpenSubagent}
+        />
+      ))}
+    </div>
+  );
+});
+
 const SUGGESTIONS: { title: string; desc: string; tint: 'accent' | 'orange' | 'purple' | 'teal' }[] = [
   { title: '解释一段代码', desc: '粘贴代码, 逐行说明它做了什么', tint: 'accent' },
   { title: '排查一个报错', desc: '附上堆栈, 定位可能原因', tint: 'orange' },
@@ -363,7 +496,7 @@ const SUGGESTIONS: { title: string; desc: string; tint: 'accent' | 'orange' | 'p
 ];
 
 // 空会话欢迎页 (对齐预览)
-export function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) => void }) {
+export const EmptyWelcome = memo(function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) => void }) {
   return (
     <div className="mx-auto flex h-full max-w-2xl flex-col items-center justify-center px-4 pb-8 text-center md:px-6">
       <div className="relative mb-6 animate-rise">
@@ -388,4 +521,4 @@ export function EmptyWelcome({ onPromptClick }: { onPromptClick: (text: string) 
       </div>
     </div>
   );
-}
+});

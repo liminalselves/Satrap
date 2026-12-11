@@ -13,7 +13,7 @@
   padding: 1px;
   pointer-events: none;
   z-index: 2;
-  background: radial-gradient(180px circle at var(--mouse-x, -999px) var(--mouse-y, -999px), var(--rim-color, var(--glass-highlight)), transparent 70%);
+  background: radial-gradient(180px circle at var(--mx, var(--mouse-x, -999px)) var(--my, var(--mouse-y, -999px)), var(--rim-color, var(--glass-highlight)), transparent 70%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
@@ -21,6 +21,7 @@
   transition: opacity var(--dur-3) var(--ease-standard);
 }
 .glass-hovering > .glass-rim { opacity: 1; }
+[data-near='1'] > .glass-rim,
 .glass-nearby > .glass-rim { opacity: 0.6; }
 .glass-card-accent { --rim-color: rgb(var(--rgb-accent) / var(--rim-alpha)); }
 .glass-card-purple { --rim-color: rgb(var(--rgb-purple) / var(--rim-alpha)); }
@@ -42,10 +43,95 @@
 
 .num { font-variant-numeric: tabular-nums; }
 
-/* 滚动区域上下边缘渐隐 */
+/* 滚动区域边缘渐隐: 默认 20px, 多段缓动直接将滚动内容融进底层玻璃背景, 到达边界时由 data-at-* 恢复清晰 */
 .fade-edges {
-  -webkit-mask: linear-gradient(180deg, transparent, #000 14px, #000 calc(100% - 14px), transparent);
-  mask: linear-gradient(180deg, transparent, #000 14px, #000 calc(100% - 14px), transparent);
+  --fade-top: 20px;
+  --fade-bottom: 20px;
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    transparent 0,
+    rgb(0 0 0 / 0.08) calc(var(--fade-top) * 0.18),
+    rgb(0 0 0 / 0.34) calc(var(--fade-top) * 0.44),
+    rgb(0 0 0 / 0.74) calc(var(--fade-top) * 0.72),
+    #000 var(--fade-top),
+    #000 calc(100% - var(--fade-bottom)),
+    rgb(0 0 0 / 0.74) calc(100% - var(--fade-bottom) * 0.72),
+    rgb(0 0 0 / 0.34) calc(100% - var(--fade-bottom) * 0.44),
+    rgb(0 0 0 / 0.08) calc(100% - var(--fade-bottom) * 0.18),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    transparent 0,
+    rgb(0 0 0 / 0.08) calc(var(--fade-top) * 0.18),
+    rgb(0 0 0 / 0.34) calc(var(--fade-top) * 0.44),
+    rgb(0 0 0 / 0.74) calc(var(--fade-top) * 0.72),
+    #000 var(--fade-top),
+    #000 calc(100% - var(--fade-bottom)),
+    rgb(0 0 0 / 0.74) calc(100% - var(--fade-bottom) * 0.72),
+    rgb(0 0 0 / 0.34) calc(100% - var(--fade-bottom) * 0.44),
+    rgb(0 0 0 / 0.08) calc(100% - var(--fade-bottom) * 0.18),
+    transparent 100%
+  );
+}
+.fade-edges-sm { --fade-top: 12px; --fade-bottom: 12px; }
+.fade-edges-lg { --fade-top: 28px; --fade-bottom: 44px; }
+.fade-edges-top { --fade-top: 24px; --fade-bottom: 0px; }
+.fade-edges-bottom { --fade-top: 0px; --fade-bottom: 24px; }
+.fade-edges[data-at-top='1'],
+.fade-edges-top[data-at-top='1'] { --fade-top: 0px; }
+.fade-edges[data-at-bottom='1'],
+.fade-edges-bottom[data-at-bottom='1'] { --fade-bottom: 0px; }
+
+.fade-edges-x {
+  --fade-left: 16px;
+  --fade-right: 16px;
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    rgb(0 0 0 / 0.28) calc(var(--fade-left) * 0.35),
+    #000 var(--fade-left),
+    #000 calc(100% - var(--fade-right)),
+    rgb(0 0 0 / 0.28) calc(100% - var(--fade-right) * 0.35),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    rgb(0 0 0 / 0.28) calc(var(--fade-left) * 0.35),
+    #000 var(--fade-left),
+    #000 calc(100% - var(--fade-right)),
+    rgb(0 0 0 / 0.28) calc(100% - var(--fade-right) * 0.35),
+    transparent 100%
+  );
+}
+.fade-edges-x[data-at-left='1'] { --fade-left: 0px; }
+.fade-edges-x[data-at-right='1'] { --fade-right: 0px; }
+
+/* 聊天底部悬浮玻璃磁贴与悬浮输入框: 透出底层消息流并保持可读性 */
+.chat-float-tile {
+  background: rgba(24, 26, 36, 0.52);
+  backdrop-filter: blur(14px) saturate(170%);
+  -webkit-backdrop-filter: blur(14px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 28px -10px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+[data-theme='light'] .chat-float-tile {
+  background: rgba(255, 255, 255, 0.48);
+  border-color: rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 10px 28px -10px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+.chat-float-composer {
+  background: rgba(20, 22, 30, 0.68);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 14px 36px -12px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.24);
+}
+[data-theme='light'] .chat-float-composer {
+  background: rgba(255, 255, 255, 0.66);
+  border-color: rgba(255, 255, 255, 0.85);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 14px 36px -12px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
 }
 
 /* 顶栏承载状态弹层, 不能裁剪溢出; 反光层改为跟随圆角 */

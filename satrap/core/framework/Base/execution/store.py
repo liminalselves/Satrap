@@ -6,7 +6,8 @@
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import asyncio
 import threading
 import hashlib
 from pathlib import Path
@@ -15,14 +16,37 @@ import base64
 from typing import Any, Iterator
 import math
 import json
+import os
 import time
 from uuid import uuid4
 
 from satrap.core.storage.file_lock import FileLock
 from . import codec
+from .inbox import INBOX_SCHEMA, TurnInput, TurnInputLease
 
 from satrap.core.utils.context.utils import _message_content_json, _protocol_payload_json
 from satrap.core.utils.vision import content_text_projection
+
+
+def async_storage_lock(database: str | Path) -> asyncio.Lock:
+    """
+    取得本事件循环中同一 SQLite 文件的短事务协调锁
+
+    参数:
+    - database: 工作流与上下文实际共用的数据库文件
+
+    返回:
+    - 供并行工作流协调同步检查点和异步 SQLite 操作的锁
+    """
+    loop = asyncio.get_running_loop()
+    locks: dict[str, asyncio.Lock] | None = getattr(loop, "_satrap_storage_locks", None)
+    if locks is None:
+        locks = {}
+        setattr(loop, "_satrap_storage_locks", locks)
+    key = os.path.normcase(str(Path(database).resolve()))
+    if key not in locks:
+        locks[key] = asyncio.Lock()
+    return locks[key]
 
 
 class RunConflictError(RuntimeError):
@@ -66,19 +90,22 @@ def fingerprint(value: Any) -> str:
 class RunStore:
     """与会话使用同一 SQLite 文件, 每个实例绑定单一工作流作用域"""
 
-    def __init__(self, database: str | Path, scope: str):
+    def __init__(self, database: str | Path, scope: str, *, initialized: bool = False):
         """
         初始化指定会话的执行记录存储
 
         参数:
         - database: SQLite 文件路径, 不允许使用内存数据库
         - scope: 会话标识, 用于隔离执行记录和获取执行锁
+        - initialized: 调用方已确认同一数据库的执行表存在时跳过重复建表
         """
         if str(database) == ":memory:":
             raise ValueError("可恢复任务必须使用文件数据库")
         self.database = Path(database).resolve()
         self.scope = scope
         self._connection: sqlite3.Connection | None = None
+        if initialized:
+            return
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript("""
@@ -100,7 +127,7 @@ class RunStore:
                     PRIMARY KEY(run_id, step_key)
                 );
                 CREATE INDEX IF NOT EXISTS agent_runs_page ON agent_runs(scope, created_at DESC, id DESC);
-            """)
+            """ + INBOX_SCHEMA)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -133,7 +160,11 @@ class RunStore:
         if not local.acquire(blocking=False):
             raise RunConflictError("此会话已有任务正在执行")
         try:
-            with FileLock(self.database.parent / "locks" / f"run-{key}.lock", timeout=0):
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(FileLock(self.database.parent / "locks" / f"run-{key}.lock", timeout=0))
+                except TimeoutError as exc:
+                    raise RunConflictError("此会话由其他进程执行中") from exc
                 self._connection = sqlite3.connect(self.database, timeout=10)
                 self._connection.row_factory = sqlite3.Row
                 try:
@@ -141,12 +172,10 @@ class RunStore:
                 finally:
                     self._connection.close()
                     self._connection = None
-        except TimeoutError as exc:
-            raise RunConflictError("此会话由其他进程执行中") from exc
         finally:
             local.release()
 
-    def create(self, payload: dict[str, Any], context: str, config: str) -> str:
+    def create(self, payload: dict[str, Any], context: str, config: str, *, run_id: str | None = None) -> str:
         """
         保存任务输入和执行参数, 调用方须持有作用域执行权
 
@@ -154,11 +183,12 @@ class RunStore:
         - payload: 用户输入及本轮执行参数
         - context: 开始执行时的持久化历史指纹
         - config: 模型和工具配置指纹
+        - run_id: 调度器已持久化预留的任务 ID, 省略时生成新 ID
 
         返回:
         - 新任务 ID
         """
-        run_id = uuid4().hex
+        run_id = run_id or uuid4().hex
         now = time.time()
         with self.connect() as db:
             db.execute(
@@ -349,7 +379,10 @@ class RunStore:
                 return {**request, "_prepared": metadata.get("_prepared", {})}, body["depth"]
             return read(key, set())
 
-    def start_model_step(self, run_id: str, key: str, request: dict[str, Any]) -> None:
+    def start_model_step(
+        self, run_id: str, key: str, request: dict[str, Any],
+        *, inputs: tuple[TurnInput, ...] = (), input_lease: TurnInputLease | None = None,
+    ) -> None:
         """
         请求正文与执行意图原子保存, 完成前不发起模型调用
 
@@ -357,6 +390,8 @@ class RunStore:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
         - request: 完整模型请求, 包含消息及调用参数
+        - inputs: 随本步请求原子绑定的补充输入
+        - input_lease: 指定输入归属的展示轮次和回复版本
         """
         from satrap.core.utils.media import persist_request_media
         request = {**request, "messages": persist_request_media(request["messages"], str(self.database), self.scope)}
@@ -374,6 +409,16 @@ class RunStore:
             if cursor.rowcount != 1:
                 raise RunConflictError("任务不存在或不在执行中")
             db.execute("INSERT INTO agent_step_inputs VALUES (?,?,?)", (run_id, key, body))
+            if inputs and input_lease is None:
+                raise ValueError("补充输入缺少目标轮次")
+            if input_lease is not None:
+                for item in inputs:
+                    bound = db.execute("""
+                        UPDATE agent_turn_inputs SET run_id=?, step_key=?, turn_id=?, variant_index=?
+                        WHERE scope=? AND id=? AND step_key IS NULL AND discarded=0
+                    """, (run_id, key, input_lease.turn_id, input_lease.variant_index, self.scope, item.id))
+                    if bound.rowcount != 1:
+                        raise RunConflictError("补充输入已改变, 无法保存模型请求")
 
     def start_step(self, run_id: str, key: str, kind: str, value: Any, policy: str = "manual") -> None:
         """
@@ -396,7 +441,7 @@ class RunStore:
             if cursor.rowcount != 1:
                 raise RunConflictError("任务不存在或不在执行中")
 
-    def finish_step(self, run_id: str, key: str, result: Any) -> None:
+    def finish_step(self, run_id: str, key: str, result: Any, *, collected: list[str] | None = None) -> None:
         """
         完整结果一次落盘, 不按流式 token 写入
 
@@ -404,6 +449,7 @@ class RunStore:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
         - result: 步骤结果或最终回答, 保存时须可序列化
+        - collected: 随本工具步骤返回并消除重复投递的后台结果标识
         """
         with self.connect() as db:
             cursor = db.execute(
@@ -412,26 +458,43 @@ class RunStore:
             )
             if cursor.rowcount != 1:
                 raise RunConflictError("步骤不存在或已经结束")
+            if collected:
+                db.executemany("""
+                    UPDATE agent_turn_inputs SET discarded=1 WHERE scope=? AND id=? AND turn_id IS NULL
+                    AND step_key IS NULL AND kind IN ('subagent_result', 'shell_result')
+                """, [(self.scope, input_id) for input_id in collected])
 
-    def authorize_retry(self, run_id: str, key: str) -> None:
+    def authorize_retry(self, run_id: str, key: str, *, interrupted: bool = False) -> None:
         """
         显式授权未知结果步骤的重试, 不清除执行记录
 
         参数:
         - run_id: 当前会话内的任务 ID
         - key: 任务内稳定的步骤标识
+        - interrupted: 宿主已确认执行者退出时, 允许批准进程中断留下的未知步骤
         """
         with self.claim():
             run = self.get(run_id)
-            if run["status"] != "needs_attention":
+            if run["status"] != "needs_attention" and not (interrupted and run["status"] in {"running", "interrupted", "failed"}):
                 raise RunConflictError("仅等待人工处理的任务允许授权重试")
             with self.connect() as db:
                 cursor = db.execute(
-                    "UPDATE agent_steps SET recovery_policy='retry' WHERE run_id=? AND step_key=? AND status='running' AND kind='tool'",
+                    """UPDATE agent_steps SET recovery_policy='approved_retry' WHERE run_id=? AND step_key=?
+                    AND status='running' AND kind='tool' AND recovery_policy='manual'""",
                     (run_id, key),
                 )
                 if cursor.rowcount != 1:
                     raise RunConflictError("没有等待确认的工具步骤")
+                db.execute("UPDATE agent_runs SET status='interrupted' WHERE id=? AND scope=?", (run_id, self.scope))
+
+    def consume_retry(self, run_id: str, key: str) -> None:
+        """工具执行前消耗一次人工重试确认, 下一次失联需重新确认"""
+        with self.connect() as db:
+            cursor = db.execute("""UPDATE agent_steps SET recovery_policy='manual' WHERE run_id=? AND step_key=?
+                AND status='running' AND recovery_policy='approved_retry'
+                AND run_id IN (SELECT id FROM agent_runs WHERE scope=?)""", (run_id, key, self.scope))
+            if cursor.rowcount != 1:
+                raise RunConflictError("工具步骤没有可用的重试确认")
 
     def abort(self, run_id: str) -> None:
         """
@@ -460,6 +523,23 @@ class RunStore:
                 return self.history_signature(connection)
         rows = db.execute("SELECT * FROM chat_history WHERE conversation_id=? ORDER BY id", (self.scope,)).fetchall()
         return fingerprint([dict(row) for row in rows])
+
+    def has_unfinished_run_at_current_history(self) -> bool:
+        """
+        检查当前历史是否仍被未结束的任务用作恢复基线
+
+        返回:
+        - 当前历史与运行中, 失败, 中断或待人工确认任务的基线一致时返回 True
+        """
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT DISTINCT context_fingerprint FROM agent_runs
+                WHERE scope=? AND status IN ('running','failed','interrupted','needs_attention')
+            """, (self.scope,)).fetchall()
+            if not rows:
+                return False
+            current = self.history_signature(db)
+        return any(row["context_fingerprint"] == current for row in rows)
 
     def commit_messages(self, run_id: str, messages: list[dict[str, Any]], result: str) -> None:
         """

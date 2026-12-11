@@ -5,6 +5,8 @@
 负责生成模型工具描述, 校验调用参数并统一包装执行结果
 """
 
+from __future__ import annotations
+
 from typing import Dict, Iterable, Mapping, Tuple, Any, cast
 import copy
 import json
@@ -24,6 +26,41 @@ _SENSITIVE_ARGUMENT_NAMES = {
 }
 
 """工具参数日志中必须脱敏的字段名"""
+
+
+class ToolFailureText(str):
+    """保留既有文本接口, 同时为模型工具循环提供显式失败结果"""
+
+    failure: dict[str, object]
+    """供工具调用记录、诊断和模型回填使用的结构化失败"""
+
+    def __new__(cls, text: str, details: Mapping[str, object] | None = None) -> ToolFailureText:
+        """
+        将文本失败结果与可信工具提供的机器状态关联
+
+        参数:
+        - text: 直接调用或旧消费者期望的文本
+        - details: 错误码、原因和其他结果字段, 省略时以原文作为原因
+
+        返回:
+        - 附带结构化失败状态的文本对象
+        """
+        result = super().__new__(cls, text)
+        result.failure = {"error": text, **(details or {}), "ok": False}
+        return result
+
+
+def tool_outcome(result: Any) -> Any:
+    """
+    将带显式状态的兼容文本转换为工具循环使用的结果
+
+    参数:
+    - result: 工具实现返回的直接结果
+
+    返回:
+    - 文本失败对应的结构化结果, 其他值保持原样
+    """
+    return result.failure if isinstance(result, ToolFailureText) else result
 
 
 def tool_error(tool_name: str, message: str, error_type: str) -> Dict[str, object]:
@@ -132,7 +169,7 @@ def _tool_execution_error(
     logger.error(
         f"[执行{mode}] 工具 {tool_name} 执行出错: {type(error).__name__}: {error}, 参数: {args_summary}"
     )
-    from satrap.core.plugin_interop.contracts import PluginInteractionError
+    from satrap.core.type.plugin_interop import PluginInteractionError
 
     if isinstance(error, PluginInteractionError):
         result = tool_error(tool_name, "插件能力调用失败", error.code)

@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from satrap.core.log.managed import log_root, report_failure
 from satrap.core.log.stream import standard_log_stream
-from .contracts import DebugData, DebugEvent, DebugObject
+from satrap.core.type.debug import DebugData, DebugEvent, DebugObject
 from .policy import DebugSelection, policy_store
 from .store import DebugStore
 from .runtime import RuntimeLease
@@ -478,6 +478,14 @@ def current_trace() -> DebugTrace | None:
     """
     trace = _CURRENT.get()
     return trace if trace is not None and trace._active else None
+
+
+def related_request_id(obj: DebugObject | None = None) -> str:
+    """关联上下文中的诊断请求, 允许派生任务引用已结束的同对象请求"""
+    trace = _CURRENT.get()
+    if trace is None or (obj is not None and trace.selection.object != obj):
+        return ""
+    return trace.request_id
 
 
 def record_session_start(session: object) -> None:

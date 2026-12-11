@@ -81,7 +81,76 @@ export function responseFor(request, fixture) {
   if (path === '/api/chat/settings') return { default_model: 'benchmark-model', revision: 'benchmark-default-v1' };
   if (path === '/api/chat/model') return { ok: true, model: 'benchmark-model', available: true };
   if (path === '/api/chat/plugins') return { plugins: [] };
+  if (path === '/api/chat/plugins/frontend') {
+    return { ok: true, slot: url.searchParams.get('slot') || 'chat-bar', items: [] };
+  }
+  if (path === '/api/platform-actions/summary') return { pending_count: 0 };
+  if (path === '/api/stats/overview') {
+    const window = { from: FIXED_NOW - 86_400, to: FIXED_NOW, tz: 'Asia/Shanghai', bucket: 'hour' };
+    return {
+      generated_at: FIXED_NOW,
+      window,
+      complete: true,
+      sources: [],
+      warnings: [],
+      messages: { inbound: 0, outbound: 0, model_requests: 0, commands: 0 },
+      usage: {
+        calls: 0,
+        succeeded: 0,
+        failed: 0,
+        cancelled: 0,
+        usage_reported_calls: 0,
+        usage_missing_calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        total_tokens: 0,
+        token_reported_calls: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, total_tokens: 0 },
+        duration_p50_ms: null,
+        duration_p95_ms: null,
+        duration_method: 'exact',
+      },
+      series: [],
+      by_adapter: [],
+      comparison: {
+        mode: 'yesterday_same_elapsed',
+        baseline_window: { from: FIXED_NOW - 172_800, to: FIXED_NOW - 86_400, tz: 'Asia/Shanghai', bucket: 'hour' },
+        messages: { current: 0, previous: 0, absolute_delta: 0, percent_delta: 0 },
+        tokens: { current: 0, previous: 0, absolute_delta: 0, percent_delta: 0 },
+      },
+    };
+  }
+  if (path === '/api/activity') {
+    return {
+      generated_at: FIXED_NOW,
+      window: { from: FIXED_NOW - 86_400, to: FIXED_NOW, tz: 'Asia/Shanghai', bucket: 'hour' },
+      complete: true,
+      sources: [],
+      warnings: [],
+      items: [],
+      has_more: false,
+      next_cursor: null,
+    };
+  }
+  if (path === '/api/stats/models') {
+    return {
+      generated_at: FIXED_NOW,
+      window: { from: FIXED_NOW - 86_400, to: FIXED_NOW, tz: 'Asia/Shanghai', bucket: 'hour' },
+      complete: true,
+      sources: [],
+      warnings: [],
+      models: [],
+      has_more: false,
+      next_cursor: null,
+    };
+  }
   if (path === '/api/chat/runs') return { runs: [] };
+  if (path === '/api/chat/conversations/states') return { generating: [], waiting_user: [] };
+  if (path === '/api/chat/subagents') return { ok: true, agents: [], next_cursor: null, shell_jobs: [] };
+  if (path === '/api/chat/workspace/changes') {
+    return { ok: true, scope: url.searchParams.get('scope') === 'task' ? 'task' : 'workspace', changes: [], untracked: [], tasks: [] };
+  }
+  if (path === '/api/chat/worktrees') return { ok: true, supported: false, worktrees: [] };
   if (path === '/api/chat/approval') return { ok: true, available: false, mode: 'user', revision: 0, plan_mode: false };
   if (path === '/api/chat/command-history') return { ok: true, command_history_enabled: false };
   if (path === '/api/chat/default-agent-prompt' && method === 'GET') return { ok: true, default_agent_prompt_enabled: false };

@@ -1,11 +1,12 @@
 // 插件管理页共用的展示组件: 图标、健康、能力与区段标签
-import type { ComponentProps, KeyboardEvent, ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import {
   BarChart3, BookOpen, Brain, Clock, Image as ImageIcon, Languages, MessagesSquare, Mic, Plug, Search,
   ShieldCheck, Sparkles, type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, StatusDot } from '@/components/kit';
+import { Badge, Button } from '@/components/kit';
 import type { CatalogPlugin } from '@/api/pluginsContracts';
 import {
   CAPABILITY_LABELS, CAPABILITY_TINT, HEALTH_TINTS, healthLabel, healthReasonText, pluginAccent, pluginHealth, pluginIcon,
@@ -26,16 +27,14 @@ const ICONS: Record<PluginIconKey, LucideIcon> = {
   mic: Mic,
 };
 
-export function PluginIcon({ plugin, size = 'md', showHealth = false, className }: {
+export function PluginIcon({ plugin, size = 'md', className }: {
   plugin: Pick<CatalogPlugin, 'name' | 'icon' | 'capabilities' | 'health'>;
   size?: 'sm' | 'md' | 'lg';
-  showHealth?: boolean;
   className?: string;
 }) {
   const Icon = ICONS[pluginIcon(plugin)] ?? Plug;
   const box = { sm: 'h-9 w-9 rounded-[11px]', md: 'h-11 w-11 rounded-[14px]', lg: 'h-16 w-16 rounded-[20px]' }[size];
   const glyph = { sm: 'h-4 w-4', md: 'h-5 w-5', lg: 'h-7 w-7' }[size];
-  const health = pluginHealth(plugin);
   return (
     <div className={cn('relative flex-none', className)}>
       <div className={cn(
@@ -48,15 +47,6 @@ export function PluginIcon({ plugin, size = 'md', showHealth = false, className 
         <span aria-hidden className="pointer-events-none absolute -right-4 -top-5 h-12 w-12 rounded-full bg-[rgb(var(--tint)/0.22)] blur-xl" />
         <Icon className={cn('relative', glyph)} />
       </div>
-      {showHealth && health !== 'unknown' && (
-        <span className="absolute -bottom-0.5 -right-0.5 rounded-full bg-[var(--bg-base)] p-[3px]">
-          <StatusDot
-            tone={health === 'healthy' ? 'green' : health === 'attention' ? 'orange' : 'neutral'}
-            live={health === 'healthy'}
-            className="!h-2 !w-2"
-          />
-        </span>
-      )}
     </div>
   );
 }
@@ -156,6 +146,25 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
   label: string;
   stretch?: boolean;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
+  const itemsSignature = items.map((item) => `${item.value}:${item.count ?? ''}`).join('|');
+  useScrollEdges(listRef, [items.length]);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const update = () => {
+      const target = Array.from(list.querySelectorAll<HTMLElement>('[data-tint-tab]'))
+        .find((el) => el.dataset.value === value);
+      setIndicator(target ? { left: target.offsetLeft, width: target.offsetWidth } : null);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(list);
+    return () => ro.disconnect();
+  }, [value, stretch, size, itemsSignature]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = items.findIndex((item) => item.value === value);
     let next = -1;
@@ -171,14 +180,25 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
   };
   return (
     <div
-      role="group"
-      aria-label={label}
-      onKeyDown={onKeyDown}
       className={cn(
-        'tint-teal inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        'tint-teal inline-flex max-w-full overflow-hidden rounded-[12px] border border-line bg-glass p-1 backdrop-blur-md',
         className,
       )}
     >
+      <div
+        ref={listRef}
+        role="group"
+        aria-label={label}
+        onKeyDown={onKeyDown}
+        className="fade-edges-x fade-edges-sm relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+      {indicator && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 rounded-[9px] border border-[rgb(var(--tint)/0.28)] bg-[rgb(var(--tint)/0.14)] shadow-[0_4px_16px_-4px_rgb(var(--tint)/0.45),inset_0_1px_0_var(--glass-highlight)]"
+          style={{ left: indicator.left, width: indicator.width, transition: 'left 380ms var(--ease-out), width 380ms var(--ease-out)' }}
+        />
+      )}
       {items.map((item) => {
         const selected = item.value === value;
         return (
@@ -191,11 +211,9 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
             aria-label={item.ariaLabel}
             onClick={() => onChange(item.value)}
             className={cn(
-              'relative inline-flex flex-none items-center gap-2 rounded-[9px] font-medium transition-colors duration-200',
+              'relative z-[1] inline-flex flex-none items-center gap-2 rounded-[9px] font-medium transition-colors duration-200',
               size === 'sm' ? 'h-7 px-2.5 text-[12.5px]' : 'h-8 px-3.5 text-sm',
-              selected
-                ? 'border border-[rgb(var(--tint)/0.28)] bg-[rgb(var(--tint)/0.14)] text-tint shadow-[0_4px_16px_-4px_rgb(var(--tint)/0.45),inset_0_1px_0_var(--glass-highlight)]'
-                : 'text-fg-3 hover:text-fg',
+              selected ? 'text-tint' : 'text-fg-3 hover:text-fg',
               stretch && 'flex-1 justify-center',
             )}
           >
@@ -207,6 +225,7 @@ export function TintTabs<T extends string>({ items, value, onChange, size = 'md'
           </button>
         );
       })}
+      </div>
     </div>
   );
 }

@@ -26,6 +26,7 @@ interface ConfigState {
   fetchAllModels: () => Promise<void>;
   fetchSessionClasses: (options?: ConfigReadOptions) => Promise<void>;
   fetchEdictumConfigs: (options?: ConfigReadOptions) => Promise<void>;
+  fetchWatchedConfigs: (names: readonly WatchedConfig[], signal?: AbortSignal) => Promise<void>;
   acceptEdictumConfig: (name: string, config: EdictumSessionConfig, previousName?: string) => void;
   watchConfigs: (names: readonly WatchedConfig[]) => () => void;
   refreshWatchedConfigs: (signal?: AbortSignal) => Promise<void>;
@@ -90,6 +91,31 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     const request = ++edictumRequest;
     const edictumConfigs = await edictumRead.read(options);
     if (request === edictumRequest) set({ edictumConfigs });
+  },
+
+  fetchWatchedConfigs: async (names, signal) => {
+    const unique = [...new Set(names)];
+    if (!unique.length) return;
+    const readerFor = (name: WatchedConfig): VersionedConfigRead<unknown> =>
+      name === 'sessions' ? sessionRead : name === 'edictum' ? edictumRead : modelReads[name];
+    const resourcesFor = (name: WatchedConfig): ConfigResource[] =>
+      name === 'sessions' ? ['session_classes'] : name === 'edictum' ? ['edictum_configs', 'plugin_catalog'] : ['models'];
+    const cachedResources: ConfigResource[] = [...new Set(
+      unique.filter((name) => readerFor(name).isCached()).flatMap(resourcesFor),
+    )];
+    const versions = cachedResources.length > 1
+      ? await getConfigVersions(cachedResources, false, signal)
+      : undefined;
+    await Promise.all(unique.map((name) => {
+      const readOptions: ConfigReadOptions = readerFor(name).isCached() && versions !== undefined
+        ? { versions, signal }
+        : { signal };
+      return name === 'sessions'
+        ? get().fetchSessionClasses(readOptions)
+        : name === 'edictum'
+          ? get().fetchEdictumConfigs(readOptions)
+          : get().fetchModels(name, readOptions);
+    }));
   },
 
   acceptEdictumConfig: (name, config, previousName) => {

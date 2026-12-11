@@ -4,7 +4,7 @@ import {
   Trash2, XCircle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Field, Input, Skeleton, Switch, toast, type Tone } from '@/components/kit';
+import { Badge, Button, Field, Input, NumericInput, Skeleton, Switch, toast, type Tone } from '@/components/kit';
 import { storageApi, type StorageAuditItem, type StorageAuditResult } from '@/api/storage';
 import { settingsApi, statsApi, type StorageMaintenance, type TelemetrySettings } from '@/api/contracts';
 import { errorText } from '@/utils/errorText';
@@ -50,6 +50,8 @@ interface Props {
   active: boolean;
   backendRunning: boolean;
   controlAvailable: boolean;
+  onDirty?: (dirty: boolean) => void;
+  register?: (actions: { save: () => Promise<boolean>; undo: () => void }) => void;
 }
 
 const isRetention = (value: number) => Number.isInteger(value) && value >= 1 && value <= 3660;
@@ -75,7 +77,7 @@ function isTelemetry(value: unknown): value is { settings: TelemetrySettings; re
 const isConflict = (error: unknown) => typeof error === 'object' && error !== null
   && (error as { status?: number }).status === 409;
 
-export function DataMaintenancePanel({ i, active, backendRunning, controlAvailable }: Props) {
+export function DataMaintenancePanel({ i, active, backendRunning, controlAvailable, onDirty, register }: Props) {
   const [items, setItems] = useState<StorageAuditItem[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [scanned, setScanned] = useState(false);
@@ -128,65 +130,90 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
     && isRetention(telemetryDraft.aggregate_retention_days)
     && isServiceMb(telemetryDraft.max_service_mb);
 
+  const maintenanceDirtyRef = useRef(maintenanceDirty);
+  const telemetryDirtyRef = useRef(telemetryDirty);
+  maintenanceDirtyRef.current = maintenanceDirty;
+  telemetryDirtyRef.current = telemetryDirty;
+
+  useEffect(() => {
+    onDirty?.(maintenanceDirty || telemetryDirty);
+  }, [maintenanceDirty, telemetryDirty, onDirty]);
+
   useEffect(() => {
     if (!allRef.current) return;
     allRef.current.indeterminate = selected.size > 0 && !allSelected;
   }, [selected, allSelected]);
 
-  const loadPolicy = useCallback(async () => {
+  const loadPolicy = useCallback(async (force = false): Promise<boolean> => {
     const id = ++policyLoadId.current;
     setPolicyLoading(true);
     try {
       const value = await settingsApi.maintenance();
-      if (id !== policyLoadId.current) return;
+      if (id !== policyLoadId.current) return true;
       if (!isMaintenance(value)) {
-        setPolicy(null);
+        if (force || !maintenanceDirtyRef.current) setPolicy(null);
         setPolicyError('');
-        return;
+        return true;
       }
       setPolicy(value);
-      setPolicyDays(String(value.trash_retention_days));
-      setPolicyAuto(value.auto_purge_enabled);
+      if (force || !maintenanceDirtyRef.current) {
+        setPolicyDays(String(value.trash_retention_days));
+        setPolicyAuto(value.auto_purge_enabled);
+      }
       setPolicyError('');
+      return true;
     } catch (cause) {
-      if (id !== policyLoadId.current) return;
-      setPolicy(null);
+      if (id !== policyLoadId.current) return true;
+      if (force || !maintenanceDirtyRef.current) setPolicy(null);
       setPolicyError(errorText(cause, '读取回收区策略失败'));
+      return false;
     } finally {
       if (id === policyLoadId.current) setPolicyLoading(false);
     }
   }, []);
 
-  const loadTelemetry = useCallback(async () => {
+  const loadTelemetry = useCallback(async (force = false): Promise<boolean> => {
     const id = ++telemetryLoadId.current;
     setTelemetryLoading(true);
     try {
       const value = await statsApi.telemetry();
-      if (id !== telemetryLoadId.current) return;
+      if (id !== telemetryLoadId.current) return true;
       if (!isTelemetry(value)) {
-        setTelemetry(null);
-        setTelemetryDraft(null);
+        if (force || !telemetryDirtyRef.current) {
+          setTelemetry(null);
+          setTelemetryDraft(null);
+        }
         setTelemetryError('');
-        return;
+        return true;
       }
       setTelemetry(value);
-      setTelemetryDraft(value.settings);
+      if (force || !telemetryDirtyRef.current) {
+        setTelemetryDraft(value.settings);
+      }
       setTelemetryError('');
+      return true;
     } catch (cause) {
-      if (id !== telemetryLoadId.current) return;
-      setTelemetry(null);
-      setTelemetryDraft(null);
+      if (id !== telemetryLoadId.current) return true;
+      if (force || !telemetryDirtyRef.current) {
+        setTelemetry(null);
+        setTelemetryDraft(null);
+      }
       setTelemetryError(errorText(cause, '读取统计采集设置失败'));
+      return false;
     } finally {
       if (id === telemetryLoadId.current) setTelemetryLoading(false);
     }
   }, []);
 
-  useActivationLoad(active, async () => { await Promise.all([loadPolicy(), loadTelemetry()]); });
+  useActivationLoad(active, async () => {
+    const [policyOk, telemetryOk] = await Promise.all([loadPolicy(false), loadTelemetry(false)]);
+    return policyOk && telemetryOk;
+  });
   useEffect(() => () => { policyLoadId.current++; telemetryLoadId.current++; }, []);
 
-  const savePolicy = async () => {
-    if (!policy || !validPolicyDays || policySaving || !maintenanceDirty) return;
+  const savePolicy = async (): Promise<boolean> => {
+    if (!maintenanceDirty) return true;
+    if (!policy || !validPolicyDays || policySaving) return false;
     setPolicySaving(true);
     setPolicyError('');
     setPolicyNote('');
@@ -198,24 +225,27 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
         setPolicyAuto(value.auto_purge_enabled);
         toast.success('回收区策略已保存', `保留 ${value.trash_retention_days} 天 · 自动清理${value.auto_purge_enabled ? '开启' : '关闭'}`);
       } else {
-        await loadPolicy();
+        await loadPolicy(true);
         toast.success('回收区策略已保存');
       }
+      return true;
     } catch (cause) {
       if (isConflict(cause)) {
         setPolicyNote('策略已在其它位置更新, 已重新读取最新值, 请核对后再次保存。');
-        await loadPolicy();
+        await loadPolicy(true);
         toast.warning('回收区策略修订冲突', '已重新读取最新策略');
       } else {
         setPolicyError(errorText(cause, '保存回收区策略失败'));
       }
+      return false;
     } finally {
       setPolicySaving(false);
     }
   };
 
-  const saveTelemetry = async () => {
-    if (!telemetry || !telemetryDraft || telemetrySaving || !telemetryValid || !telemetryDirty) return;
+  const saveTelemetry = async (): Promise<boolean> => {
+    if (!telemetryDirty) return true;
+    if (!telemetry || !telemetryDraft || telemetrySaving || !telemetryValid) return false;
     setTelemetrySaving(true);
     setTelemetryError('');
     setTelemetryNote('');
@@ -225,21 +255,48 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
         setTelemetry(value);
         setTelemetryDraft(value.settings);
       } else {
-        await loadTelemetry();
+        await loadTelemetry(true);
       }
       toast.success('统计采集设置已保存', '新的保留期从下一次采集与清理周期生效');
+      return true;
     } catch (cause) {
       if (isConflict(cause)) {
         setTelemetryNote('设置已在其它位置更新, 已重新读取最新值, 请核对后再次保存。');
-        await loadTelemetry();
+        await loadTelemetry(true);
         toast.warning('统计采集设置修订冲突', '已重新读取最新设置');
       } else {
         setTelemetryError(errorText(cause, '保存统计采集设置失败'));
       }
+      return false;
     } finally {
       setTelemetrySaving(false);
     }
   };
+
+  const saveAllData = async (): Promise<boolean> => {
+    if (maintenanceDirty && !(await savePolicy())) return false;
+    if (telemetryDirty && !(await saveTelemetry())) return false;
+    return true;
+  };
+
+  const undoAllData = () => {
+    if (policy) {
+      setPolicyDays(String(policy.trash_retention_days));
+      setPolicyAuto(policy.auto_purge_enabled);
+      setPolicyError('');
+      setPolicyNote('');
+    }
+    if (telemetry) {
+      setTelemetryDraft(telemetry.settings);
+      setTelemetryError('');
+      setTelemetryNote('');
+    }
+    toast.success('已撤销数据维护的修改');
+  };
+
+  useEffect(() => {
+    register?.({ save: saveAllData, undo: undoAllData });
+  });
 
   const scan = useCallback(async () => {
     if (!available) { toast.warning('数据审计需要平台后端或控制服务运行'); return; }
@@ -448,7 +505,7 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
             loading={policySaving} disabled={!policy || !maintenanceDirty || !validPolicyDays || policyLoading}
             onClick={() => void savePolicy()}>保存策略</Button>
           <Button size="sm" variant="ghost" icon={<RefreshCw className={cn('h-3.5 w-3.5', policyLoading && 'animate-spin-slow')} />}
-            onClick={() => void loadPolicy()} disabled={policyLoading || policySaving}>重新读取</Button>
+            onClick={() => void loadPolicy(true)} disabled={policyLoading || policySaving}>重新读取</Button>
         </div>
         {policyError && <Banner tone="error" className="mt-3" compact>{policyError}</Banner>}
         {policyNote && <Banner tone="warning" className="mt-3" compact>{policyNote}</Banner>}
@@ -624,7 +681,7 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
             loading={telemetrySaving} disabled={!telemetry || !telemetryDraft || !telemetryDirty || !telemetryValid || telemetryLoading}
             onClick={() => void saveTelemetry()}>保存设置</Button>
           <Button size="sm" variant="ghost" icon={<RefreshCw className={cn('h-3.5 w-3.5', telemetryLoading && 'animate-spin-slow')} />}
-            onClick={() => void loadTelemetry()} disabled={telemetryLoading || telemetrySaving}>重新读取</Button>
+            onClick={() => void loadTelemetry(true)} disabled={telemetryLoading || telemetrySaving}>重新读取</Button>
         </div>
         {telemetryError && <Banner tone="error" className="mt-3" compact>{telemetryError}</Banner>}
         {telemetryNote && <Banner tone="warning" className="mt-3" compact>{telemetryNote}</Banner>}
@@ -655,23 +712,23 @@ export function DataMaintenancePanel({ i, active, backendRunning, controlAvailab
             <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Field label="用量明细保留 (天)" hint="1–3660 天"
                 error={!isRetention(telemetryDraft.usage_retention_days) ? '请输入 1 至 3660 的整数' : undefined}>
-                <Input type="number" min={1} max={3660} step={1} value={telemetryDraft.usage_retention_days} disabled={telemetrySaving}
-                  onChange={(event) => setTelemetryDraft({ ...telemetryDraft, usage_retention_days: Number(event.target.value) })} />
+                <NumericInput min={1} max={3660} step={1} value={telemetryDraft.usage_retention_days} disabled={telemetrySaving}
+                  onValueChange={(next) => { if (next !== undefined) setTelemetryDraft({ ...telemetryDraft, usage_retention_days: next }); }} />
               </Field>
               <Field label="活动事件保留 (天)" hint="1–3660 天"
                 error={!isRetention(telemetryDraft.activity_retention_days) ? '请输入 1 至 3660 的整数' : undefined}>
-                <Input type="number" min={1} max={3660} step={1} value={telemetryDraft.activity_retention_days} disabled={telemetrySaving}
-                  onChange={(event) => setTelemetryDraft({ ...telemetryDraft, activity_retention_days: Number(event.target.value) })} />
+                <NumericInput min={1} max={3660} step={1} value={telemetryDraft.activity_retention_days} disabled={telemetrySaving}
+                  onValueChange={(next) => { if (next !== undefined) setTelemetryDraft({ ...telemetryDraft, activity_retention_days: next }); }} />
               </Field>
               <Field label="日汇总保留 (天)" hint="1–3660 天"
                 error={!isRetention(telemetryDraft.aggregate_retention_days) ? '请输入 1 至 3660 的整数' : undefined}>
-                <Input type="number" min={1} max={3660} step={1} value={telemetryDraft.aggregate_retention_days} disabled={telemetrySaving}
-                  onChange={(event) => setTelemetryDraft({ ...telemetryDraft, aggregate_retention_days: Number(event.target.value) })} />
+                <NumericInput min={1} max={3660} step={1} value={telemetryDraft.aggregate_retention_days} disabled={telemetrySaving}
+                  onValueChange={(next) => { if (next !== undefined) setTelemetryDraft({ ...telemetryDraft, aggregate_retention_days: next }); }} />
               </Field>
               <Field label="单服务存储上限 (MB)" hint="16–4096 MB"
                 error={!isServiceMb(telemetryDraft.max_service_mb) ? '请输入 16 至 4096 的整数' : undefined}>
-                <Input type="number" min={16} max={4096} step={1} value={telemetryDraft.max_service_mb} disabled={telemetrySaving}
-                  onChange={(event) => setTelemetryDraft({ ...telemetryDraft, max_service_mb: Number(event.target.value) })} />
+                <NumericInput min={16} max={4096} step={1} value={telemetryDraft.max_service_mb} disabled={telemetrySaving}
+                  onValueChange={(next) => { if (next !== undefined) setTelemetryDraft({ ...telemetryDraft, max_service_mb: next }); }} />
               </Field>
             </div>
             <p className="mt-2 text-[11px] text-fg-4">保存会整体替换统计采集设置, 并使用 expected_revision 防止覆盖其它会话的修改。保留期限制 1–3660 天, 存储上限 16–4096 MB。</p>

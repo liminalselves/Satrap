@@ -5,13 +5,14 @@ from pathlib import Path
 import pytest
 from typing import Any, Iterator
 import json
-from satrap.edictum.plugin_config import ConfigField, PluginConfigManager, parse_config_schema, schema_to_payload
+from satrap.core.type.plugin.config import ConfigField, schema_to_payload
+from satrap.edictum.plugin.config import PluginConfigManager, parse_config_schema
 from satrap.core.APICall.LLMCall import LLM
 from satrap.core.type import LLMCallResponse, LLMCallStreamEvent
 from satrap.edictum import SimpleSession
 from satrap.core.config.plugin_service import PluginManagementService
 from satrap.display.plugins import ChatPluginRegistry
-from satrap.edictum.plugin_catalog import PluginCatalog
+from satrap.edictum.plugin.catalog import PluginCatalog
 from satrap.core.config.document import ConfigRevisionConflict
 from copy import deepcopy
 from contextvars import copy_context
@@ -27,7 +28,8 @@ from satrap.core.plugin_authorization import bind_authorization_step, bind_nativ
 from satrap.core.plugin_authorization import evaluate_plugin_permissions
 from satrap.core.utils.TCBuilder.manager import ToolsManager
 from satrap.core.utils.TCBuilder.tool import Tool
-from satrap.edictum.plugin_permissions import PluginPermissions, parse_plugin_permissions, validate_permission_install
+from satrap.core.type.plugin.permissions import PluginPermissions
+from satrap.edictum.plugin.permissions import parse_plugin_permissions, validate_permission_install
 
 class _FakeLLM(LLM):
     """最小同步 fake LLM"""
@@ -417,7 +419,7 @@ async def test_plugin_host_execution_http_cas_and_batched_health(configured_serv
     token = "host-plugin-test-token-longer-than-32-characters"
     auth = ServerAuth.create("127.0.0.1", 0, token=token)
     monkeypatch.setattr(control_server, "_CONTROL_AUTH", auth)
-    monkeypatch.setattr("satrap.edictum.plugin_config.CONFIG_DIR", service.manager._dir)
+    monkeypatch.setattr("satrap.edictum.plugin.config.CONFIG_DIR", service.manager._dir)
     monkeypatch.setattr(control_server.PluginCatalog, "snapshot_async", lambda _: asyncio.sleep(0, result=service.catalog))
     monkeypatch.setattr(control_server, "_plugin_runtime_targets", lambda *args: [("Chat", "http://chat/api/chat/plugins/reconcile"), ("Edictum", "http://backend/api/edictum/plugins/reconcile")])
     calls = []
@@ -958,3 +960,271 @@ def test_factory_declarations_do_not_survive_missing_meta_yaml(monkeypatch: pyte
         bind_plugin_factory_tools([_FactoryTool()], str(plugin_dir / "tools.py"))
     # 文件消失后仍走真实读取并抛出既有错误, 不返回缓存声明
     assert loads == [str(plugin_dir)] * 2
+
+def test_config_field_time_group_and_visible_when():
+    """time 校验 HH:MM, group/visible_when 解析校验并进入 payload"""
+    meta: dict[str, Any] = {
+        "config_schema": {
+            "start": {"type": "time", "label": "开始", "default": "22:00"},
+            "end": {"type": "time", "label": "结束", "default": "07:00", "group": "时段"},
+            "mask_char": {
+                "type": "string", "default": "*", "group": "遮盖",
+                "visible_when": {"mode": "mask"},
+            },
+            "mode": {"type": "select", "default": "drop", "options": ["drop", "mask"]},
+            "allow": {
+                "type": "textarea", "default": "",
+                "visible_when": {"mode": ["drop", "mask"], "level": 2},
+            },
+            "level": {"type": "number", "default": 1},
+        }
+    }
+    schema = parse_config_schema(meta)
+    assert schema["start"].type == "time"
+    assert schema["end"].group == "时段"
+    assert schema["mask_char"].visible_when == {"mode": "mask"}
+    assert schema["allow"].visible_when == {"mode": ["drop", "mask"], "level": 2}
+
+    time_field = schema["start"]
+    assert time_field.validate("23:30") == "23:30"
+    assert time_field.validate("24:00") == "24:00"
+    assert time_field.validate("24:30") == "22:00"   # 非法值回退默认
+    assert time_field.validate("9:00") == "22:00"    # 必须两位小时
+    assert time_field.validate_strict("00:00") == "00:00"
+    with pytest.raises(ValueError, match="HH:MM"):
+        time_field.validate_strict("25:00")
+    with pytest.raises(ValueError, match="字符串"):
+        time_field.validate_strict(900)
+
+    payload = schema_to_payload(schema)
+    assert payload["end"]["group"] == "时段"
+    assert payload["mask_char"]["visible_when"] == {"mode": "mask"}
+    assert "group" not in payload["start"] and "visible_when" not in payload["start"]
+    json.dumps(payload)
+
+def test_parse_config_schema_visible_when_errors():
+    """visible_when 引用未知字段或结构非法时报错"""
+    with pytest.raises(ValueError, match="不存在的字段"):
+        parse_config_schema({"config_schema": {"a": {"type": "string", "visible_when": {"ghost": "x"}}}})
+    with pytest.raises(ValueError, match="非空映射"):
+        parse_config_schema({"config_schema": {"a": {"type": "string", "visible_when": {}}}})
+    with pytest.raises(ValueError, match="标量或标量数组"):
+        parse_config_schema({"config_schema": {"a": {"type": "string", "b": {"type": "string"}, "visible_when": {"b": {"x": 1}}}}})
+    with pytest.raises(ValueError, match="标量数组"):
+        parse_config_schema({"config_schema": {"a": {"type": "string", "b": {"type": "string"}, "visible_when": {"b": []}}}})
+
+
+def test_parse_and_validate_structured_schema_llms_object_list():
+    """结构化字段 llms / object / list 应支持嵌套解析, 深度限制, unique_by 校验和模型引用检查"""
+    from satrap.core.framework.BackGroundManager import ModelConfigManager
+    from satrap.core.type.model_config import LLMConfig
+    from satrap.edictum.plugin.settings import validate_plugin_settings
+
+    meta = {
+        "config_schema": {
+            "policy": {
+                "type": "object",
+                "fields": {
+                    "enforce": {"type": "bool", "default": True},
+                    "note": {"type": "string", "default": "", "visible_when": {"enforce": True}},
+                },
+            },
+            "rules": {
+                "type": "list",
+                "display": "cards",
+                "unique_by": "model",
+                "sync_from": "llm",
+                "item_label": "{model}",
+                "item_schema": {
+                    "model": {"type": "llm", "required": True},
+                    "price": {"type": "number", "default": 0, "minimum": 0},
+                    "windows": {
+                        "type": "list",
+                        "display": "table",
+                        "item_schema": {
+                            "window": {"type": "select", "default": "day", "options": ["hours", "day"]},
+                            "limit": {"type": "number", "default": 5, "minimum": 0},
+                        },
+                    },
+                },
+            },
+            "group_models": {"type": "llms"},
+        }
+    }
+    schema = parse_config_schema(meta)
+    assert schema["policy"].default == {"enforce": True, "note": ""}
+    assert schema["rules"].default == []
+    assert schema["group_models"].default == []
+    payload = schema_to_payload(schema)
+    assert payload["rules"]["item_schema"]["windows"]["display"] == "table"
+
+    cleaned = schema["rules"].validate_strict([
+        {"model": "deepseek", "price": 1.5, "windows": [{"window": "day", "limit": 10}]}
+    ])
+    assert cleaned[0]["windows"][0]["limit"] == 10
+
+    with pytest.raises(ValueError, match="不能重复"):
+        schema["rules"].validate_strict([
+            {"model": "deepseek"},
+            {"model": "deepseek"},
+        ])
+
+    # 嵌套超过 3 层时拒绝
+    too_deep = {
+        "config_schema": {
+            "l1": {"type": "list", "item_schema": {
+                "l2": {"type": "list", "item_schema": {
+                    "l3": {"type": "list", "item_schema": {"x": {"type": "string"}}}
+                }}
+            }}
+        }
+    }
+    with pytest.raises(ValueError, match="嵌套深度"):
+        parse_config_schema(too_deep)
+
+    # 嵌套模型引用校验
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        models = ModelConfigManager(storage_path=Path(tmp) / "models.json")
+        models.set_llm_config(LLMConfig(name="deepseek", model="deepseek-chat", api_key="k"))
+        validate_plugin_settings(
+            "demo",
+            schema,
+            {
+                "policy": {"enforce": True, "note": ""},
+                "rules": [{"model": "deepseek", "price": 1, "windows": []}],
+                "group_models": ["deepseek"],
+            },
+            models=models,
+        )
+        with pytest.raises(ValueError, match="模型配置不存在"):
+            validate_plugin_settings("demo", schema, {"group_models": ["missing"]}, models=models)
+
+
+@pytest.mark.asyncio
+async def test_plugin_snapshot_request_falls_back_from_404_runtime_endpoint_and_plugin_health_caches(monkeypatch):
+    """_plugin_snapshot_request 对 404 的轻量运行态端点回退 /api/sessions, 且 _plugin_health 支持并发单飞与写失效"""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+    from satrap.core.backend import control_server
+
+    hits: list[str] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                hits.append(self.path)
+            if self.path == "/legacy/api/edictum/plugins/runtime":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/legacy/api/sessions":
+                body = json.dumps({"sessions": [{"platform_id": "qq", "session_id": "s1", "session_type_name": "worker", "runtime": {"plugins": [{"name": "probe", "enabled": True, "status": "loaded", "error": ""}]}}]}).encode("utf-8")
+            elif self.path == "/api/edictum/plugins/runtime":
+                time.sleep(0.02)
+                body = json.dumps({"ok": True, "sessions": [{"platform_id": "qq", "session_id": "s1", "session_type_name": "worker", "plugins": [{"name": "probe", "enabled": True, "status": "loaded", "error": ""}]}]}).encode("utf-8")
+            elif self.path == "/api/chat/plugins/runtime":
+                body = json.dumps({"ok": True, "sessions": []}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        legacy = await asyncio.to_thread(
+            control_server._plugin_snapshot_request,
+            "Edictum",
+            f"http://127.0.0.1:{port}/legacy/api/edictum/plugins/runtime",
+            "probe",
+        )
+        assert legacy["status"] == "available" and len(legacy["instances"]) == 1
+        assert "/legacy/api/sessions" in hits
+
+        hits.clear()
+        monkeypatch.setattr(control_server, "_configured_backend_address", lambda: ("127.0.0.1", port))
+        monkeypatch.setattr(control_server, "_configured_chat_url", lambda path="": f"http://127.0.0.1:{port}{path}")
+        control_server._invalidate_runtime_probe_caches()
+        items = [{"name": "probe", "execution_enabled": True, "chat_enabled": False, "edictum_configs": ["worker"]}]
+
+        concurrent = await asyncio.gather(*(control_server._plugin_health(items) for _ in range(4)))
+        assert all(batch[0]["health"]["state"] == "healthy" for batch in concurrent)
+        assert hits.count("/api/edictum/plugins/runtime") == 1
+        assert hits.count("/api/chat/plugins/runtime") == 1
+
+        await control_server._plugin_health(items)
+        assert hits.count("/api/edictum/plugins/runtime") == 1
+
+        control_server._invalidate_runtime_probe_caches()
+        await control_server._plugin_health(items)
+        assert hits.count("/api/edictum/plugins/runtime") == 2
+    finally:
+        control_server._invalidate_runtime_probe_caches()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_plugin_catalog_snapshot_includes_health_and_payloads_are_isolated(tmp_path, monkeypatch):
+    """GET /config/snapshot?resource=plugin_catalog&include=health 一次返回目录、健康与版本, list_payloads 返回深拷贝隔离"""
+    import asyncio
+    from satrap.core.backend import control_server
+    from satrap.core.server_auth import ServerAuth
+
+    plugin_dir = tmp_path / "user" / "probe"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "meta.yaml").write_text("name: probe\nversion: '1.0.0'\ndescription: test\n", encoding="utf-8")
+    catalog = PluginCatalog(tmp_path / "builtin", tmp_path / "user").snapshot()
+
+    payloads_one = catalog.list_payloads()
+    payloads_one[0]["description"] = "mutated-outside"
+    payloads_one[0]["interop"]["mutated"] = True
+    payloads_two = catalog.list_payloads()
+    assert payloads_two[0]["description"] == "test"
+    assert "mutated" not in payloads_two[0]["interop"]
+
+    monkeypatch.setenv("SATRAP_CONFIG_ROOT", str(tmp_path / "config"))
+    main = tmp_path / "config.yaml"
+    main.write_text("platforms: []\n", encoding="utf-8")
+    monkeypatch.setattr(control_server, "CONFIG_PATH", main)
+    monkeypatch.setattr(control_server, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(control_server, "_CONFIG_VERSION_SERVICES", {})
+    monkeypatch.setattr("satrap.core.config.versions.PLUGINS_PRESET_DIR", tmp_path / "builtin")
+    monkeypatch.setattr("satrap.core.config.versions.USER_PLUGINS_DIR", tmp_path / "user")
+    monkeypatch.setattr("satrap.core.config.versions.CONFIG_DIR", tmp_path / "plugin-defaults")
+    monkeypatch.setattr(control_server.PluginCatalog, "snapshot", lambda _: catalog)
+    monkeypatch.setattr("satrap.edictum.plugin.config.CONFIG_DIR", tmp_path / "plugin-defaults")
+    monkeypatch.setattr(control_server, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "plugin-defaults"))
+    monkeypatch.setattr(control_server, "ChatPluginRegistry", lambda: ChatPluginRegistry(tmp_path / "chat.json"))
+    monkeypatch.setattr(control_server, "_plugin_runtime_targets", lambda *args: [("Chat", "http://chat/reconcile"), ("Edictum", "http://backend/api/edictum/plugins/reconcile")])
+    monkeypatch.setattr(control_server, "_plugin_snapshot_request", lambda target, url, name: {"target": target, "status": "stopped", "instances": []})
+    token = "snapshot-health-token-at-least-thirty-two-characters"
+    monkeypatch.setattr(control_server, "_CONTROL_AUTH", ServerAuth.create("127.0.0.1", 0, token=token))
+
+    raw = "/config/snapshot?resource=plugin_catalog&include=health"
+    response = await control_server._handle_route_dispatch(
+        control_server._RouteContext("GET", "/config/snapshot", raw, asyncio.StreamReader(), b"")
+    ) if hasattr(control_server, "_handle_route_dispatch") else await control_server._route_config_document(
+        control_server._RouteContext("GET", "/config/snapshot", raw, asyncio.StreamReader(), b"")
+    )
+    assert response is not None and response[0] == 200
+    body = response[1]
+    assert set(body["versions"]) == {"plugin_catalog", "edictum_configs", "chat_plugins"}
+    assert len(body["data"]) == 1
+    assert body["data"][0]["name"] == "probe"
+    assert "health" in body["data"][0]
+    assert body["data"][0]["health"]["state"] == "disabled"

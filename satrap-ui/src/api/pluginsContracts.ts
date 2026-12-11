@@ -1,6 +1,7 @@
 // 插件管理页使用的扩展契约: 目录健康批量读取与宿主执行总闸
+import axios from 'axios';
 import { controlClient } from './control';
-import { VersionedConfigRead } from './configVersions';
+import { VersionedConfigRead, getConfigVersions, type ConfigSnapshot } from './configVersions';
 import { pluginHealthApi, type PluginHealth, type SourceState } from './contracts';
 import type { ManagedPlugin, PluginRuntimeResult } from './types';
 
@@ -43,9 +44,33 @@ function isCatalogPlugin(value: unknown): value is CatalogPlugin {
   return true;
 }
 
+async function fallbackPluginHealthCatalog(signal: AbortSignal) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const before = await getConfigVersions(['plugin_catalog', 'edictum_configs', 'chat_plugins'], false, signal);
+      const payload = await pluginHealthApi.list<ManagedPlugin>(signal);
+      const plugins = payload?.plugins;
+      if (!Array.isArray(plugins) || plugins.some((plugin) => !isCatalogPlugin(plugin))) {
+        throw new Error('插件目录响应格式无效');
+      }
+      const after = await getConfigVersions(['plugin_catalog', 'edictum_configs', 'chat_plugins'], false, signal);
+      if (before && after && ['plugin_catalog', 'edictum_configs', 'chat_plugins'].every(
+        (name) => before[name as keyof typeof before]?.change_token === after[name as keyof typeof after]?.change_token
+          && before[name as keyof typeof before]?.state === after[name as keyof typeof after]?.state,
+      )) {
+        return { data: plugins as CatalogPlugin[], versions: after };
+      }
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 409 && error.response.data?.code === 'config_version_changed') continue;
+      throw error;
+    }
+  }
+  throw new Error('配置在读取期间持续变化, 请稍后重试');
+}
+
 /**
  * 读取目录并批量附带健康资料
- * 单一请求 `/config/plugins?include=health`, 避免为每个插件单独探测运行时
+ * 优先走单次 `/config/snapshot?resource=plugin_catalog&include=health`, 旧服务或夹具缺失时自动回退
  */
 export const pluginCatalogHealthRead = new VersionedConfigRead<CatalogPlugin[]>(
   ['plugin_catalog', 'edictum_configs', 'chat_plugins'],
@@ -56,6 +81,25 @@ export const pluginCatalogHealthRead = new VersionedConfigRead<CatalogPlugin[]>(
       throw new Error('插件目录响应格式无效');
     }
     return plugins as CatalogPlugin[];
+  },
+  undefined,
+  async (signal) => {
+    try {
+      const { data } = await controlClient.get<ConfigSnapshot<unknown>>('/config/snapshot', {
+        params: { resource: 'plugin_catalog', include: 'health' },
+        signal,
+      });
+      if (data && typeof data === 'object' && data.versions && Array.isArray(data.data)
+        && data.data.every((plugin) => isCatalogPlugin(plugin))) {
+        return { data: data.data as CatalogPlugin[], versions: data.versions };
+      }
+    } catch (error) {
+      if (!axios.isAxiosError(error) || (error.response?.status !== 404 && error.response !== undefined)) {
+        if (axios.isAxiosError(error) && error.response && error.response.status >= 400 && error.response.status !== 404) throw error;
+        if (!axios.isAxiosError(error)) throw error;
+      }
+    }
+    return fallbackPluginHealthCatalog(signal);
   },
 );
 

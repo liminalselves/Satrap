@@ -17,7 +17,7 @@ import { GroupSummaries } from './GroupSummaries';
 import { GroupMemories } from './GroupMemories';
 import { GroupReminders } from './GroupReminders';
 import { StickerSettings } from './StickerSettings';
-import { confirmDiscard } from '@/hooks/useDirtyGuard';
+import { confirmDiscard, useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { InlineEmpty, KeyValue, Notice, Pager, SearchField, StatTile } from './common';
 import { Select as KitSelect } from '@/components/kit/Select';
 
@@ -40,6 +40,8 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
   const [catalog, setCatalog] = useState(emptyCatalog);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [panelDirty, setPanelDirty] = useState(false);
+  useDirtyGuard(panelDirty);
   const selectedIdentity = selectionKeys.map((key) => search.get(key) || '');
   const selectedKey = JSON.stringify(selectedIdentity);
   const descriptor = platforms.find((item) => item.id === selectedIdentity[0]);
@@ -60,6 +62,8 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
   }, [platform, type, kind, selfId, submitted, offset, refresh]);
 
   const chooseFilter = (key: string, value: string) => {
+    if (panelDirty && !confirmDiscard()) return;
+    setPanelDirty(false);
     const next = new URLSearchParams(search);
     if (value) next.set(key, value); else next.delete(key);
     selectionKeys.forEach((filterKey) => next.delete(filterKey));
@@ -68,11 +72,16 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
     setSearch(next); setOffset(0);
   };
   const select = (record: PlatformArchiveRecord) => {
+    if (recordKey(record) === selectedKey) return;
+    if (panelDirty && !confirmDiscard()) return;
+    setPanelDirty(false);
     const next = new URLSearchParams(search);
     selectionKeys.forEach((key, index) => next.set(key, [record.platform_id, record.self_id, record.conversation_kind, record.chat_id][index]));
     setSearch(next);
   };
   const resetFilters = () => {
+    if (panelDirty && !confirmDiscard()) return;
+    setPanelDirty(false);
     setSearch({ view: 'archive' }); setQuery(''); setSubmitted(''); setOffset(0); setError('');
   };
   const types = [...new Map(platforms.map((item) => [item.type, item.type_label])).entries()];
@@ -129,7 +138,7 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
           </form>
         </div>
 
-        <div className="scroll min-h-0 flex-1 space-y-1 p-2">
+        <div className="scroll fade-edges min-h-0 flex-1 space-y-1 p-2">
           {error && <div className="p-1"><Notice tone="error">{error}</Notice></div>}
           {catalog.warnings.map((warning) => (
             <div key={warning.platform_id} className="p-1"><Notice tone="warning">{warning.platform_id} 的档案读取失败，列表可能不完整</Notice></div>
@@ -177,7 +186,7 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
       </div>
 
       <div className="min-w-0">
-        {selected ? <ArchivePanel key={selectedKey} record={selected} refresh={refresh} onChanged={() => setRefresh((value) => value + 1)} />
+        {selected ? <ArchivePanel key={selectedKey} record={selected} refresh={refresh} onChanged={() => setRefresh((value) => value + 1)} onDirtyChange={setPanelDirty} />
           : (
             <div className="surface tint-green flex min-h-[320px] h-full flex-col items-center justify-center !rounded-[16px] p-6 text-center">
               <div className="grid h-12 w-12 place-items-center rounded-2xl bg-[rgb(var(--rgb-green)/0.14)] text-green"><Archive className="h-6 w-6" /></div>
@@ -193,9 +202,14 @@ export function ArchiveView({ platforms }: { platforms: ConversationPlatform[] }
 type PendingAction = { action: 'delete' | 'clear' | 'restore'; revision: number; message_ids?: string[]; backup_id?: string; delete_memories?: boolean; cancel_reminders?: boolean };
 type InnerTab = 'messages' | 'summaries' | 'memories' | 'reminders' | 'stickers';
 
-function ArchivePanel(props: { record: PlatformArchiveRecord; refresh: number; onChanged: () => void }) {
+function ArchivePanel(props: { record: PlatformArchiveRecord; refresh: number; onChanged: () => void; onDirtyChange: (dirty: boolean) => void }) {
   const [view, setView] = useState<InnerTab>('messages');
   const [dirty, setDirty] = useState(false);
+  const { onDirtyChange } = props;
+  useEffect(() => {
+    onDirtyChange(dirty);
+    return () => onDirtyChange(false);
+  }, [dirty, onDirtyChange]);
   const switchView = (next: InnerTab) => { if (next !== view && (!dirty || confirmDiscard())) { setDirty(false); setView(next); } };
   const tabs: Array<{ value: InnerTab; label: string; icon: ReactNode }> = [
     { value: 'messages', label: '原始消息', icon: <MessageSquare className="h-3.5 w-3.5" /> },
@@ -235,7 +249,7 @@ function ArchivePanel(props: { record: PlatformArchiveRecord; refresh: number; o
           </div>
         </div>
       </div>
-      <div className="scroll min-h-0 flex-1 p-3">
+      <div className="scroll fade-edges min-h-0 flex-1 p-3">
         {view === 'messages' ? <ArchiveDetail {...props} />
           : view === 'stickers' ? <StickerSettings record={props.record} onDirty={setDirty} />
             : view === 'memories' ? <GroupMemories record={props.record} refresh={props.refresh} onDirty={setDirty} />

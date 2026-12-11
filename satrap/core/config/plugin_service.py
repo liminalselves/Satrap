@@ -3,19 +3,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 import hashlib
+import json
 
 from satrap.display.plugins import ChatPluginRegistry
-from satrap.edictum.plugin_catalog import PluginCatalog
-from satrap.edictum.plugin_config import PluginConfigManager, schema_to_payload, validate_config_values
-from satrap.edictum.plugin_settings import validate_plugin_settings
+from satrap.edictum.plugin.catalog import PluginCatalog
+from satrap.edictum.plugin.config import PluginConfigManager, validate_config_values
+from satrap.core.type.plugin.config import schema_to_payload
+from satrap.edictum.plugin.settings import validate_plugin_settings
 from satrap.core.config.asr_references import REFERENCE_SCAN_LOCK
 from satrap.core.config.agent_routing import validate_session_bindings
 from satrap.core.config.document import ConfigRevisionConflict, config_document_revision
 from satrap.core.config.model_snapshot import ModelConfigReader
 from satrap.core.storage.file_lock import FileLock
 from satrap.core.config.edictum_service import EdictumConfigService
-from satrap.edictum.plugin_compatibility import PluginEnvironment
-from satrap.edictum.plugin_spec import parse_plugin_specs
+from satrap.core.type.plugin.compatibility import PluginEnvironment
+from satrap.edictum.plugin.spec import parse_plugin_specs
 from satrap.edictum.registry import EDICTUM_PROVIDER
 
 if TYPE_CHECKING:
@@ -143,6 +145,69 @@ class PluginManagementService:
             self.manager.save_global(name, entry.config_schema, cleaned)
             return {**self.get_config(name), "saved": True}
 
+    # ---------- 插件节点全局默认 (<插件名>.flow_nodes.json) ----------
+
+    def get_flow_nodes(self, name: str) -> dict[str, Any]:
+        """
+        读取插件节点全局默认与并发版本
+
+        参数:
+        - name: 目录中的插件名称
+
+        返回:
+        - {"ok": True, "nodes": {节点名: {version, config}}, "revision": str, "schema": {节点名: 配置schema}}
+        """
+        entry = self.catalog.get(name)
+        if entry is None:
+            raise KeyError(f"插件不存在: {name}")
+        nodes = self.manager.load_flow_nodes_global(name)
+        return {
+            "ok": True,
+            "nodes": nodes,
+            "revision": self.manager.flow_nodes_revision(name),
+            "schema": {node.type.rsplit(".", 1)[-1]: node.to_payload()["schema"] for node in entry.flow_nodes},
+        }
+
+    def save_flow_nodes(self, name: str, nodes: dict[str, Any], expected_revision: str) -> dict[str, Any]:
+        """
+        校验并保存插件节点全局默认, 字段按各节点 config_schema 校验
+
+        参数:
+        - name: 插件名称
+        - nodes: {节点名: {version?: int, config: {字段: 值}}}
+        - expected_revision: 编辑开始时读取的文件版本
+
+        返回:
+        - 保存后的完整快照; 并发冲突抛 ConfigRevisionConflict
+        """
+        entry = self.catalog.get(name)
+        if entry is None:
+            raise KeyError(f"插件不存在: {name}")
+        declared = {node.type.rsplit(".", 1)[-1]: node for node in entry.flow_nodes}
+        cleaned: dict[str, dict[str, Any]] = {}
+        for node_name, spec in nodes.items():
+            node_type = declared.get(str(node_name))
+            if node_type is None:
+                raise ValueError(f"插件 {name} 未声明节点 {node_name}")
+            if not isinstance(spec, dict):
+                raise ValueError(f"节点 {node_name} 的默认必须是对象")
+            spec_map = dict(spec)
+            config = spec_map.get("config") or {}
+            if not isinstance(config, dict):
+                raise ValueError(f"节点 {node_name}.config 必须是对象")
+            version = spec_map.get("version", node_type.version)
+            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                raise ValueError(f"节点 {node_name}.version 必须是正整数")
+            if version != node_type.version:
+                # 插件全局默认写入时必须是当前契约版本; 低版本由宿主加载时迁移
+                raise ValueError(f"节点 {node_name}.version 必须等于当前契约版本 {node_type.version}")
+            cleaned[str(node_name)] = {
+                "version": version,
+                "config": validate_config_values(node_type.config_schema, config),
+            }
+        saved = self.manager.save_flow_nodes_global(name, cleaned, expected_revision=expected_revision)
+        return {**self.get_flow_nodes(name), "saved": True, "nodes": saved}
+
     def list_plugins(self) -> list[dict[str, Any]]:
         """
         汇总目录来源与使用位置数量
@@ -150,26 +215,45 @@ class PluginManagementService:
         返回:
         - 插件列表, 使用数量包含已配置的 Chat 和所有引用该插件的命名配置
         """
-        chat_states = {item["name"]: item for item in self.chat.scan()}
+        refs_by_plugin: dict[str, list[str]] = {}
+        for config_name, config in self.configs.items():
+            seen: set[str] = set()
+            for item in config.get("plugins", []):
+                plugin_name = item if isinstance(item, str) else item.get("name") if isinstance(item, dict) else None
+                if isinstance(plugin_name, str) and plugin_name not in seen:
+                    seen.add(plugin_name)
+                    refs_by_plugin.setdefault(plugin_name, []).append(config_name)
+
+        if hasattr(self.catalog, "_payload_records_readonly"):
+            records = list(self.catalog._payload_records_readonly())
+        else:
+            preset_root = self.catalog.preset_dir.resolve()
+            records = [(entry, "", entry.path.resolve().is_relative_to(preset_root)) for entry in self.catalog.scan()]
+
+        names = [entry.name for entry, _, _ in records]
+        if hasattr(self.chat, "summary_states"):
+            chat_summary = self.chat.summary_states(names)
+        else:
+            chat_summary = {
+                item["name"]: (bool(item.get("enabled", False)), bool(item.get("configured", False)))
+                for item in self.chat.scan()
+            }
+        if hasattr(self.manager, "host_states_for"):
+            host_states = self.manager.host_states_for(names)
+        else:
+            host_states = {name: self.manager.host_state(name) for name in names}
+
         result: list[dict[str, Any]] = []
-        for entry in self.catalog.scan():
-            references = [
-                name for name, config in self.configs.items()
-                if any(
-                    (item if isinstance(item, str) else item.get("name")) == entry.name
-                    for item in config.get("plugins", [])
-                    if isinstance(item, (str, dict))
-                )
-            ]
-            chat_enabled = bool(chat_states.get(entry.name, {}).get("enabled", False))
-            chat_configured = bool(chat_states.get(entry.name, {}).get("configured", False))
-            payload = entry.to_payload()
-            host = self.manager.host_state(entry.name)
+        for entry, raw_json, is_builtin in records:
+            references = refs_by_plugin.get(entry.name, [])
+            chat_enabled, chat_configured = chat_summary.get(entry.name, (False, False))
+            payload = json.loads(raw_json) if raw_json else entry.to_payload()
+            host = host_states[entry.name]
             payload.update(
-                source="builtin" if entry.path.resolve().is_relative_to(self.catalog.preset_dir.resolve()) else "user",
+                source="builtin" if is_builtin else "user",
                 # Chat 默认启用的插件未写入配置也算使用位置, 与健康判定口径一致
                 usage_count=len(references) + int(chat_configured or chat_enabled),
-                edictum_configs=references,
+                edictum_configs=list(references),
                 chat_enabled=chat_enabled,
                 execution_enabled=host["execution_enabled"],
                 host_revision=host["revision"],

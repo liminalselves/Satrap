@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 import json
@@ -17,8 +18,8 @@ import threading
 import time
 from typing import cast
 
-from .codec import DebugBodyCodec, encoded_json
-from .contracts import DebugData, DebugEvent, DebugObject, EventPage, EventSummary
+from .codec import DebugBodyCodec, SequenceHint, encoded_json
+from satrap.core.type.debug import DebugData, DebugEvent, DebugObject, EventPage, EventSummary
 from .runtime import runtime_alive
 from .diagnostics import LEVEL_RANK, RANK_LEVEL, event_diagnostic
 
@@ -63,6 +64,8 @@ def _parse_cursor(value: str, keys: int) -> tuple[float, list[str]]:
 class DebugStore:
     """每服务独立持有的诊断存储, 不修改业务数据库"""
 
+    _SEQ_HINTS_MAX = 128
+
     def __init__(self, path: Path, service: str) -> None:
         """
         绑定受宿主控制的数据库路径
@@ -74,6 +77,8 @@ class DebugStore:
         self.path, self.service = path.resolve(), service
         self._ready = False
         self._schema_lock = threading.Lock()
+        self._seq_hints: OrderedDict[tuple[str, ...], SequenceHint] = OrderedDict()
+        self._seq_hints_lock = threading.Lock()
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -140,6 +145,7 @@ class DebugStore:
             CREATE INDEX IF NOT EXISTS debug_request_context ON debug_requests(object_key,context_id,updated_at DESC,request_id);
             CREATE INDEX IF NOT EXISTS debug_request_time ON debug_requests(updated_at DESC,request_id);
             CREATE INDEX IF NOT EXISTS debug_request_status ON debug_requests(status,updated_at DESC,request_id);
+            CREATE INDEX IF NOT EXISTS debug_request_parent ON debug_requests(parent_request_id,updated_at DESC,request_id);
             CREATE INDEX IF NOT EXISTS debug_context_time ON debug_contexts(updated_at DESC,object_key,context_id);
             CREATE TABLE IF NOT EXISTS debug_request_contexts (
                 request_id TEXT NOT NULL REFERENCES debug_requests(request_id) ON DELETE CASCADE,
@@ -184,6 +190,9 @@ class DebugStore:
         """
         if not events:
             return
+        with self._seq_hints_lock:
+            local_hints: dict[tuple[str, ...], SequenceHint] = dict(self._seq_hints)
+        pending_hints: dict[tuple[str, ...], SequenceHint] = {}
         with self.connect(write=True) as db:
             codec = DebugBodyCodec(db)
             for event in events:
@@ -228,7 +237,32 @@ class DebugStore:
                                   WHEN diagnostic_level IS NULL AND ?<=0 THEN NULL
                                   ELSE MAX(COALESCE(diagnostic_level,-1),?) END WHERE request_id=?""", (rank, rank, event.request_id))
                     for slot, body in event.bodies.items():
-                        key = codec.put(body)
+                        if slot == "input" and event.category in {"model", "request"}:
+                            candidate_keys: list[tuple[str, ...]] = [
+                                ("span", event.request_id, event.parent_span_id),
+                                ("prefix", obj.key, event.context_id),
+                                ("context", obj.key, event.context_id),
+                            ]
+                            if event.parent_request_id:
+                                candidate_keys.append(("ctx_req", event.parent_request_id))
+                            hints: list[SequenceHint] = []
+                            seen_hint_seq: set[str] = set()
+                            for hk in candidate_keys:
+                                hv = local_hints.get(hk)
+                                if hv is not None and hv[0] not in seen_hint_seq:
+                                    seen_hint_seq.add(hv[0])
+                                    hints.append(hv)
+                            key, seq_state, prefix_state = codec.put_with_hint(body, hints=hints)
+                            if seq_state is not None:
+                                for hk in (("span", event.request_id, event.parent_span_id), ("context", obj.key, event.context_id), ("ctx_req", event.request_id)):
+                                    local_hints[hk] = seq_state
+                                    pending_hints[hk] = seq_state
+                            if prefix_state is not None:
+                                pk = ("prefix", obj.key, event.context_id)
+                                local_hints[pk] = prefix_state
+                                pending_hints[pk] = prefix_state
+                        else:
+                            key = codec.put(body)
                         db.execute("INSERT INTO debug_event_bodies VALUES(?,?,?)", (event.event_id, slot, key))
                 if event.category == "execution_run" and isinstance(event.metadata.get("run_id"), str):
                     db.execute("INSERT OR IGNORE INTO debug_links VALUES('run',?,?)", (event.metadata["run_id"], event.request_id))
@@ -244,6 +278,13 @@ class DebugStore:
                 if event.category == "request" and event.phase == "end":
                     db.execute("UPDATE debug_requests SET status=?,incomplete=MAX(incomplete,?) WHERE request_id=?",
                                (event.status, int(event.incomplete), event.request_id))
+        if pending_hints:
+            with self._seq_hints_lock:
+                for hk, hv in pending_hints.items():
+                    self._seq_hints[hk] = hv
+                    self._seq_hints.move_to_end(hk)
+                while len(self._seq_hints) > self._SEQ_HINTS_MAX:
+                    self._seq_hints.popitem(last=False)
 
     @staticmethod
     def _limit(limit: int) -> int:
@@ -259,6 +300,31 @@ class DebugStore:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("高级诊断分页条数必须为 1 至 100")
         return limit
+
+    def recent_flow_triggers(self, flow_name: str, scope_key: str) -> list[dict[str, object]]:
+        """
+        只读查询流程作用域最近 50 条持久化触发摘要, 不读取正文
+
+        参数:
+        - flow_name: 流程名称
+        - scope_key: 会话作用域键
+
+        返回:
+        - 按记录时间和事件 ID 降序排列的摘要; 诊断库不存在时为空
+        """
+        if not isinstance(flow_name, str) or not flow_name or not isinstance(scope_key, str) or not scope_key:
+            raise ValueError("流程名称和作用域不能为空")
+        if not self.path.is_file():
+            return []
+        with self.connect() as db:
+            rows = db.execute("""SELECT event_id,request_id,sequence,phase,status,recorded_at,metadata_json
+                               FROM debug_events WHERE category='flow_trigger'
+                               AND json_valid(metadata_json)
+                               AND json_extract(metadata_json,'$.flow_name')=?
+                               AND json_extract(metadata_json,'$.scope_key')=?
+                               ORDER BY recorded_at DESC,event_id DESC LIMIT 50""", (flow_name, scope_key)).fetchall()
+            return [{**{key: row[key] for key in row.keys() if key != "metadata_json"},
+                     "metadata": json.loads(row["metadata_json"])} for row in rows]
 
     def find_link(self, kind: str, key: str) -> str:
         """
@@ -294,6 +360,22 @@ class DebugStore:
             row = db.execute("SELECT o.identity_json,r.context_id,r.title FROM debug_requests r JOIN debug_objects o ON o.object_key=r.object_key WHERE r.request_id=?", (request_id,)).fetchone()
             return (DebugObject.parse(json.loads(row[0])), request_id, row[1], row[2]) if row else None
 
+    @staticmethod
+    def _attach_child_counts(db: sqlite3.Connection, items: Sequence[dict[str, object]]) -> None:
+        """批量统计请求列表中的直接衍生子请求数量, 不逐条查询"""
+        ids = [str(item["request_id"]) for item in items if item.get("request_id")]
+        counts: dict[str, int] = {}
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for parent_id, count in db.execute(
+                f"SELECT parent_request_id, count(*) FROM debug_requests WHERE parent_request_id IN ({placeholders}) GROUP BY parent_request_id",
+                chunk,
+            ):
+                counts[str(parent_id)] = int(count)
+        for item in items:
+            item["child_count"] = counts.get(str(item.get("request_id") or ""), 0)
+
     def request_info(self, request_id: str) -> dict[str, object]:
         """
         精确读取导出目标摘要, 不扫描其它请求
@@ -310,7 +392,79 @@ class DebugStore:
             row = db.execute("SELECT * FROM debug_requests WHERE request_id=?", (request_id,)).fetchone()
             if row is None:
                 raise ValueError("诊断请求不存在")
-            return self._request_summary(db, row, {})
+            summary = self._request_summary(db, row, {})
+            self._attach_child_counts(db, (summary,))
+            return summary
+
+    def lineage(self, request_id: str, *, max_depth: int = 32, max_nodes: int = 128) -> dict[str, object]:
+        """
+        从任意节点向上溯源并汇总同根完整谱系树, 不解码任何正文
+
+        参数:
+        - request_id: 目标请求标识
+        - max_depth: 最大向上溯源层数
+        - max_nodes: 返回的谱系树最大节点数
+
+        返回:
+        - 根标识, 由根到目标的溯源链, 缺失父请求提示及完整子树节点摘要
+        """
+        if not request_id or len(request_id) > 512 or not self.path.is_file():
+            raise ValueError("诊断请求不存在")
+        with self.connect() as db:
+            current = db.execute("SELECT * FROM debug_requests WHERE request_id=?", (request_id,)).fetchone()
+            if current is None:
+                raise ValueError("诊断请求不存在")
+            reversed_chain: list[str] = [request_id]
+            seen_up = {request_id}
+            missing_parent_id = ""
+            cursor_row = current
+            for _ in range(max_depth):
+                parent_id = str(cursor_row["parent_request_id"] or "")
+                if not parent_id or parent_id in seen_up:
+                    break
+                parent_row = db.execute("SELECT * FROM debug_requests WHERE request_id=?", (parent_id,)).fetchone()
+                if parent_row is None:
+                    missing_parent_id = parent_id
+                    break
+                reversed_chain.append(parent_id)
+                seen_up.add(parent_id)
+                cursor_row = parent_row
+            ancestor_chain = list(reversed(reversed_chain))
+            root_id = ancestor_chain[0]
+
+            rows = db.execute("""
+                WITH RECURSIVE tree(id, path, depth) AS (
+                    SELECT request_id, char(0) || request_id || char(0), 0 FROM debug_requests WHERE request_id=?
+                    UNION ALL
+                    SELECT r.request_id, t.path || r.request_id || char(0), t.depth + 1
+                    FROM debug_requests r
+                    JOIN tree t ON r.parent_request_id = t.id
+                    WHERE r.parent_request_id <> '' AND t.depth < ? AND instr(t.path, char(0) || r.request_id || char(0)) = 0
+                    LIMIT ?
+                ) SELECT d.* FROM debug_requests d JOIN tree t ON d.request_id = t.id
+                  ORDER BY d.started_at ASC, d.request_id ASC
+            """, (root_id, max_depth, max_nodes + 1)).fetchall()
+            truncated = len(rows) > max_nodes
+            selected_rows = list(rows[:max_nodes])
+            included = {str(row["request_id"]) for row in selected_rows}
+            if request_id not in included:
+                missing_ids = [rid for rid in ancestor_chain if rid not in included]
+                if missing_ids:
+                    placeholders = ",".join("?" for _ in missing_ids)
+                    selected_rows.extend(
+                        db.execute(f"SELECT * FROM debug_requests WHERE request_id IN ({placeholders})", missing_ids).fetchall()
+                    )
+            runtimes: dict[str, bool | None] = {}
+            nodes = [self._request_summary(db, row, runtimes) for row in selected_rows]
+            self._attach_child_counts(db, nodes)
+            return {
+                "focus_request_id": request_id,
+                "root_request_id": root_id,
+                "ancestor_chain": ancestor_chain,
+                "missing_parent_id": missing_parent_id,
+                "truncated": truncated,
+                "nodes": nodes,
+            }
 
     def _request_summary(self, db: sqlite3.Connection, row: sqlite3.Row, runtimes: dict[str, bool | None]) -> dict[str, object]:
         """
@@ -479,6 +633,7 @@ class DebugStore:
             runtimes: dict[str, bool | None] = {}
             for row in rows[:limit]:
                 values.append(self._request_summary(db, row, runtimes))
+            self._attach_child_counts(db, values)
             return {"requests": values, "has_more": len(rows) > limit,
                     "next_cursor": _cursor([last["updated_at"], last["request_id"]]) if last else None}
 
@@ -594,6 +749,8 @@ class DebugStore:
                           DELETE FROM debug_bodies WHERE id NOT IN (SELECT id FROM live)""")
             db.execute("DELETE FROM debug_contexts WHERE NOT EXISTS (SELECT 1 FROM debug_request_contexts l JOIN debug_requests r ON r.request_id=l.request_id WHERE r.object_key=debug_contexts.object_key AND l.context_id=debug_contexts.context_id)")
             db.execute("DELETE FROM debug_objects WHERE NOT EXISTS (SELECT 1 FROM debug_contexts c WHERE c.object_key=debug_objects.object_key)")
+        with self._seq_hints_lock:
+            self._seq_hints.clear()
         with self.connect(write=True) as db:
             db.execute("PRAGMA incremental_vacuum(512)")
             db.execute("PRAGMA wal_checkpoint(PASSIVE)")

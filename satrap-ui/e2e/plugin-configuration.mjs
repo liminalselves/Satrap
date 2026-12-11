@@ -394,7 +394,7 @@ async function plugin_loading(runtime) {
     await page.getByRole('link', { name: '返回插件列表' }).click();
     await page.getByRole('link', { name: /plain_probe/ }).click();
     await page.getByRole('heading', { name: 'plain_probe', exact: true }).waitFor();
-    assert.equal(catalogReads, 1);
+    assert.equal(catalogReads, 0);
 
     await page.goto(origin + '/agents?edictum=agent');
     const dialog = page.getByRole('dialog');
@@ -418,7 +418,7 @@ async function plugin_loading(runtime) {
     assert.equal(knowledgeReads, 1);
     assert.equal(modelReads, modelsBefore);
     assert.equal(globalReads.some((name) => name.startsWith('unused_')), false);
-    assert.equal(catalogReads, 1);
+    assert.equal(catalogReads, 0);
     assert.deepEqual(errors, []);
     console.log('PASS: 慢/失败模型选项不阻塞普通参数, 保留草稿且不误报失效; 无需求不查询知识库');
     console.log('PASS: 12 插件仅选中/添加项读取继承值, 外部配置刷新不回退新增草稿, 知识库独立按需读取');
@@ -520,6 +520,7 @@ async function edictum_settings(runtime) {
     assert.equal(writes.at(-1).plugins[0].config_version, 1);
     await dialog.getByRole('button', { name: '恢复继承', exact: true }).click();
     assert.equal(await dialog.getByLabel('note', { exact: true }).inputValue(), '全局继承');
+    page.once('dialog', (nativeDialog) => { void nativeDialog.accept(); });
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
     await page.getByTitle('管理插件', { exact: true }).click();
@@ -649,6 +650,7 @@ async function friend_tool_settings(runtime) {
     await dialog.getByRole('alert').waitFor();
     assert.deepEqual(tools, { [deletion]: true });
     assert.equal(await dialog.getByLabel(handle).isChecked(), true);
+    page.once('dialog', (nativeDialog) => { void nativeDialog.accept(); });
     await dialog.getByRole('button', { name: '重新加载' }).click();
     await page.waitForFunction((name) => document.querySelector(`input[aria-label="${name}"]`)?.checked === false, handle);
     assert.equal(await dialog.getByLabel(handle).isChecked(), false);

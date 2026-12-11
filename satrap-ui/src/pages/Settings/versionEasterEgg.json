@@ -1,0 +1,113 @@
+{
+  "trigger": {
+    "requiredClicks": 5,
+    "resetWindowMs": 2200,
+    "cardAriaLabel": "点击放彩条，连点查看当前版本彩蛋",
+    "stepHints": [
+      "",
+      "再点 3 下解锁版本纪念卡…",
+      "还差 2 下，彩条正在蓄力",
+      "最后 1 下！"
+    ]
+  },
+  "ui": {
+    "dialogLabel": "版本纪念彩蛋",
+    "closeLabel": "关闭",
+    "confettiButtonLabel": "再放一波彩条",
+    "stageHint": "按住左键自由旋转纪念卡，背面查看更新内容 · 点击空白处放彩条",
+    "revisionPrefix": "COMMIT",
+    "fallbackReleaseSummary": "该版本暂未单独整理更新摘要，可继续在代码提交记录中查看详细变更。",
+    "notesEmptyText": "当前版本暂未录入更新条目。",
+    "footerCredit": "Satrap · 独立控制面与多智能体工作台"
+  },
+  "releases": {
+    "0.3.0": {
+      "badge": "EDITION COMMEMORATIVE",
+      "codename": "Prism Flow",
+      "title": "Satrap",
+      "date": "2026-12",
+      "tagline": "",
+      "quote": "Flow Flow Flow ~",
+      "sections": [
+        {
+          "title": "流程会话（Flow）",
+          "tone": "accent",
+          "items": [
+            "新增异步流程会话引擎（多工作流、三值触发与逻辑门、状态槽、私聊/定时任务及重启恢复）",
+            "新增可视化流程编辑器，支持 JSON 导入、节点级模型配置、激活链路追踪与运行诊断"
+          ]
+        },
+        {
+          "title": "编码智能体与多子代理",
+          "tone": "teal",
+          "items": [
+            "升级 satrap_coding，支持先读后改并发校验、多文件补丁回滚、按任务预览与撤销变更",
+            "接入 LSP 代码导航与目录级 AGENTS.md 项目指令",
+            "支持子代理角色模型、检查点与可恢复暂停、任务工作树及后台作业持久化"
+          ]
+        },
+        {
+          "title": "插件生态",
+          "tone": "green",
+          "items": [
+            "新增 chat_quota 多窗口额度限额插件与 flow_snapshot 内置插件",
+            "新增声明式插件前端扩展槽位、chat-dock 与右侧多面板工作区侧栏"
+          ]
+        },
+        {
+          "title": "性能与稳定性",
+          "tone": "orange",
+          "items": [
+            "全栈优化启动、配置/插件/目录缓存、前端按需分包与流式渲染，新增高级诊断步骤树视图",
+            "修复 SQLite 写锁冲突、统计工作池拥塞、工具参数校验及若干流程与路由边界问题"
+          ]
+        },
+        {
+          "title": "界面视觉",
+          "tone": "purple",
+          "items": [
+            "精简页面、修复若干视觉错误、优化状态指示与交互动效",
+            "新增纪念卡彩蛋"
+          ]
+        }
+      ]
+    },
+    "0.2.0": {
+      "badge": "EDITION COMMEMORATIVE",
+      "codename": "Prism Glass",
+      "title": "Satrap 管理面板",
+      "date": "2026-12",
+      "tagline": "轻盈通透的玻璃工作台，与更可靠的异步多智能体编排",
+      "quote": "每一次工具调用与上下文流转，都清晰落在指尖。",
+      "sections": [
+        {
+          "title": "对话与协作",
+          "tone": "accent",
+          "items": [
+            "新增侧栏对话回复中、待确认与未读完成状态指示，切走也能随时掌握后台进度",
+            "支持子代理持久化检查点与可恢复暂停，可按角色配置独立模型",
+            "新增独立任务工作树与工作区文件变更审查、一键撤销能力"
+          ]
+        },
+        {
+          "title": "界面与动效",
+          "tone": "purple",
+          "items": [
+            "全站玻璃拟态视觉升级：底部悬浮磁贴、滚动边缘渐隐与细腻折叠转场动画",
+            "新增插件前端扩展槽位与右侧多面板侧栏，工作区状态随对话上下文实时同步",
+            "优化弹窗、抽屉与筛选浮层的焦点捕获及桌面端交互细节"
+          ]
+        },
+        {
+          "title": "开发与稳定性",
+          "tone": "teal",
+          "items": [
+            "接入语言服务器（LSP）代码导航，支持按目录就近加载 AGENTS.md 项目指令",
+            "增强流程编辑器插件校验、运行诊断与服务健康单一来源约束",
+            "修复多并发归档写入锁冲突与网络重连恢复时的状态一致性"
+          ]
+        }
+      ]
+    }
+  }
+}

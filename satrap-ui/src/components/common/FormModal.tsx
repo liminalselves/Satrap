@@ -2,6 +2,7 @@ import { memo, useId } from 'react';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { NumericInput } from '@/components/kit/Field';
 import { Select as KitSelect } from '@/components/kit/Select';
 
 export interface FormField {
@@ -93,14 +94,16 @@ export const FormModal = memo(function FormModal({
         );
       case 'number':
         return (
-          <Input
+          <NumericInput
             id={`${formId}-${field.key}`}
-            type="number"
+            unstyled
+            className="glass-input w-full"
             step={field.step ?? 'any'}
             min={field.min}
             max={field.max}
-            value={(value as number) ?? ''}
-            onChange={(e) => onChange(field.key, e.target.value ? Number(e.target.value) : undefined)}
+            value={(value as number | '' | null | undefined) ?? ''}
+            allowEmpty
+            onValueChange={(next) => onChange(field.key, next)}
             placeholder={field.placeholder}
             disabled={field.disabled}
           />
@@ -178,7 +181,7 @@ export const FormModal = memo(function FormModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={title} size={size}>
+    <Modal open={open} onClose={() => { if (!loading) onClose(); }} title={title} size={size}>
       {/* 校验提示: 默认交给浏览器原生气泡, noValidate 的表单由调用方的校验器负责 */}
       <form onSubmit={handleSubmit} noValidate={noValidate} className="space-y-4">
         {fields.map((field) => (
@@ -196,7 +199,7 @@ export const FormModal = memo(function FormModal({
           <Button type="submit" variant="primary" className="flex-1" disabled={loading}>
             {loading ? '处理中...' : submitText}
           </Button>
-          <Button type="button" variant="default" onClick={onClose}>
+          <Button type="button" variant="default" onClick={onClose} disabled={loading}>
             取消
           </Button>
         </div>

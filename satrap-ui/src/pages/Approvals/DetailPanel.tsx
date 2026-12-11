@@ -5,6 +5,7 @@ import {
   RefreshCw, ShieldCheck, User, Users, X, XCircle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, IconButton, Textarea, toast } from '@/components/kit';
 import { Avatar, DecisionChip, ExpiryText, JsonBlock, RiskChip, SourceChip, StateChip } from './bits';
 import {
@@ -201,17 +202,23 @@ export interface DetailPanelProps {
   now: number;
   busy: boolean;
   output?: DecisionOutput;
+  note?: string;
+  onNoteChange?: (note: string) => void;
   onApprove: (item: UnifiedAction, note: string) => void;
   onReject: (item: UnifiedAction, note: string) => void;
   onClose?: () => void;
   onRefresh: () => void;
 }
 
-export function DetailPanel({ item, now, busy, output, onApprove, onReject, onClose, onRefresh }: DetailPanelProps) {
-  const [note, setNote] = useState('');
+export function DetailPanel({ item, now, busy, output, note: controlledNote, onNoteChange, onApprove, onReject, onClose, onRefresh }: DetailPanelProps) {
+  const [localNote, setLocalNote] = useState('');
+  const note = controlledNote ?? localNote;
+  const setNote = onNoteChange ?? setLocalNote;
   const itemKey = item ? actionKey(item) : '';
 
-  useEffect(() => { setNote(''); }, [itemKey]);
+  useEffect(() => {
+    if (onNoteChange === undefined) setLocalNote('');
+  }, [itemKey, onNoteChange]);
 
   if (!item) {
     return (
@@ -241,8 +248,9 @@ export function DetailPanel({ item, now, busy, output, onApprove, onReject, onCl
   const riskKey = (item.risk || 'unknown').toLowerCase();
 
   const copyId = () => {
-    void navigator.clipboard?.writeText(item.action_id);
-    toast.success('动作 ID 已复制', item.action_id);
+    void copyTextToClipboard(item.action_id)
+      .then(() => toast.success('动作 ID 已复制', item.action_id))
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   return (

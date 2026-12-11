@@ -2,12 +2,17 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { create } from 'zustand';
-import { CornerDownLeft, MessageSquarePlus, Moon, PanelLeft, Play, RefreshCw, Search, Square } from 'lucide-react';
+import { CornerDownLeft, MessageSquarePlus, Moon, PanelLeft, Play, RefreshCw, Search, Square, Workflow } from 'lucide-react';
 import { useBackendStore } from '@/stores/useBackendStore';
 import { usePrefsStore } from '@/stores/usePrefsStore';
+import { useConfigStore } from '@/stores/useConfigStore';
 import { switchTheme } from '@/hooks/useTheme';
+import { useConfirm } from '@/hooks/useConfirm';
 import { toast } from '@/components/ui/Toast';
 import { cn } from '@/utils/cn';
+import { isImeComposing, isPasswordGateLocked, registerEscapeLayer } from '@/utils/overlayStack';
+import { usePresence } from '@/hooks/usePresence';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
 import { hiddenNav, navGroups, type NavTint } from './nav';
 
 export const useCommandPalette = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
@@ -48,44 +53,52 @@ function Highlight({ text, hits }: { text: string; hits: number[] }) {
   return <>{Array.from(text).map((char, index) => marked.has(index) ? <mark key={index} className="bg-transparent font-semibold text-accent">{char}</mark> : char)}</>;
 }
 
-/** Ctrl/⌘+K 唤起的全局命令面板, Ctrl/⌘+B 切换侧栏 */
-export function CommandPalette() {
-  const { open, setOpen } = useCommandPalette();
+function CommandPaletteDialog({ onClose, closing = false }: { onClose: () => void; closing?: boolean }) {
   const navigate = useNavigate();
   const toggleSidebar = usePrefsStore((state) => state.toggleSidebar);
   const isRunning = useBackendStore((state) => state.isRunning);
   const busy = useBackendStore((state) => state.operation !== null);
+  const edictumConfigs = useConfigStore((state) => state.edictumConfigs);
+  const confirm = useConfirm();
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
-      const key = event.key.toLowerCase();
-      if (key === 'k') { event.preventDefault(); setOpen(!useCommandPalette.getState().open); }
-      if (key === 'b') { event.preventDefault(); toggleSidebar(); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [setOpen, toggleSidebar]);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActive(0);
+    if (closing) return;
+    // 流程编辑器入口来自命名配置列表; 打开面板时刷新, 读取失败只是少了这些入口
+    void useConfigStore.getState().fetchEdictumConfigs().catch(() => undefined);
     const restore = document.activeElement as HTMLElement | null;
     requestAnimationFrame(() => inputRef.current?.focus());
-    return () => restore?.focus?.();
-  }, [open]);
+    // 挂到统一 Escape 栈, 即使输入框失焦按 Esc 仍只关闭命令面板且不串关下层抽屉
+    const unregisterEscape = registerEscapeLayer(onClose);
+    return () => {
+      unregisterEscape();
+      restore?.focus?.();
+    };
+  }, [onClose, closing]);
 
   const commands = useMemo<Command[]>(() => {
     const pages: Command[] = [...navGroups, ...hiddenNav].flatMap((group) => group.items.map((item) => ({
       id: item.path, section: '页面' as const, label: item.label, hint: group.label, keywords: item.keywords,
       icon: <item.icon className="h-4 w-4" />, tint: group.tint, run: () => navigate(item.path),
     })));
+    const flows: Command[] = Object.entries(edictumConfigs)
+      .filter(([, config]) => config.edictum_type === 'flow')
+      .map(([name]) => ({
+        id: `flow:${name}`, section: '页面' as const, label: `编辑流程 · ${name}`, hint: 'Agent 配置', keywords: `flow lcbj ${name}`,
+        icon: <Workflow className="h-4 w-4" />, tint: 'purple' as const, run: () => navigate(`/agents/${encodeURIComponent(name)}/flow`),
+      }));
     const backend = async (action: 'start' | 'stop' | 'restart') => {
+      if (action === 'stop') {
+        const accepted = await confirm('停止后端会中断所有平台连接与进行中的会话，确定停止吗？', {
+          title: '停止后端',
+          confirmText: '确认停止',
+          variant: 'danger',
+        });
+        if (!accepted) return;
+      }
       const result = await useBackendStore.getState().controlBackend(action);
       toast(result.ok ? 'success' : 'error', result.ok ? { start: '后端已启动', stop: '后端已停止', restart: '后端已重启' }[action] : result.error || '操作未成功');
     };
@@ -100,8 +113,8 @@ export function CommandPalette() {
       { id: 'theme', section: '操作', label: '切换主题', keywords: 'theme dark light qhzt', icon: <Moon className="h-4 w-4" />, run: () => switchTheme() },
       { id: 'sidebar', section: '操作', label: '展开 / 收起侧栏', keywords: 'sidebar cl', icon: <PanelLeft className="h-4 w-4" />, shortcut: ['Ctrl', 'B'], run: toggleSidebar },
     ];
-    return [...pages, ...actions];
-  }, [navigate, isRunning, busy, toggleSidebar]);
+    return [...pages, ...flows, ...actions];
+  }, [navigate, isRunning, busy, toggleSidebar, edictumConfigs, confirm]);
 
   const results = useMemo(() => {
     const needle = query.trim();
@@ -117,27 +130,27 @@ export function CommandPalette() {
     listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active]);
 
-  if (!open) return null;
-
-  const run = (command: Command) => { setOpen(false); requestAnimationFrame(command.run); };
+  const run = (command: Command) => { onClose(); requestAnimationFrame(command.run); };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape') { event.preventDefault(); setOpen(false); }
+    if (isImeComposing(event)) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); setActive((value) => Math.min(results.length - 1, value + 1)); }
     if (event.key === 'ArrowUp') { event.preventDefault(); setActive((value) => Math.max(0, value - 1)); }
     if (event.key === 'Enter' && results[active]) { event.preventDefault(); run(results[active].command); }
   };
 
+  useScrollEdges(listRef, [results.length, query]);
+
   let lastSection = '';
 
   return createPortal(
-    <div className="fixed inset-0 z-[160] flex items-start justify-center px-4 pt-[12vh]">
-      <div className="glass-overlay" onClick={() => setOpen(false)} aria-hidden />
+    <div className={cn('fixed inset-0 z-[160] flex items-start justify-center px-4 pt-[12vh]', closing && 'pointer-events-none')}>
+      <div className={cn('glass-overlay', closing ? 'animate-fade-out' : 'animate-fade')} onClick={onClose} aria-hidden />
       <div
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"
         className="surface surface-strong relative w-full max-w-[600px] overflow-hidden !rounded-[20px] !shadow-[var(--shadow-3)]"
-        style={{ animation: 'dialog-in 380ms var(--ease-out) both' }}
+        style={{ animation: closing ? 'dialog-out 180ms var(--ease-standard) forwards' : 'dialog-in 380ms var(--ease-out) both' }}
         onKeyDown={onKeyDown}
       >
         <div className="flex items-center gap-3 border-b border-glass-border px-4">
@@ -157,7 +170,7 @@ export function CommandPalette() {
           <kbd>Esc</kbd>
         </div>
 
-        <div ref={listRef} id="command-palette-list" role="listbox" className="custom-scrollbar max-h-[min(56vh,440px)] overflow-y-auto p-2">
+        <div ref={listRef} id="command-palette-list" role="listbox" className="custom-scrollbar fade-edges max-h-[min(56vh,440px)] overflow-y-auto p-2">
           {results.length === 0 && <div className="py-12 text-center text-sm text-text-tertiary">没有找到 “{query}” 相关的结果</div>}
           {results.map(({ command, hits }, index) => {
             const header = command.section !== lastSection ? command.section : null;
@@ -199,4 +212,26 @@ export function CommandPalette() {
     </div>,
     document.body,
   );
+}
+
+/** Ctrl/⌘+K 唤起的全局命令面板, Ctrl/⌘+B 切换侧栏; 关闭态不订阅业务配置也不计算搜索列表 */
+export function CommandPalette() {
+  const open = useCommandPalette((state) => state.open);
+  const setOpen = useCommandPalette((state) => state.setOpen);
+  const toggleSidebar = usePrefsStore((state) => state.toggleSidebar);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (isPasswordGateLocked()) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === 'k') { event.preventDefault(); setOpen(!useCommandPalette.getState().open); }
+      if (key === 'b') { event.preventDefault(); toggleSidebar(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setOpen, toggleSidebar]);
+
+  const { mounted, state } = usePresence(open, 180);
+  return mounted ? <CommandPaletteDialog closing={state === 'closing'} onClose={() => setOpen(false)} /> : null;
 }

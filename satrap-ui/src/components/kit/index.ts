@@ -1,9 +1,10 @@
 export { Badge, StatusDot, type Tone } from './Badge';
 export { Button, IconButton, type ButtonProps, type IconButtonProps } from './Button';
 export { Card, CardHeader, type CardProps } from './Card';
+export { Collapse, type CollapseProps } from './Collapse';
 export { Drawer } from './Drawer';
 export { CountUp, EmptyState, PageHeader, Skeleton, Sparkline } from './Feedback';
-export { Field, Input, Textarea } from './Field';
+export { Field, Input, NumericInput, Textarea, type NumericInputProps } from './Field';
 export { Modal } from './Modal';
 export { Select, type SelectOption } from './Select';
 export { Switch } from './Switch';

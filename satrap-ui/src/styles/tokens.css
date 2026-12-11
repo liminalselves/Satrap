@@ -7,8 +7,18 @@
 @property --my { syntax: '<length>'; inherits: false; initial-value: -999px; }
 @property --mouse-x { syntax: '<length>'; inherits: false; initial-value: -999px; }
 @property --mouse-y { syntax: '<length>'; inherits: false; initial-value: -999px; }
-/* 反光层是宿主自身的伪元素或贴边子层, 显式继承宿主坐标 */
-*::before, *::after, .glass-rim { --mx: inherit; --my: inherit; --mouse-x: inherit; --mouse-y: inherit; }
+/* 反光层是宿主自身的伪元素或贴边子层, 仅对其精确显式继承宿主坐标 */
+.surface::before, .surface::after,
+.tile::before, .tile::after,
+.nav-item::after, .ctl::after,
+.glass-card::after, .glass-sidebar::after,
+.glass-header::after, .glass-nav-item::after,
+.glass-button::after, .glass-rim {
+  --mx: inherit;
+  --my: inherit;
+  --mouse-x: inherit;
+  --mouse-y: inherit;
+}
 
 :root {
   color-scheme: dark;

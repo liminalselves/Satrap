@@ -10,27 +10,23 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Iterator, Mapping, Sequence
 import copy
+from satrap.core.type.conversation import CallOrigin
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from satrap.core.framework.Base import AsyncModelWorkflowFramework
 
 
-@dataclass(frozen=True)
-class CallOrigin:
-    """在入站边界冻结的来源身份, 不包含可继承的管理员权限"""
+current_flow_workflow: ContextVar[AsyncModelWorkflowFramework | None] = ContextVar(
+    "satrap_flow_current_workflow", default=None,
+)
+"""流程会话当前运行的 WF; 未绑定时回退到 session._wf"""
 
-    adapter_id: str
-    self_id: str
-    chat_type: str
-    chat_id: str
-    actor_id: str
-    source_message_id: str
-    request_id: str
-    actor_kind: str = "platform_user"
-    route_user_id: str = ""
-    conversation_kind: str = ""
-    conversation_id: str = ""
-    agent_route_generation: int = 0
-    group_route_generation: int = 0
-    group_role: str = ""
+current_flow_run: ContextVar[tuple[str, str, str] | None] = ContextVar(
+    "satrap_flow_current_run", default=None,
+)
+"""当前运行的 (wf_id, event_id, run_id), 用于计量和来源归属"""
 
 
 @dataclass
@@ -51,6 +47,12 @@ class _ToolScope:
     workflow: object
     messages: tuple[dict[str, object], ...]
     parent: _ToolScope | None
+    task_id: str | None
+    """最外层工具工作流的任务 ID, 供嵌套子代理归属文件变更"""
+    delegated: bool
+    """当前工作流是否在另一个工作流的工具调用内运行"""
+    step_key: str | None
+    """可恢复执行分配的稳定工具步骤键"""
     active: bool = True
 
 
@@ -66,6 +68,27 @@ def current_tool_workflow() -> object | None:
     """
     scope = _TOOL_WORKFLOW.get()
     return scope.workflow if scope is not None and scope.active else None
+
+
+def current_tool_task() -> tuple[str, bool] | None:
+    """
+    获取当前工具调用所属的任务
+
+    返回:
+    - (主任务 ID, 是否由子代理执行); 无有效任务时返回 None
+    """
+    scope = _TOOL_WORKFLOW.get()
+    if scope is None or not scope.active or scope.task_id is None:
+        return None
+    return scope.task_id, scope.delegated
+
+
+def current_tool_step() -> tuple[str, str] | None:
+    """取得主工作流的持久化任务及工具步骤标识"""
+    scope = _TOOL_WORKFLOW.get()
+    if scope is None or not scope.active or scope.delegated or scope.task_id is None or scope.step_key is None:
+        return None
+    return scope.task_id, scope.step_key
 
 
 def current_tool_messages(workflow: object) -> list[dict[str, object]]:
@@ -87,20 +110,30 @@ def current_tool_messages(workflow: object) -> list[dict[str, object]]:
 
 
 @contextmanager
-def bind_tool_workflow(workflow: object, messages: Sequence[Mapping[str, object]] = ()) -> Iterator[None]:
+def bind_tool_workflow(
+    workflow: object, messages: Sequence[Mapping[str, object]] = (), *, task_id: str | None = None,
+    step_key: str | None = None,
+) -> Iterator[None]:
     """
     在工具调用边界绑定执行者, 嵌套子 Agent 结束后恢复主工作流
 
     参数:
     - workflow: 实际调用工具的工作流
     - messages: 本轮待提交消息, 默认空序列; 仅冻结可见角色, 正文和工具证据
+    - task_id: 执行引擎提供的本轮 ID, 嵌套调用继承仍有效的主任务 ID
+    - step_key: 可恢复工具的稳定步骤标识, 普通执行为 None
 
     返回:
     - 工具执行上下文
     """
     visible = tuple({key: copy.deepcopy(row[key]) for key in ("role", "content", "tool_calls", "tool_call_id", "name")
                      if key in row} for row in messages)
-    scope = _ToolScope(workflow, visible, _TOOL_WORKFLOW.get())
+    parent = _TOOL_WORKFLOW.get()
+    delegated = False
+    if parent is not None and parent.active and parent.task_id is not None:
+        task_id = parent.task_id
+        delegated = parent.delegated or parent.workflow is not workflow
+    scope = _ToolScope(workflow, visible, parent, task_id, delegated, step_key)
     token = _TOOL_WORKFLOW.set(scope)
     try:
         yield

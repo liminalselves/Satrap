@@ -8,7 +8,6 @@ import { Button, IconButton } from '@/components/kit/Button';
 import { Badge } from '@/components/kit/Badge';
 import { PageHeader, EmptyState } from '@/components/kit/Feedback';
 import { controlApi } from '@/api/control';
-import { historyApi } from '@/api/contracts';
 import type { ConversationAggregates } from '@/api/contracts';
 import type { ConversationCatalog, ConversationPlatform, ConversationRecord } from '@/api/types';
 import { useDirtyGuard } from '@/hooks/useDirtyGuard';
@@ -113,33 +112,29 @@ export function Conversations() {
     return () => { disposed = true; };
   }, [setSearch]);
 
+  // 目录与聚合在同一请求内返回 (include=aggregates); aggregates_complete=false 时明确只覆盖成功来源
   useEffect(() => {
-    if (view !== 'threads') { setLoading(false); return; }
+    if (view !== 'threads') { setLoading(false); setAggregates(null); return; }
     let disposed = false;
     setLoading(true); setError('');
-    controlApi.listConversationRecords(platform, submitted, offset, { type: platformType, filters: JSON.parse(filtersKey) })
-      .then((data) => { if (!disposed) setResult({ ...data, items: data.items.map((item) => ({ ...item, platform_id: item.platform_id || platform })) }); })
-      .catch((reason) => { if (!disposed) setError(errorText(reason)); })
+    controlApi.listConversationRecords(platform, submitted, offset, {
+      type: platformType,
+      filters: JSON.parse(filtersKey),
+      include: 'aggregates',
+    })
+      .then((data) => {
+        if (disposed) return;
+        setResult({ ...data, items: data.items.map((item) => ({ ...item, platform_id: item.platform_id || platform })) });
+        setAggregates({ counts: data.aggregates, complete: data.aggregates_complete });
+      })
+      .catch((reason) => {
+        if (disposed) return;
+        setError(errorText(reason));
+        setAggregates({ counts: undefined, complete: false });
+      })
       .finally(() => { if (!disposed) setLoading(false); });
     return () => { disposed = true; };
   }, [platform, platformType, submitted, offset, filtersKey, refresh, view]);
-
-  // 目录聚合: 覆盖全部匹配结果; aggregates_complete=false 时明确只覆盖成功来源
-  useEffect(() => {
-    if (view !== 'threads') { setAggregates(null); return; }
-    let disposed = false;
-    const params: Record<string, string | number | undefined> = {
-      platform_id: platform || undefined,
-      scope: platform ? undefined : 'all',
-      platform_type: platformType || undefined,
-      q: submitted || undefined,
-    };
-    Object.entries(filters).forEach(([key, value]) => { if (value) params[`filter.${key}`] = value; });
-    historyApi.aggregates(params).then((data) => {
-      if (!disposed) setAggregates({ counts: data.aggregates, complete: data.aggregates_complete });
-    }).catch(() => { if (!disposed) setAggregates({ counts: undefined, complete: false }); });
-    return () => { disposed = true; };
-  }, [view, platform, platformType, submitted, filtersKey]);
 
   useEffect(() => {
     if (view === 'archive' || !selected || !recordPlatform) return;
@@ -339,7 +334,7 @@ export function Conversations() {
             </div>
           </div>
 
-          <div className="scroll min-h-0 flex-1 space-y-0.5 p-2">
+          <div className="scroll fade-edges min-h-0 flex-1 space-y-0.5 p-2">
             {error && <div className="px-1 pb-1"><Notice tone="error">{error}</Notice></div>}
             {result.warnings?.map((warning) => <div key={warning} className="px-1 pb-1"><Notice tone="warning">{warning}</Notice></div>)}
             {loading && <div className="space-y-2 p-1"><div className="skeleton h-[74px]" /><div className="skeleton h-[74px]" /><div className="skeleton h-[74px]" /></div>}
@@ -425,7 +420,7 @@ function FilterRail({ platforms, types, platformType, platformId, onType, onPlat
         </div>
         <p className="mt-0.5 text-[10.5px] leading-4 text-fg-4">平台与对象共同决定读取哪个实例的数据。</p>
       </div>
-      <div className="scroll min-h-0 flex-1 space-y-3.5 p-3">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-3.5 p-3">
         <section>
           <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-4">平台类型</p>
           <div className="space-y-1">

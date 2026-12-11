@@ -370,6 +370,37 @@ def test_parse_call_response_extracts_cache_hit_aliases(
     assert parsed.usage is not None
     assert parsed.usage.cached_tokens == expected
 
+
+def test_parse_call_response_normalizes_cache_write_and_uncached_input() -> None:
+    """OpenAI 包含式与 Anthropic 分离式缓存口径均应正确提取 cache_write 与 uncached_input"""
+    openai_like = parse_call_response({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_creation_tokens": 40},
+        },
+    })
+    assert openai_like.usage is not None
+    assert openai_like.usage.cached_tokens == 30
+    assert openai_like.usage.cache_write_tokens == 40
+    assert openai_like.usage.uncached_input_tokens == 30
+
+    anthropic_like = parse_call_response({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "input_tokens": 25,
+            "output_tokens": 15,
+            "cache_read_input_tokens": 50,
+            "cache_creation_input_tokens": 30,
+        },
+    })
+    assert anthropic_like.usage is not None
+    assert anthropic_like.usage.cached_tokens == 50
+    assert anthropic_like.usage.cache_write_tokens == 30
+    assert anthropic_like.usage.uncached_input_tokens == 25
+
 @pytest.mark.asyncio
 async def test_async_llm_api_error_honors_return_false() -> None:
     """APIError 被抑制时应遵守 return_false 返回契约"""
@@ -934,6 +965,144 @@ def test_malformed_tool_arguments_return_correction_instead_of_execution() -> No
     _, result = manager.execute_tool_call(call)
     assert result["error_type"] == "invalid_arguments"
     assert "有效的 JSON 对象" in result["error"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_tool_schema_rejects_stringified_and_invalid_nested_arguments(asynchronous: bool) -> None:
+    """同步和异步工具都按 Schema 校验数组与嵌套字段, 拒绝时不进入业务代码"""
+    schema = {"tool_calls": {"type": "array", "items": {"type": "object", "properties": {
+        "function": {"type": "object", "properties": {"arguments": {"type": "string"}}},
+    }}}}
+    executed: list[list[dict[str, Any]]] = []
+
+    class SubmitTool(_tool_calling_Tool):
+        """同步记录收到的业务调用"""
+
+        def execute(self, tool_calls: list[dict[str, Any]]) -> dict[str, bool]:
+            executed.append(tool_calls)
+            return {"ok": True}
+
+    class AsyncSubmitTool(AsyncTool):
+        """异步记录收到的业务调用"""
+
+        async def execute(self, tool_calls: list[dict[str, Any]]) -> dict[str, bool]:
+            executed.append(tool_calls)
+            return {"ok": True}
+
+    if asynchronous:
+        async_manager = AsyncToolsManager()
+        async_manager.register_tool(AsyncSubmitTool("submit_turn", "提交业务调用", schema))
+    else:
+        sync_manager = _tool_calling_ToolsManager()
+        sync_manager.register_tool(SubmitTool("submit_turn", "提交业务调用", schema))
+
+    sent = [{"function": {"arguments": '{"content":"合成内容"}'}}]
+    for value, path, expected_type in (
+        (json.dumps(sent), "$.tool_calls", "array"),
+        ([{"function": {"arguments": {"content": "不可回显的参数正文"}}}],
+         "$.tool_calls[0].function.arguments", "string"),
+        (sent, None, None),
+    ):
+        response = parse_call_response({"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": "submit", "function": {"name": "submit_turn", "arguments": json.dumps({"tool_calls": value})}}],
+        }}]})
+        assert response.tool_calls is not None
+        call = response.tool_calls[0]
+        if asynchronous:
+            _, result = await async_manager.execute_tool_call(call)
+        else:
+            _, result = sync_manager.execute_tool_call(call)
+        if path is not None:
+            assert result["ok"] is False and result["error_type"] == "invalid_arguments"
+            assert path in result["error"] and expected_type in result["error"]
+            assert "不可回显的参数正文" not in result["error"]
+            assert not executed
+        else:
+            assert result["ok"] and executed == [sent]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("layout", ["inline", "reference", "same-dialect", "older-dialect", "local-scope"])
+async def test_tool_schema_validates_decimal_multiple_of_exactly(
+    asynchronous: bool, layout: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """金额按十进制整除校验, 同步和异步入口保留传入业务工具的数值"""
+    dialect = "https://json-schema.org/draft/2020-12/schema"
+    amount: dict[str, Any] = {"type": "number", "multipleOf": 0.01}
+    if layout == "same-dialect":
+        amount["$schema"] = dialect
+    elif layout == "older-dialect":
+        amount["$schema"] = "http://json-schema.org/draft-07/schema#"
+    elif layout == "local-scope":
+        amount = {
+            "$schema": dialect,
+            "$id": "https://schemas.example.test/payment-amount",
+            "$ref": "#/$defs/unit",
+            "$defs": {"unit": amount},
+        }
+    field = amount if layout == "inline" else {"$ref": "#/$defs/amount"}
+    schema = {"payment": {"type": "object", "properties": {"amount": field}}}
+    executed: list[float] = []
+
+    class PaymentTool(_tool_calling_Tool):
+        """同步记录进入业务层的原始金额"""
+
+        def execute(self, payment: dict[str, float]) -> str:
+            executed.append(payment["amount"])
+            return "ok"
+
+    class AsyncPaymentTool(AsyncTool):
+        """异步记录进入业务层的原始金额"""
+
+        async def execute(self, payment: dict[str, float]) -> str:
+            executed.append(payment["amount"])
+            return "ok"
+
+    if asynchronous:
+        async_manager = AsyncToolsManager()
+        async_tool = AsyncPaymentTool("payment", "提交金额", schema)
+        async_manager.register_tool(async_tool)
+        tool = async_tool
+    else:
+        sync_manager = _tool_calling_ToolsManager()
+        sync_tool = PaymentTool("payment", "提交金额", schema)
+        sync_manager.register_tool(sync_tool)
+        tool = sync_tool
+    definition = tool.get_tool_defined()
+    parameters = definition["function"]["parameters"]
+    parameters["$schema"] = dialect
+    if layout != "inline":
+        parameters["$defs"] = {"amount": amount}
+    monkeypatch.setattr(tool, "get_tool_defined", lambda: definition)
+    amounts = [0.30, 0.29, -0.29, 2, 0.291, 0.30000000000000004]
+    for index, amount in enumerate(amounts):
+        params = {"payment": {"amount": amount}}
+        result = (await async_manager.execute_tool("payment", params) if asynchronous
+                  else sync_manager.execute_tool("payment", params))
+        if index < 4:
+            assert result == "ok"
+        else:
+            assert result["error_type"] == "invalid_arguments"
+            assert "$.payment.amount" in result["error"]
+    assert executed == amounts[:4]
+
+
+def test_invalid_tool_schema_is_isolated_without_exposing_arguments(monkeypatch) -> None:
+    """工具声明损坏时返回明确失败, 诊断保留异常类型且隐藏参数值"""
+    from satrap.core.utils.TCBuilder.manager_base import logger as tool_logger
+
+    tool = CalculatorTool()
+    tool.params_dict = {"expression": ("undefined_schema_type", "无效的工具声明")}
+    manager = _tool_calling_ToolsManager()
+    manager.register_tool(tool)
+    logs: list[str] = []
+    monkeypatch.setattr(tool_logger, "error", logs.append)
+
+    result = manager.execute_tool("calculate", {"expression": "private argument"})
+
+    assert result["ok"] is False and result["error_type"] == "invalid_tool_schema"
+    assert "UnknownType" in logs[0]
+    assert "private argument" not in result["error"] + logs[0]
 
 
 @pytest.mark.parametrize("enabled", [False, True])

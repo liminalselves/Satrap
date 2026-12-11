@@ -32,6 +32,33 @@ config_schema:
     maximum: 3600
     integer: true
     description: "shell 命令默认超时秒数 (1-3600 整数, 单次调用可覆盖)"
+  subagent_max_concurrency:
+    type: number
+    default: 3
+    minimum: 1
+    maximum: 32
+    integer: true
+    description: "异步会话内前后台子代理共享的并发上限 (1-32 整数)"
+  subagent_explore_model:
+    type: llm
+    default: ""
+    label: "探索子代理模型"
+    description: "explore 使用的模型配置, 留空沿用父会话模型"
+  subagent_worker_model:
+    type: llm
+    default: ""
+    label: "执行子代理模型"
+    description: "worker 使用的模型配置, 留空沿用父会话模型"
+  subagent_advance_worker_model:
+    type: llm
+    default: ""
+    label: "高级执行子代理模型"
+    description: "为 advance_worker 选择更高能力的模型配置, 配置后可启用该角色"
+  subagent_advance_worker_enabled:
+    type: boolean
+    default: false
+    label: "向主 Agent 暴露高级执行角色"
+    description: "启用并选择高级执行模型后, 主 Agent 可委派 advance_worker"
   protected_dirs:
     type: string
     default: ""
@@ -40,33 +67,114 @@ config_schema:
     type: string
     default: ""
     description: "shell 子进程显式放行的环境变量名 (逗号分隔); 其余密钥类变量 (如 *_API_KEY, *_TOKEN) 默认剥离"
+  python_lsp_command:
+    type: string
+    default: ""
+    description: "受信任的 Python 语言服务器命令, 使用 JSON 字符串数组 (含可执行文件), 留空禁用"
+  typescript_lsp_command:
+    type: string
+    default: ""
+    description: "受信任的 JavaScript/TypeScript 语言服务器命令, 使用 JSON 字符串数组 (含可执行文件), 留空禁用"
 
 # 能力组成描述 (可选, 名字 -> 描述; 仅作展示补充, 自动扫描为注册真相源)
 # 注: search/fetch_page 由 base_take 提供, memory 由独立记忆插件提供
 tools:
   ask_user: 向用户提问并等待回复, 用于获取缺失信息或确认意图; 需要宿主通过 session.user_input_provider 特殊适配提问展示和回答回填
   shell: 在本机执行 shell 命令 (Windows PowerShell/cmd, POSIX bash/sh), 默认按系统选择, 按三档模式审批, 计划模式禁用
-  subagent: 在独立上下文中运行子代理处理任务, 用于并行调研/独立子任务
-  read_file: 分页读取单个文件, 外部文件按宿主三档模式审批
-  write_file: 写入或追加内容到工作区内文件 (需批准)
-  edit_file: 在文件中精确替换一段文本 (old -> new)
-  search_replace: 在一个文件内批量执行多对精确文本替换
+  shell_control: 查询、读取、等待或取消已审批的异步后台命令
+  subagent: 在独立上下文中委派任务, explore 支持批量只读调研及异步后台执行, 执行角色支持单项执行
+  subagent_control: 查询、等待或取消异步后台探索, 也可向指定任务补充指令
+  read_file: 分页读取单个文件并返回行号、编辑版本和适用的子目录 AGENTS.md, 外部文件按宿主三档模式审批
+  write_file: 新建文件, 或在读取已有文件后覆盖或追加
+  edit_file: 按读到的版本精确匹配文本或替换指定行范围
+  search_replace: 基于同一个已读版本批量替换互不重叠的文本或行范围
+  apply_patch: 同批新建、修改、移动或删除 UTF-8 文本文件, 整批预检和审批
   todo_write: 管理任务清单, 用于多步任务跟踪
-  list_dir: 列出工作区内目录内容
+  list_dir: 列出工作区内目录内容及适用的子目录 AGENTS.md
   glob_files: 按 glob 模式递归搜索文件
-  grep_files: 在指定目录内按正则搜索文件内容
+  grep_files: 在指定目录或单个文件中按正则分页搜索内容, 默认遵守 .gitignore
+  workspace_diff: 只读查看 Git 工作区变更, 或按任务查看主 Agent 和子 Agent 实际发布的文件操作
+  workspace_undo: 预览和按整批撤销同一任务发布的普通文本文件变更
+  code_nav: 使用宿主配置的语言服务器查定义、查引用或列出文档符号
 skills:
   goal: "持续目标: 设置后每轮推进直至完成, 与 /goal 命令搭配"
   plan: "计划模式: 只读分析和规划, 禁止修改文件和运行本机命令, 使用 /plan 切换"
 handlers:
-  satrap_coding.inject: 在用户输入前注入持续目标上下文
+  satrap_coding.inject: 注入持续目标和工作区根目录 AGENTS.md 的本轮快照
 commands:
   goal: "设置持续目标并自动推进: /goal <目标>; status 查看, done 完成, clear 清除"
   plan: "切换计划模式: /plan on 只读分析和规划, 禁止修改文件和运行本机命令; /plan off 恢复"
 mcp: {}
 
+frontend:
+  sidebar:
+    title: "任务清单"
+    description: "多步任务与阶段目标"
+    icon: "list-todo"
+    badge: "{badge_text}"
+  actions:
+    toggle_todo:
+      label: "切换任务完成状态"
+      description: "在前端勾选或取消完成指定序号的任务条目"
+      params:
+        index:
+          type: number
+          integer: true
+          minimum: 1
+          label: "任务序号"
+          required: true
+    clear_todos:
+      label: "清空清单"
+      description: "清空当前对话的所有待办任务条目"
+      confirm: "确认清空当前对话的所有待办任务吗？"
+  slots:
+    chat-sidebar:
+      - type: section
+        title: "阶段目标"
+        collapsible: true
+        visible_when:
+          has_goal: true
+        children:
+          - type: line-item
+            label: "{goal_text}"
+            value: "{goal_status_label}"
+            sublabel: "{goal_summary}"
+            tone: "accent"
+          - type: progress
+            label: "子任务进度"
+            now: "goal_done"
+            full: "goal_total"
+            detail: "{goal_done} / {goal_total} 已完成"
+            visible_when:
+              has_goal_subtasks: true
+      - type: section
+        title: "任务进度"
+        collapsible: true
+        children:
+          - type: checklist
+            from: "todos"
+            empty_text: "当前暂无多步任务，智能体规划任务后将自动同步到这里。"
+            toggle_action: "toggle_todo"
+          - type: button
+            label: "清空清单"
+            action: "clear_todos"
+            tone: "neutral"
+            visible_when:
+              has_todos: true
+    chat-dock:
+      - type: checklist
+        display: "active"
+        from: "todos"
+        title: "{dock_title}"
+        collapsible: true
+        show_elapsed: true
+        max_visible: 5
+        toggle_action: "toggle_todo"
+        visible_when:
+          has_todos: true
+
 compatibility:
-  satrap: ">=0.2,<0.3"
+  satrap: ">=0.3.0"
 
 applicability:
   session_types: [chat, platform, embedded]

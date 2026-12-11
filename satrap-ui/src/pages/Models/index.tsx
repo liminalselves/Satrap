@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '@/components/ui/Modal';
 import { controlApi, type AsrTestResult } from '@/api/control';
-import { sourceStateLabels, statsApi, type ModelsResponse, type ModelMetrics, type SourceCoverage } from '@/api/contracts';
+import { statsApi, type ModelsResponse, type ModelMetrics } from '@/api/contracts';
 import { startVisiblePoll } from '@/utils/visiblePoll';
 import { cn } from '@/utils/cn';
 import type { Tint } from '@/components/kit';
@@ -72,20 +72,12 @@ const KIND_META: Record<ModelType, { icon: ReactNode; tint: Tint }> = {
   asr: { icon: <AudioLines className="h-3.5 w-3.5" />, tint: 'pink' },
 };
 
-const SERVICE_NAMES: Record<string, string> = { control: '控制服务', backend: '后端服务', chat: 'Chat 服务' };
-
 function finite(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function callsLabel(calls: number | null): string {
   return calls === null ? '—' : calls.toLocaleString();
-}
-
-function sourceTone(state: SourceCoverage['state']): 'green' | 'orange' | 'red' {
-  if (state === 'available') return 'green';
-  if (state === 'stale' || state === 'auth_required') return 'orange';
-  return 'red';
 }
 
 function tagsFor(type: ModelType, config: ModelConfig): string[] {
@@ -118,23 +110,6 @@ function tagsFor(type: ModelType, config: ModelConfig): string[] {
   }
 }
 
-function UsageCoverage({ usage }: { usage: ModelsResponse | null }) {
-  if (!usage || usage.complete !== false) return null;
-  const sources = Array.isArray(usage.sources) ? usage.sources.filter((source) => source && (source.state !== 'available' || source.complete === false)) : [];
-  const warnings = Array.isArray(usage.warnings) ? usage.warnings : [];
-  return (
-    <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-3">
-      <Badge tone="orange" dot>近 7 日用量数据不完整</Badge>
-      {sources.map((source) => (
-        <Badge key={source.service} tone={sourceTone(source.state)}>
-          {SERVICE_NAMES[source.service] ?? source.service} · {sourceStateLabels[source.state] ?? source.state}
-        </Badge>
-      ))}
-      {warnings.length > 0 && <span title={warnings.join('\n')} className="cursor-help underline decoration-dotted underline-offset-2">查看提示</span>}
-    </div>
-  );
-}
-
 export function Models() {
   const confirm = useConfirm();
   useConfigWatch(['llm', 'embedding', 'rerank', 'asr', 'img']);
@@ -154,6 +129,7 @@ export function Models() {
 
   const [activeTab, setActiveTab] = useState<ModelType>('llm');
   const [showModal, setShowModal] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [formData, setFormData] = useState<ModelFormData>({ name: '' });
   const [imgTestName, setImgTestName] = useState<string | null>(null);
@@ -228,37 +204,66 @@ export function Models() {
 
   const handleEdit = useCallback((name: string, config: ModelConfig) => {
     setEditingName(name);
-    setFormData({ ...config, name });
+    setFormData({
+      ...config,
+      name,
+      api_key: config.api_key?.includes('*') ? '' : config.api_key,
+    });
     setShowModal(true);
   }, []);
 
   const handleDelete = useCallback(async (name: string) => {
     if (!(await confirm(`确定要删除配置 "${name}" 吗？`))) return;
     const ok = await deleteModel(activeTab, name);
-    toast(ok ? 'success' : 'error', ok ? '已删除' : '删除失败');
+    toast(ok ? 'success' : 'error', ok ? '已删除' : (useConfigStore.getState().modelError || '删除失败'));
   }, [activeTab, deleteModel, confirm]);
 
   const handleSubmit = useCallback(async () => {
+    if (saving) return;
     const { name, ...config } = formData;
-    // 过滤空值
-    const cleanConfig = Object.fromEntries(
-      Object.entries(config).filter(([, value]) => value !== undefined && value !== ''),
-    );
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      toast('error', '请输入配置名称');
+      return;
+    }
 
-    let ok: boolean;
+    const payload: Record<string, unknown> = {};
     if (editingName) {
-      ok = await updateModel(activeTab, editingName, { ...cleanConfig, name });
+      for (const field of FIELD_META[activeTab]) {
+        const value = (config as Record<string, unknown>)[field.key];
+        if (field.key === 'api_key') {
+          const secret = typeof value === 'string' ? value.trim() : '';
+          if (secret) payload.api_key = secret;
+          continue;
+        }
+        if (value === undefined || value === '') {
+          payload[field.key] = null;
+        } else {
+          payload[field.key] = value;
+        }
+      }
     } else {
-      ok = await createModel(activeTab, name, cleanConfig);
+      for (const [key, value] of Object.entries(config)) {
+        if (value !== undefined && value !== '') payload[key] = value;
+      }
     }
 
-    if (ok) {
-      toast('success', editingName ? '已更新' : '已创建');
-      setShowModal(false);
-    } else {
-      toast('error', '操作失败');
+    setSaving(true);
+    try {
+      const ok = editingName
+        ? await updateModel(activeTab, editingName, { ...payload, name: trimmedName } as Partial<ModelConfig>)
+        : await createModel(activeTab, trimmedName, payload as Partial<ModelConfig>);
+
+      if (ok) {
+        toast('success', editingName ? '已更新' : '已创建');
+        setShowModal(false);
+      } else {
+        toast('error', useConfigStore.getState().modelError || '操作失败');
+      }
+    } finally {
+      setSaving(false);
     }
-  }, [formData, editingName, activeTab, updateModel, createModel]);
+  }, [saving, formData, editingName, activeTab, updateModel, createModel]);
 
   const handleFieldChange = useCallback((key: string, value: unknown) => {
     // 显式传 null 清除旧维度, 省略字段会保留后端原值
@@ -266,13 +271,23 @@ export function Models() {
   }, []);
 
   const formFields: FormField[] = useMemo(() => [
-    { key: 'name', label: '配置名称', required: true }, ...FIELD_META[activeTab],
-  ], [activeTab]);
+    { key: 'name', label: '配置名称', required: true },
+    ...FIELD_META[activeTab].map((field) => (
+      field.key === 'api_key' && editingName
+        ? { ...field, placeholder: '留空保留已保存的密钥' }
+        : field
+    )),
+  ], [activeTab, editingName]);
 
   const handleLLMSave = async (config: LLMConfig) => {
     const ok = editingName ? await updateModel('llm', editingName, config) : await createModel('llm', config.name, config);
-    toast(ok ? 'success' : 'error', ok ? (editingName ? '已更新' : '已创建') : '操作失败');
-    return ok;
+    if (!ok) {
+      const message = useConfigStore.getState().modelError || '操作失败';
+      toast('error', message);
+      throw new Error(message);
+    }
+    toast('success', editingName ? '已更新' : '已创建');
+    return true;
   };
 
   const handleImgSave = async (config: ImgConfig) => {
@@ -318,8 +333,6 @@ export function Models() {
           </div>
         </div>
       </div>
-
-      <UsageCoverage usage={usage} />
 
       {list.length === 0 ? (
         <Card padding="none" className="animate-rise">
@@ -415,12 +428,13 @@ export function Models() {
         initialConfig={editingName ? llmConfigs[editingName] : undefined} onClose={() => setShowModal(false)} onSave={handleLLMSave}
       /> : <FormModal
         open={showModal}
-        onClose={() => setShowModal(false)}
+        onClose={() => { if (!saving) setShowModal(false); }}
         title={editingName ? `编辑 ${currentTypeLabel}` : `新增 ${currentTypeLabel}`}
         fields={formFields}
         values={formData as unknown as Record<string, unknown>}
         onChange={handleFieldChange}
         onSubmit={handleSubmit}
+        loading={saving}
         submitText={editingName ? '保存修改' : '创建'}
         size="lg"
       />}

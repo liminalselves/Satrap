@@ -58,4 +58,23 @@ describe('契约客户端', () => {
     expect(sample.health.service).toBe('chat');
     expect(sample.rtt_ms).toBeGreaterThanOrEqual(0);
   });
+
+  it('approvalsApi.summary 并发相同请求单飞去重且单方取消不影响其他订阅者', async () => {
+    let resolveFetch!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFetch = resolve; }));
+    const { approvalsApi } = await import('./contracts');
+    const firstAbort = new AbortController();
+    const secondAbort = new AbortController();
+    const payload = { ok: true, pending: 2, expiring_soon: 1, by_platform: { qq: 2 }, generated_at: 100 };
+
+    const firstPromise = approvalsApi.summary({ platform_id: 'qq' }, firstAbort.signal);
+    const secondPromise = approvalsApi.summary({ platform_id: 'qq' }, secondAbort.signal);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    firstAbort.abort();
+    await expect(firstPromise).rejects.toMatchObject({ name: 'AbortError' });
+
+    resolveFetch(json(200, payload));
+    await expect(secondPromise).resolves.toEqual(payload);
+  });
 });

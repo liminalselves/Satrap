@@ -18,7 +18,7 @@ import json
 import math
 import time
 
-from .contracts import JsonValue, MessageCounts, MetricWindow, UsageTotals
+from satrap.core.type.telemetry import JsonValue, MessageCounts, MetricWindow, UsageTotals
 from .store import COUNTERS, HISTOGRAM_KEYS, HISTOGRAM_MS, TelemetryStore, json_text
 
 
@@ -283,8 +283,12 @@ def usage_totals(counters: Mapping[str, int]) -> UsageTotals:
             "input_tokens": counters.get("input_tokens", 0) if not count or counters.get("input_tokens_reported") else None,
             "output_tokens": counters.get("output_tokens", 0) if not count or counters.get("output_tokens_reported") else None,
             "cached_tokens": counters.get("cached_tokens", 0) if not count or counters.get("cached_tokens_reported") else None,
+            "cache_write_tokens": counters.get("cache_write_tokens", 0) if not count or counters.get("cache_write_tokens_reported") else None,
+            "uncached_input_tokens": counters.get("uncached_input_tokens", 0) if not count or counters.get("uncached_input_tokens_reported") else None,
             "total_tokens": counters.get("total_tokens", 0) if not count or counters.get("total_tokens_reported") else None,
-            "token_reported_calls": {name: counters.get(name + "_reported", 0) for name in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens")},
+            "token_reported_calls": {name: counters.get(name + "_reported", 0)
+                                     for name in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
+                                                  "uncached_input_tokens", "total_tokens")},
             "duration_p50_ms": percentile(.5), "duration_p95_ms": percentile(.95), "duration_method": "histogram"}
 
 

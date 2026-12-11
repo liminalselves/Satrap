@@ -106,7 +106,10 @@ export function PluginUsages({ plugin, onDirty, onSaved }: { plugin: ManagedPlug
   const [sessionContext, setSessionContext] = useState<PluginSettingsContext | null>(null);
   const location = data?.locations.find((item) => locationKey(item) === selected);
   const capabilities = useMemo(() => pluginCapabilities(plugin), [plugin]);
-  const dirty = !!location && !!draft && JSON.stringify(locationState(location)) !== JSON.stringify(draft);
+  const dirty = !!location && !!draft && (
+    location.present !== draft.present
+    || (location.present && JSON.stringify(locationState(location)) !== JSON.stringify(draft))
+  );
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
   useEffect(() => { runtimeScope.current = undefined; setRuntime([]); }, [plugin.name]);
   useEffect(() => {
@@ -138,10 +141,13 @@ export function PluginUsages({ plugin, onDirty, onSaved }: { plugin: ManagedPlug
     runtimeRequest.current++; runtimeRead.invalidate();
     void readRuntime().catch(() => undefined);
   }, [application.view?.result, readRuntime, runtimeRead]);
+  const invalidateRuntime = useCallback(() => {
+    runtimeRequest.current += 1;
+  }, []);
   useEffect(() => {
     const poll = startVisiblePoll(readRuntime, { interval: 5000 });
-    return () => { runtimeRequest.current++; poll.stop(); };
-  }, [readRuntime]);
+    return () => { invalidateRuntime(); poll.stop(); };
+  }, [readRuntime, invalidateRuntime]);
 
   const selectLocation = (key: string) => {
     if (dirty && !confirmDiscard()) return;

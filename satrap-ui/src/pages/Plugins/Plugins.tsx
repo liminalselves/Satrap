@@ -8,8 +8,7 @@ import { Badge, Button, Card, CountUp, EmptyState, IconButton, Input, PageHeader
 import { startVisiblePoll } from '@/utils/visiblePoll';
 import { useCachedState } from '@/hooks/useCachedState';
 import { errorText } from '@/utils/errorText';
-import { sourceStateLabels } from '@/api/contracts';
-import { pluginCatalogHealthRead, pluginHealthCoverage, type CatalogPlugin } from '@/api/pluginsContracts';
+import { pluginCatalogHealthRead, type CatalogPlugin } from '@/api/pluginsContracts';
 import { InstallPluginModal } from './InstallPluginModal';
 import { CapabilityChips, ExecutionChip, HealthChip, PluginIcon, SourceChip, TealPrimary, TintTabs } from './PluginBits';
 import {
@@ -61,7 +60,7 @@ function PluginCard({ plugin, index }: { plugin: CatalogPlugin; index: number })
         <span aria-hidden className={cn('absolute inset-y-4 left-0 w-[3px] rounded-r-full',
           health === 'attention' ? 'bg-[rgb(var(--rgb-orange))]' : health === 'healthy' ? 'bg-[rgb(var(--rgb-teal))]' : 'bg-[var(--text-4)]')} />
         <div className="flex items-start gap-3">
-          <PluginIcon plugin={plugin} showHealth />
+          <PluginIcon plugin={plugin} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <h3 className="truncate text-[15px] font-semibold text-fg">{displayName(plugin)}</h3>
@@ -105,7 +104,7 @@ function PluginRow({ plugin, index }: { plugin: CatalogPlugin; index: number }) 
       className="group grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b border-line px-4 py-3 transition-colors last:border-0 hover:bg-glass-hover sm:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_auto_auto]"
     >
       <div className="flex min-w-0 items-center gap-3">
-        <PluginIcon plugin={plugin} size="sm" showHealth />
+        <PluginIcon plugin={plugin} size="sm" />
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="truncate text-[13.5px] font-medium text-fg">{displayName(plugin)}</span>
@@ -140,7 +139,6 @@ export function Plugins() {
   const [view, setView] = useState<View>('grid');
   const [installOpen, setInstallOpen] = useState(false);
 
-  const coverage = useMemo(() => pluginHealthCoverage(plugins), [plugins]);
   const counts = useMemo(() => ({
     all: plugins.length,
     enabled: plugins.filter((plugin) => isEffectivelyEnabled(plugin)).length,
@@ -185,7 +183,6 @@ export function Plugins() {
   return (
     <div className="space-y-5">
       <PageHeader
-        eyebrow={<Badge tone="teal"><Puzzle className="h-3 w-3" />编排 · 插件运行时</Badge>}
         title="插件管理"
         description="查看内置与用户插件，管理全局配置、使用位置、技能与表情库。"
         actions={<>
@@ -213,16 +210,6 @@ export function Plugins() {
               </div>
             </div>
           ))}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 border-t border-line px-3.5 py-2.5 text-[11.5px] text-fg-3">
-          <span className="text-fg-4">健康覆盖</span>
-          {coverage.sources.length ? coverage.sources.map((entry) => (
-            <Badge key={`${entry.service}:${entry.state}`} tone={entry.state === 'available' ? 'green' : entry.state === 'stale' ? 'orange' : 'red'} dot live={entry.state === 'available'}>
-              {entry.service} · {sourceStateLabels[entry.state] || entry.state}
-            </Badge>
-          )) : <Badge tone="neutral">{coverage.known ? '暂无需要观测的运行来源' : '查看服务未提供健康数据'}</Badge>}
-          {coverage.incomplete && <Badge tone="orange" dot>覆盖不完整，未知项不计为 0</Badge>}
-          {!coverage.known && <span className="text-fg-4">暂无健康观测，状态显示为未知。</span>}
         </div>
       </Card>
 
@@ -267,7 +254,15 @@ export function Plugins() {
         )}
       </div>
 
-      {error ? (
+      {error && plugins.length > 0 && (
+        <div role="alert" className="tint-orange flex flex-wrap items-center gap-2 rounded-xl border border-[rgb(var(--tint)/0.25)] bg-[rgb(var(--tint)/0.08)] px-3.5 py-2.5 text-[12.5px] text-fg-2">
+          <ShieldAlert className="h-4 w-4 flex-none text-orange" />
+          <span className="min-w-0 flex-1">后台刷新插件目录失败（已保留上次读取结果）：{error}</span>
+          <Button size="sm" variant="ghost" onClick={refresh} icon={<RefreshCw className="h-3.5 w-3.5" />}>重试</Button>
+        </div>
+      )}
+
+      {error && plugins.length === 0 ? (
         <Card padding="none" className="animate-rise">
           <EmptyState
             tint="orange"
@@ -292,7 +287,7 @@ export function Plugins() {
         </div>
       ) : filtered.length ? (
         view === 'grid' ? (
-          <div key={`${filter}-${query}-${source}-${platform}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div key={`${filter}-${source}-${platform}`} className="stagger grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {filtered.map((plugin, index) => <PluginCard key={plugin.name} plugin={plugin} index={index} />)}
             <button
               type="button"

@@ -3,6 +3,7 @@ import {
   AlertTriangle, Braces, ChevronRight, Clock, Copy, FileJson, Hash, Radio, Server, Terminal, X,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { copyTextToClipboard } from '@/utils/clipboard';
 import { Badge, Button, IconButton, Tabs, toast } from '@/components/kit';
 import { formatTime, levelMeta, sourceMeta, type LogSource } from './data';
 import { Highlight, type LogEntry } from './VirtualLogList';
@@ -48,9 +49,9 @@ export function LogDetailDrawer({ line, neighbors, query, onSelect, onClose, onF
 
   const copy = () => {
     const text = tab === 'raw' ? raw : line.content;
-    const pending = navigator.clipboard?.writeText(text);
-    pending?.catch(() => undefined);
-    toast.success(tab === 'raw' ? '已复制原始记录' : '已复制日志内容');
+    void copyTextToClipboard(text)
+      .then(() => toast.success(tab === 'raw' ? '已复制原始记录' : '已复制日志内容'))
+      .catch(() => toast.error('复制失败', '浏览器未授予剪贴板权限'));
   };
 
   return (
@@ -75,7 +76,7 @@ export function LogDetailDrawer({ line, neighbors, query, onSelect, onClose, onF
         </div>
       </div>
 
-      <div className="scroll min-h-0 flex-1 space-y-4 px-5 py-4">
+      <div className="scroll fade-edges min-h-0 flex-1 space-y-4 px-5 py-4">
         <div className="flex flex-wrap items-center gap-2">
           <Tabs size="sm" label="日志视图" value={tab} onChange={setTab} items={[
             { value: 'content', label: '正文' },

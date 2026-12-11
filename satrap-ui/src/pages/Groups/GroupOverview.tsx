@@ -57,9 +57,12 @@ export function GroupOverview() {
     finally { setBusy(''); }
   };
   const inspectSend = async () => {
-    if (!sendId) return;
+    if (!sendId || busy) return;
+    setBusy('inspect-send');
+    setError('');
     try { setSendResult(await groupApi.action(adapterId, groupId, account, sendId)); setError(''); }
     catch (caught) { setError(errorText(caught)); }
+    finally { setBusy(''); }
   };
   const submitWake = async () => {
     if (!canWake || busy) return;
@@ -74,11 +77,14 @@ export function GroupOverview() {
     finally { setBusy(''); }
   };
   const inspectWake = async () => {
-    if (!wakeId) return;
+    if (!wakeId || busy) return;
+    setBusy('inspect-wake');
+    setError('');
     try {
       const result = await groupApi.wakeStatus(adapterId, groupId, account, wakeId);
       setWakeResult(`${wakeStatusLabels[result.status] || result.status}${result.reason ? ` · ${result.reason}` : ''}`); setError('');
     } catch (caught) { setError(errorText(caught)); }
+    finally { setBusy(''); }
   };
   return <div className="space-y-4 animate-fade">
     {error && <Note tone="red" title="操作失败">{error}</Note>}
@@ -139,9 +145,11 @@ export function GroupOverview() {
         <Textarea rows={4} maxLength={8192} value={wakeText} disabled={!canWake || !!busy || !!wakeId}
           placeholder="留空时尝试唤醒待处理消息" onChange={(event) => setWakeText(event.target.value)} />
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <Button size="sm" variant="tinted" tint="pink" icon={<Zap className="h-3.5 w-3.5" />} loading={busy === 'wake'} disabled={!canWake || !!busy || !!wakeId} onClick={submitWake}>提交唤醒</Button>
-          <Button size="sm" variant="ghost" disabled={!wakeId} onClick={inspectWake}>按请求 ID 查询</Button>
-          <Button size="sm" variant="ghost" disabled={!wakeId || !!busy} onClick={() => { setWakeId(''); setWakeResult(''); setWakeText(''); }}>新请求</Button>
+          <Button size="sm" variant="tinted" tint="pink" icon={<Zap className="h-3.5 w-3.5" />} loading={busy === 'wake'} disabled={!canWake || !!busy || !!wakeResult} onClick={submitWake}>
+            {wakeId && !wakeResult ? '按原 ID 重试唤醒' : '提交唤醒'}
+          </Button>
+          <Button size="sm" variant="ghost" loading={busy === 'inspect-wake'} disabled={!wakeId || !!busy} onClick={inspectWake}>按请求 ID 查询</Button>
+          <Button size="sm" variant="ghost" disabled={!wakeId || !!busy} onClick={() => { setWakeId(''); setWakeResult(''); setWakeText(''); setError(''); }}>新请求</Button>
         </div>
         {!canWake && <p className="mt-2 text-[11.5px] text-orange">需要已启用本群响应且机器人在群内, 后端在线。</p>}
         {wakeId && <p role="status" className="mt-2 break-all text-[11.5px] text-fg-3">请求 ID <span className="num font-mono text-fg-2">{wakeId}</span> · {wakeResult || '结果待查询'}</p>}
@@ -151,15 +159,21 @@ export function GroupOverview() {
         <Textarea rows={4} maxLength={1000} value={sendText} disabled={!canSend || !!busy || !!sendId}
           placeholder="输入 1 到 1000 字符" onChange={(event) => setSendText(event.target.value)} />
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <Button size="sm" variant="tinted" tint="pink" icon={<Send className="h-3.5 w-3.5" />} loading={busy === 'send'} disabled={!canSend || !!busy || !sendText.trim() || !!sendId} onClick={submitSend}>发送</Button>
-          <Button size="sm" variant="ghost" disabled={!sendId} onClick={inspectSend}>按操作 ID 查询</Button>
-          <Button size="sm" variant="ghost" disabled={!sendId || !!busy || !sendResult || ['unknown', 'executing', 'pending'].includes(sendResult.state)} onClick={resetSend}>新操作</Button>
+          <Button size="sm" variant="tinted" tint="pink" icon={<Send className="h-3.5 w-3.5" />} loading={busy === 'send'} disabled={!canSend || !!busy || !sendText.trim() || !!sendResult} onClick={submitSend}>
+            {sendId && !sendResult ? '按原 ID 重试发送' : '发送'}
+          </Button>
+          <Button size="sm" variant="ghost" loading={busy === 'inspect-send'} disabled={!sendId || !!busy} onClick={inspectSend}>按操作 ID 查询</Button>
+          <Button size="sm" variant="ghost" disabled={!sendId || !!busy || (sendResult !== null && ['unknown', 'executing', 'pending'].includes(sendResult.state))} onClick={resetSend}>新操作</Button>
         </div>
         {sendId && <p role="status" className="mt-2 break-all text-[11.5px] text-fg-3">
-          操作 ID <span className="num font-mono text-fg-2">{sendId}</span> · {actionStateLabels[sendResult?.state || ''] || sendResult?.state || '结果待查询'}
+          操作 ID <span className="num font-mono text-fg-2">{sendId}</span> · {actionStateLabels[sendResult?.state || ''] || sendResult?.state || '未取得回执（可按原 ID 重试、查询状态或放弃）'}
           {sendResult?.state === 'unknown' ? ' · 请先核实平台状态' : ''}
         </p>}
-        {sendResult?.state === 'unknown' && <Button size="sm" variant="ghost" className="mt-2" onClick={resetSend}>我已核实平台状态, 可以创建新操作</Button>}
+        {(sendResult?.state === 'unknown' || sendResult?.state === 'executing') && (
+          <Button size="sm" variant="ghost" className="mt-2" disabled={!!busy} onClick={resetSend}>
+            {sendResult.state === 'unknown' ? '我已核实平台状态, 可以创建新操作' : '后台继续执行, 开始新操作'}
+          </Button>
+        )}
         {!canSend && <p className="mt-2 text-[11.5px] text-orange">机器人未确认加入此群或后端离线, 无法发送。</p>}
       </Card>
     </div>

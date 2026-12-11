@@ -11,6 +11,7 @@ interface BackendState {
   health: BackendHealth | null;
   healthAvailable: boolean;
   controlStatus: BackendStatus | null;
+  controlStatusAt: number | null;
   loading: boolean;
   isRunning: boolean;
   runState: BackendRunState;
@@ -44,6 +45,7 @@ export const useBackendStore = create<BackendState>((set, get) => {
     health: null,
     healthAvailable: false,
     controlStatus: null,
+    controlStatusAt: null,
     loading: false,
     isRunning: false,
     runState: 'unknown',
@@ -73,11 +75,11 @@ export const useBackendStore = create<BackendState>((set, get) => {
         if (request !== controlRequest) return;
         if (!controlStatus.running) ++healthRequest;
         const health = !controlStatus.running ? { running: false, adapters: {} } : get().health;
-        set({ controlStatus, health, ...(!controlStatus.running ? { loading: false, healthAvailable: false } : {}),
+        set({ controlStatus, controlStatusAt: Date.now(), health, ...(!controlStatus.running ? { loading: false, healthAvailable: false } : {}),
           ...runtimeState(controlStatus, health, get().healthAvailable) });
       } catch {
         if (request !== controlRequest) return;
-        set({ controlStatus: null, ...runtimeState(null, get().health, get().healthAvailable) });
+        set({ controlStatus: null, controlStatusAt: null, ...runtimeState(null, get().health, get().healthAvailable) });
       }
     },
 
@@ -124,7 +126,7 @@ export const useBackendStore = create<BackendState>((set, get) => {
         if (!result.ok) throw new Error(result.error || '后端控制请求失败');
         ++healthRequest;
         ++controlRequest;
-        set({ health: null, healthAvailable: false, controlStatus: null, loading: false, isRunning: false, runState: 'unknown' });
+        set({ health: null, healthAvailable: false, controlStatus: null, controlStatusAt: null, loading: false, isRunning: false, runState: 'unknown' });
         const deadline = Date.now() + 30000;
         do {
           await get().refreshAll();

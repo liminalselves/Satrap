@@ -82,6 +82,8 @@ async def debug_response(method: str, path: str, service: str) -> tuple[int, dic
                                               started_before=float(value("to")) if "to" in query else None)
         if parsed.path == "/api/debug/request":
             return 200, {"request": await RAG_WORKERS.run(store.request_info, value("request_id"))}
+        if parsed.path == "/api/debug/lineage":
+            return 200, await RAG_WORKERS.run(store.lineage, value("request_id"))
         if parsed.path == "/api/debug/events":
             return 200, dict(await RAG_WORKERS.run(store.events, value("request_id"), after=int(value("after", "-1")), limit=limit))
         if parsed.path == "/api/debug/body":

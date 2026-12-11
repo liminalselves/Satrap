@@ -77,7 +77,9 @@ export function ConversationReader({ platform, record, requestedContext, onDirty
   const [dialogError, setDialogError] = useState('');
   const [exportOpen, setExportOpen] = useState(false);
   const [variantMap, setVariantMap] = useState<Record<number, number>>({});
+  const [browseVariantMap, setBrowseVariantMap] = useState<Record<string, number>>({});
   const mounted = useRef(true);
+  const prevScopeRef = useRef('');
   const currentKey = `${platform}:${layer === 'context' ? context : record.conversation_id}:${layer}:${offset}`;
   const keyRef = useRef(currentKey);
   keyRef.current = currentKey;
@@ -93,6 +95,11 @@ export function ConversationReader({ platform, record, requestedContext, onDirty
   // 编辑/删除/清空仍走原管理接口; 只读浏览使用新的存储浏览契约
   useEffect(() => {
     let disposed = false;
+    const scopeKey = `${platform}:${conversation}:${layer}`;
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      setSnapshot(undefined);
+    }
     setLoading(true); setError('');
     controlApi.conversationData(platform, conversation, layer, { offset }).then((data) => {
       if (!disposed) setSnapshot(data);
@@ -106,7 +113,7 @@ export function ConversationReader({ platform, record, requestedContext, onDirty
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  useEffect(() => { setCursors([]); }, [layer, conversation, appliedQuery, roleFilter, order, mode]);
+  useEffect(() => { setCursors([]); setBrowseVariantMap({}); }, [layer, conversation, appliedQuery, roleFilter, order, mode]);
 
   const browseCursor = cursors[cursors.length - 1];
   useEffect(() => {
@@ -392,16 +399,21 @@ export function ConversationReader({ platform, record, requestedContext, onDirty
                 <InlineEmpty icon={<MessageSquare className="h-6 w-6" />} title="没有匹配的消息"
                   description="存储浏览按筛选条件直接读取数据库；清空关键词或角色后再试。" />
               )}
-              {browse.items.map((item, index) => layer === 'context'
-                ? <ContextRow key={item.record_id || index} message={{ ...(item as unknown as ConversationDataItem), index }} busy onEdit={() => undefined} onDelete={() => undefined} readOnly />
-                : <HistoryRow key={item.record_id || index} turn={{ ...(item as unknown as ConversationDataItem), index }} busy
-                    variant={0} onVariant={() => undefined} onEdit={() => undefined} onDelete={() => undefined} readOnly />)}
+              {browse.items.map((item, index) => {
+                const rowKey = item.record_id || String(index);
+                return layer === 'context'
+                  ? <ContextRow key={rowKey} message={{ ...(item as unknown as ConversationDataItem), index }} busy={false} onEdit={() => undefined} onDelete={() => undefined} readOnly />
+                  : <HistoryRow key={rowKey} turn={{ ...(item as unknown as ConversationDataItem), index }} busy={false}
+                      variant={browseVariantMap[rowKey] ?? 0}
+                      onVariant={(next) => setBrowseVariantMap((map) => ({ ...map, [rowKey]: next }))}
+                      onEdit={() => undefined} onDelete={() => undefined} readOnly />;
+              })}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                 <span className="num text-[11px] text-fg-4">{browseStats}</span>
                 <div className="flex items-center gap-1.5">
-                  <Button size="sm" variant="ghost" disabled={!cursors.length || browseLoading} onClick={() => setCursors((values) => values.slice(0, -1))} icon={<ChevronLeft className="h-3.5 w-3.5" />}>较新消息</Button>
+                  <Button size="sm" variant="ghost" disabled={!cursors.length || browseLoading} onClick={() => setCursors((values) => values.slice(0, -1))} icon={<ChevronLeft className="h-3.5 w-3.5" />}>{order === 'asc' ? '较早消息' : '较新消息'}</Button>
                   <Button size="sm" variant="ghost" disabled={!browse.hasMore || !browse.nextCursor || browseLoading}
-                    onClick={() => { if (browse.nextCursor) setCursors((values) => [...values, browse.nextCursor!]); }}>较早消息<ChevronRight className="h-3.5 w-3.5" /></Button>
+                    onClick={() => { if (browse.nextCursor) setCursors((values) => [...values, browse.nextCursor!]); }}>{order === 'asc' ? '较新消息' : '较早消息'}<ChevronRight className="h-3.5 w-3.5" /></Button>
                 </div>
               </div>
             </>

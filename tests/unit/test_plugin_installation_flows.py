@@ -6,19 +6,19 @@ from pathlib import Path
 import stat
 import zipfile
 import pytest
-from satrap.edictum import plugin_archive
-from satrap.edictum.plugin_archive import PluginArchiveInstaller
-from satrap.edictum.plugin_catalog import PluginCatalog
-import satrap.edictum.plugin as plugin_module
+from satrap.edictum.plugin import archive as plugin_archive
+from satrap.edictum.plugin.archive import PluginArchiveInstaller
+from satrap.edictum.plugin.catalog import PluginCatalog
+import satrap.edictum.plugin.base as plugin_module
 from collections.abc import Iterator
 import sys
 from unittest.mock import Mock
 from satrap.core.framework.BackGroundManager import ModelConfigManager
-from satrap.edictum.plugin_resources import PluginResources, model_reference_fingerprint
+from satrap.edictum.plugin.resources import PluginResources, model_reference_fingerprint
 from satrap.core.APICall.ReRankCall import parse_rerank_result
-from satrap.edictum.plugin_config import parse_config_schema
+from satrap.edictum.plugin.config import parse_config_schema
 from satrap.core.APICall.LLMCall import LLM, AsyncLLM
-from satrap.edictum.plugin import _invoke_factory
+from satrap.edictum.plugin.base import _invoke_factory
 from satrap.core.type import EmbeddingConfig
 import importlib as _plugin_skill_activation_importlib
 from typing import Any, cast
@@ -29,8 +29,9 @@ from satrap.core.type import SessionConfig, UserCall
 from satrap.edictum.config import EdictumConfigManager
 from satrap.edictum.registry import create_default_edictum_type_registry
 from satrap.edictum.simple_session import AsyncSimpleSession, SimpleSession
-from satrap.edictum.plugin_spec import PluginSpec
-from satrap.edictum.plugin_runtime import PluginRuntimeState, reconcile_plugin_states, reconcile_plugin_states_async
+from satrap.core.type.plugin.spec import PluginSpec
+from satrap.edictum.plugin.runtime import PluginRuntimeState, reconcile_plugin_states, reconcile_plugin_states_async
+from tests.support.flow_runtime import workflow_flow
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -39,8 +40,8 @@ async def test_command_help_metadata_legacy_fallback_and_reinstallation(tmp_path
     import inspect
     from textwrap import dedent
     from satrap.edictum import simple_session as ss_mod
-    from satrap.edictum.plugin_config import PluginConfigManager
-    from satrap.edictum.plugin_settings import PluginInstallConfig
+    from satrap.edictum.plugin.config import PluginConfigManager
+    from satrap.edictum.plugin.settings import PluginInstallConfig
 
     monkeypatch.setattr(ss_mod, "PluginConfigManager", lambda: PluginConfigManager(tmp_path / "config"))
     root = tmp_path / "command-help"
@@ -396,7 +397,7 @@ def test_lazy_resources_share_within_plugin_and_close(tmp_path, monkeypatch):
     schema = parse_config_schema({"config_schema": {"embed": {"type": "embed"}}})
     client = Mock()
     build = Mock(return_value=client)
-    monkeypatch.setattr("satrap.edictum.plugin_resources.build_model_client", build)
+    monkeypatch.setattr("satrap.edictum.plugin.resources.build_model_client", build)
     resources = PluginResources(manager, schema, {"embed": "test"}, async_=False)
     build.assert_not_called()
     assert resources["embed"] is resources.get("embed")
@@ -418,7 +419,7 @@ def test_installed_model_snapshot_survives_source_deletion_and_client_close(tmp_
         built.append((kind, config, client))
         return client
 
-    monkeypatch.setattr("satrap.edictum.plugin_resources.build_model_client", build)
+    monkeypatch.setattr("satrap.edictum.plugin.resources.build_model_client", build)
     original = PluginResources(manager, schema, {"embed": configured_name}, async_=False)
     old_client = original["embed"]
     snapshot = original.snapshot_models()
@@ -620,6 +621,255 @@ async def test_restart_deduplicates_persisted_skill_instructions(tmp_path, async
     else:
         old.uninstall_plugin("skill_probe")
     assert {"alpha_bundle", "alpha_mcp", "beta_bundle", "beta_mcp"} <= new._wf.tools_manager.tools.keys()
+
+@pytest.mark.asyncio
+async def test_flow_provider_installs_directory_plugins_per_workflow(tmp_path):
+    """真实目录插件只进入配置了它的 WF, 相同插件可在多个 WF 独立安装和释放"""
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    plugin = plugins / "flow_probe"
+    plugin.mkdir()
+    (plugin / "meta.yaml").write_text(
+        "name: flow_probe\ntools:\n  flow_probe_tool: 测试工具\n", encoding="utf-8",
+    )
+    (plugin / "tools.py").write_text(
+        "from satrap.core.utils.TCBuilder import AsyncTool\n"
+        "class Probe(AsyncTool):\n"
+        "    tool_name = 'flow_probe_tool'\n"
+        "    description = '测试工具'\n"
+        "    params_dict = {}\n"
+        "    async def execute(self):\n"
+        "        return 'installed'\n", encoding="utf-8",
+    )
+    catalog = PluginCatalog(plugins, tmp_path / "user")
+    registry = create_default_edictum_type_registry()
+    configs = EdictumConfigManager(registry, tmp_path / "edictum.json", plugin_catalog=catalog)
+    flow = {"version": 3, "nodes": [
+        {"id": "src", "type": "source", "title": "消息", "config": {}},
+        {"id": "wake", "type": "wake", "title": "唤醒", "config": {}},
+        *[{"id": node, "type": "react_workflow", "title": node,
+           "config": {"plugins": selected, "model_name": "test"}}
+          for node, selected in [("a", "flow_snapshot\nflow_probe"), ("b", ""), ("c", "flow_probe")]],
+        {"id": "snapshot", "type": "state", "title": "快照", "config": {}},
+    ], "edges": [{"from": "src.out", "to": "wake.messages"},
+                  *[{"from": "wake.event", "to": f"{node}.trigger"} for node in ("a", "b", "c")],
+                  {"from": "a.text", "to": "snapshot.write"}]}
+    configs.create("flow", {"edictum_type": "flow", "params": {"flow": flow}, "plugins": ["flow_probe"]})
+    provider = EdictumProvider(configs, registry, default_checkpoint_db=str(tmp_path / "context.db"))
+    provider.plugin_catalog = catalog
+    session: Any = provider.create_session(
+        SessionConfig(session_id="flow-test", session_type_name="flow", provider_name="edictum"),
+        cast(Any, object()),
+        model_resolver=lambda _: cast(Any, object()),
+    )
+    try:
+        await provider.prepare_session_async(session)
+        await session.initialize()
+        for node in ("a", "c"):
+            manager = session._workflows[node].tools_manager
+            assert "flow_probe_tool" in manager.tools
+            assert await manager.execute_tool("flow_probe_tool", {}) == "installed"
+        visible = {
+            row["function"]["name"]
+            for row in session._workflows["a"].tools_manager.get_tools_definitions()
+        }
+        assert {"snapshot_read", "snapshot_write", "flow_probe_tool"} <= visible
+        assert "flow_probe_tool" not in session._workflows["b"].tools_manager.tools
+        assert session._workflow_plugin_hosts[session._workflows["a"]] is not session._workflow_plugin_hosts[session._workflows["c"]]
+        with pytest.raises(ValueError, match="已安装"):
+            await session.install_plugin_to_workflow("a", str(plugin))
+        assert await session._workflows["a"].tools_manager.execute_tool("flow_probe_tool", {}) == "installed"
+    finally:
+        await provider.release_session_async(session)
+    assert all("flow_probe_tool" not in wf.tools_manager.tools for wf in session._workflows.values())
+
+
+@pytest.fixture
+def flow_plugin_provider(tmp_path):
+    """提供可保存命名参数、实例覆盖及工具开关的流程插件"""
+    plugin = tmp_path / "plugins" / "flow_probe"
+    plugin.mkdir(parents=True)
+    (plugin / "meta.yaml").write_text(
+        "name: flow_probe\nconfig_schema:\n"
+        "  note: {type: string, default: default, session_overridable: true}\n"
+        "  prefix: {type: string, default: default}\n"
+        "tools:\n  flow_probe_tool: 测试工具\n", encoding="utf-8",
+    )
+    (plugin / "tools.py").write_text(
+        "from satrap.core.utils.TCBuilder import AsyncTool\n"
+        "class Probe(AsyncTool):\n"
+        "    tool_name = 'flow_probe_tool'\n"
+        "    description = '测试工具'\n"
+        "    params_dict = {}\n"
+        "    def __init__(self, config):\n"
+        "        super().__init__()\n"
+        "        self.value = config['prefix'] + ':' + config['note']\n"
+        "    async def execute(self):\n"
+        "        return self.value\n"
+        "def get_tools(session, config):\n"
+        "    return [Probe(config)]\n", encoding="utf-8",
+    )
+    catalog = PluginCatalog(tmp_path / "plugins", tmp_path / "user")
+    registry = create_default_edictum_type_registry()
+    configs = EdictumConfigManager(registry, tmp_path / "edictum.json", plugin_catalog=catalog)
+    provider = EdictumProvider(configs, registry, default_checkpoint_db=str(tmp_path / "context.db"))
+    provider.plugin_catalog = catalog
+    return provider
+
+
+def _create_flow_session(provider: EdictumProvider):
+    """通过普通 Provider 创建入口注入无网络模型"""
+    return provider.create_session(
+        SessionConfig(session_id="flow-test", session_type_name="flow", provider_name="edictum"),
+        model_resolver=lambda _: object(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_flow_provider_accepts_top_level_plugins(flow_plugin_provider):
+    """命名配置可经配置服务创建、更新并回读顶层插件, 会话没有逐插件运行状态"""
+    from satrap.core.config.edictum_service import EdictumConfigService
+    from satrap.edictum.plugin.spec import parse_plugin_specs, plugin_specs_fingerprint
+
+    provider = flow_plugin_provider
+    service = EdictumConfigService(provider.config_manager, provider.type_registry)
+    service.plugin_catalog = provider.plugin_catalog
+    service.create({"name": "flow", "edictum_type": "flow", "params": {"flow": workflow_flow()}, "plugins": ["flow_probe"]})
+    service.update("flow", {"plugins": [{"name": "flow_probe", "config": {"note": "named"}}]})
+    provider.config_manager.reload()
+    saved = service.get("flow")["plugins"]
+    assert saved[0]["enabled"] is True and saved[0]["config"] == {"note": "named"}
+    session = _create_flow_session(provider)
+    try:
+        provider.prepare_session(session)
+        await provider.prepare_session_async(session)
+        runtime = provider.get_runtime_metadata(session)
+        assert runtime["plugins"] == []
+        assert runtime["plugin_fingerprint"]["applied"] == plugin_specs_fingerprint(parse_plugin_specs(saved, provider.plugin_catalog))
+    finally:
+        await provider.release_session_async(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugins", [[], [{"name": "flow_probe", "enabled": False}]])
+async def test_flow_provider_rejects_wf_plugin_without_session_enablement(flow_plugin_provider, plugins):
+    """目录中存在但未启用的插件会在 WF 装配前拒绝初始化"""
+    provider = flow_plugin_provider
+    provider.config_manager.create("flow", {
+        "edictum_type": "flow", "params": {"flow": workflow_flow(plugins="flow_probe")}, "plugins": plugins,
+    })
+    session = _create_flow_session(provider)
+    try:
+        with pytest.raises(RuntimeError, match="WF w1.*flow_probe.*未在插件页启用"):
+            await session.initialize()
+        assert session.workflows() == {}
+    finally:
+        await provider.release_session_async(session)
+
+
+@pytest.mark.asyncio
+async def test_flow_provider_rejects_group_plugins(flow_plugin_provider):
+    """流程仍拒绝由群设置合并出的插件覆盖"""
+    provider = flow_plugin_provider
+    provider.config_manager.create("flow", {"edictum_type": "flow", "params": {"flow": workflow_flow()}})
+    session = _create_flow_session(provider)
+    setattr(session, "_satrap_group_plugins", ["flow_probe"])
+    try:
+        with pytest.raises(ValueError, match="不支持群级插件"):
+            provider.prepare_session(session)
+        with pytest.raises(ValueError, match="不支持群级插件"):
+            await provider.prepare_session_async(session)
+    finally:
+        await provider.release_session_async(session)
+
+
+@pytest.mark.asyncio
+async def test_flow_provider_previews_plugin_change_as_restart(flow_plugin_provider):
+    """流程原规格不变时无需重建, 插件指纹变化时将 plugins 纳入重建字段"""
+    provider = flow_plugin_provider
+    config = provider.config_manager.create("flow", {
+        "edictum_type": "flow", "params": {"flow": workflow_flow()}, "plugins": ["flow_probe"],
+    })
+    session = _create_flow_session(provider)
+    try:
+        assert provider.preview_session_runtime(session)["action"] == "noop"
+        changed = [{"name": "flow_probe", "config": {"note": "changed"}}]
+        preview = provider.preview_session_runtime(session, desired_config={**config, "plugins": changed})
+        assert preview["action"] == "restart" and preview["changed_fields"] == ["plugins"]
+        assert (await provider.reconcile_session_plugins_async(session, desired_plugins=changed))["action"] == "restart"
+    finally:
+        await provider.release_session_async(session)
+
+
+@pytest.mark.asyncio
+async def test_flow_plugin_apply_rebuilds_workflows_with_effective_settings(flow_plugin_provider, tmp_path, monkeypatch):
+    """插件页应用重建真实 WF, 共享合成参数和能力开关, 无效目标保留旧实例"""
+    from importlib import import_module
+    from satrap.core.backend.BackendManager import BackendManager
+    from satrap.core.storage.layout import StorageLayout
+    from satrap.edictum.plugin.config import PluginConfigManager
+    from tests.support.flow_runtime import MockLLM
+
+    provider = flow_plugin_provider
+    catalog = provider.plugin_catalog
+    config_manager = provider.config_manager
+    global_config = PluginConfigManager(tmp_path / "global")
+    schema = catalog.get("flow_probe").config_schema
+    global_config.save_global("flow_probe", schema, {"note": "global", "prefix": "global"})
+    monkeypatch.setattr("satrap.edictum.plugin.settings.PluginConfigManager", lambda: global_config)
+    monkeypatch.setattr("satrap.edictum.plugin.apply.PluginConfigManager", lambda: global_config)
+    monkeypatch.setattr(import_module("satrap.core.framework.SessionManager"), "build_llm_from_config", lambda *_a, **_kw: MockLLM())
+    flow = workflow_flow(plugins="flow_probe")
+    flow["nodes"].append({**flow["nodes"][-1], "id": "w2", "title": "w2"})
+    flow["edges"].append({"from": "wake.event", "to": "w2.trigger"})
+    config_manager.create("flow", {
+        "edictum_type": "flow", "params": {"flow": flow},
+        "plugins": [{"name": "flow_probe", "config": {"note": "named"}}],
+    })
+    manager = SessionManager(db_path=tmp_path / "sessions.db", platform_id="local", storage_layout=StorageLayout(tmp_path / "data"))
+    models = ModelConfigManager(tmp_path / "models.json")
+    models.update_llm_config("test", model="test", api_key="test-key")
+    manager.model_config_manager = models
+    manager.register_provider(provider)
+    manager.register_session_from_provider_config("edictum", "flow", session_id="flow-test")
+    assert await manager.activate_session_async("flow-test")
+    backend = cast(Any, BackendManager.__new__(BackendManager))
+    backend._edictum_cfg = config_manager
+    backend._platform_runtimes = {"local": (manager, None)}
+    entry = manager.pool.get("flow-test")
+    assert entry is not None
+    first = entry.session
+    try:
+        await first.initialize()
+        for workflow in first.workflows().values():
+            assert await workflow.tools_manager.execute_tool("flow_probe_tool", {}) == "global:named"
+        first.plugin_override_store.replace("flow-test", "plugins.flow_probe", {"note": "instance"}, expected_revision=0)
+        config_manager.update("flow", {"plugins": [{"name": "flow_probe", "config": {"note": "named"},
+                                                    "capabilities": {"tools": {"flow_probe_tool": False}}}]})
+        result, = await backend.reconcile_edictum_plugins_async(config_name="flow")
+        assert result["ok"] and result["action"] == "restart" and result["config_name"] == "flow"
+        second = entry.session
+        assert second is not first
+        for workflow in second.workflows().values():
+            tool = workflow.tools_manager.tools["flow_probe_tool"]
+            assert not tool.is_enabled() and tool.value == "global:instance"
+
+        global_config.save_global("flow_probe", schema, {"note": "global", "prefix": "updated"})
+        result, = await backend.reconcile_edictum_plugins_async(plugin_name="flow_probe")
+        assert result["ok"] and result["action"] == "restart"
+        current = entry.session
+        assert current is not second
+        assert all(workflow.tools_manager.tools["flow_probe_tool"].value == "updated:instance" for workflow in current.workflows().values())
+        result, = await backend.reconcile_edictum_plugins_async(plugin_name="flow_probe")
+        assert result["ok"] and result["action"] == "noop"
+
+        config_manager.update("flow", {"plugins": []})
+        result, = await backend.reconcile_edictum_plugins_async(plugin_name="flow_probe")
+        assert not result["ok"] and result["old_runtime_preserved"]
+        assert "未在插件页启用" in result["error"] and entry.session is current
+    finally:
+        await provider.release_session_async(entry.session)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])

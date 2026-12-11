@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { AlertCircle, AlertTriangle, ChevronLeft, ChevronRight, Download, Info, Search } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/overlayStack';
 import { Button } from '@/components/kit/Button';
 import { Modal } from '@/components/kit/Modal';
 import { Field, Input, Select } from '@/components/kit';
@@ -75,7 +76,7 @@ export function SearchField({ value, onChange, placeholder, ariaLabel, onEnter }
 }) {
   return (
     <Input leading={<Search className="h-4 w-4" />} value={value} onChange={(e) => onChange(e.target.value)}
-      onKeyDown={(e) => { if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); } }}
+      onKeyDown={(e) => { if (!isImeComposing(e) && e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); } }}
       placeholder={placeholder} aria-label={ariaLabel} className="!h-9 text-[13px]" />
   );
 }

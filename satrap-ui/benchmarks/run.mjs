@@ -79,14 +79,20 @@ async function openPage(browser, { pathName, theme, messageCount }) {
 
 async function openChat(browser, messageCount) {
   const opened = await openPage(browser, { pathName: '/chat', theme: 'light', messageCount });
-  await opened.page.getByText('继续最近对话', { exact: true }).waitFor();
-  await opened.page.getByText('继续最近对话', { exact: true }).click();
+  const target = opened.page.getByText(`Benchmark ${messageCount} 条消息`, { exact: true }).first();
+  await target.waitFor();
+  await target.click();
   await opened.page.getByPlaceholder('输入消息, Enter 发送, Shift+Enter 换行').waitFor();
   const expectedMessages = Math.ceil(messageCount / 2) * 2;
   await opened.page.locator('.chat-message-item').first().waitFor();
   while (await opened.page.locator('.chat-message-item').count() < expectedMessages) {
     const previous = await opened.page.locator('.chat-message-item').count();
-    await opened.page.getByRole('button', { name: '加载更早消息', exact: true }).click();
+    await opened.page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(
+        (el) => el.textContent?.trim() === '加载更早消息',
+      );
+      btn?.click();
+    });
     await opened.page.waitForFunction((count) => document.querySelectorAll('.chat-message-item').length > count, previous);
   }
   return opened;

@@ -256,13 +256,13 @@ def test_new_adapter_conversation_kind_needs_no_routing_branch(tmp_path: Path) -
     assert _route(event).scope == "conversation" and _route(event).owner == ""
     assert _route_metadata({"context_key": _route(event).key})["conversation_kind"] == "topic"
 
-def test_backend_rejects_unknown_kind_and_disabled_explicit_agent() -> None:
+def test_backend_rejects_unknown_kind_and_missing_explicit_agent() -> None:
     backend = BackendManager(BackendConfig())
     registry = PlatformAdapterRegistry()
     registry.register("routing-test", Adapter)
     backend._adapter_mgr = PlatformAdapterManager(registry=registry)
     manager = cast(Any, SimpleNamespace(provider_registry=SimpleNamespace(
-        binding_status=lambda *_: BindingStatus(BindingState.DISABLED, "已禁用"),
+        binding_status=lambda *_: BindingStatus(BindingState.INVALID, "会话定义不可用"),
     )))
     with pytest.raises(ValueError, match="未声明对话类型"):
         backend._require_agent_bindings(manager, "routing-test", {"topic": {"mode": "inherit"}})

@@ -140,8 +140,16 @@ tools:
   send_generated_image: "仅重新交付当前会话已生成的图片, 不调用生图模型"
 
 compatibility:
-  satrap: ">=0.2,<0.3"
+  satrap: ">=0.3.0"
 
 applicability:
   session_types: [chat, platform, embedded]
   platforms: "*"
+
+interop:
+  requires:
+    group_chat: {optional: true}
+
+flow:
+  workflow:
+    foreground_only: true

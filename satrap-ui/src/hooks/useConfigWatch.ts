@@ -10,8 +10,7 @@ export function useConfigWatch(names: readonly WatchedConfig[]) {
     const store = useConfigStore.getState();
     const unwatch = store.watchConfigs(names);
     const controller = new AbortController();
-    Promise.all(names.map((name) => name === 'sessions' ? store.fetchSessionClasses({ signal: controller.signal })
-      : name === 'edictum' ? store.fetchEdictumConfigs({ signal: controller.signal }) : store.fetchModels(name, { signal: controller.signal })))
+    store.fetchWatchedConfigs(names, controller.signal)
       .catch((error: unknown) => {
         // 密码门是全屏鉴权出口, 鉴权失败不走"读取失败"提示
         if (controller.signal.aborted || isPasswordRequiredError(error)) return;

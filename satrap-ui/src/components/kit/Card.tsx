@@ -16,14 +16,21 @@ export interface CardProps extends HTMLAttributes<HTMLDivElement> {
 const pad = { none: '', sm: 'p-4', md: 'p-5', lg: 'p-6' };
 
 export const Card = forwardRef<HTMLDivElement, CardProps>(function Card(
-  { tint, interactive, padding = 'md', flowing, className, children, ...props }, ref,
+  { tint, interactive, padding = 'md', flowing, className, children, onKeyDown, ...props }, ref,
 ) {
   return (
     <div
       ref={ref}
-      tabIndex={interactive ? 0 : undefined}
+      tabIndex={interactive && props.onClick ? 0 : undefined}
       role={interactive && props.onClick ? 'button' : undefined}
-      onKeyDown={interactive && props.onClick ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } } : undefined}
+      onKeyDown={interactive && props.onClick ? (e) => {
+        onKeyDown?.(e);
+        if (e.defaultPrevented || e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          (e.currentTarget as HTMLElement).click();
+        }
+      } : onKeyDown}
       className={cn(interactive ? 'tile' : 'surface', tint && `tint-${tint}`, pad[padding], flowing && 'flow-border', className)}
       {...props}
     >

@@ -183,8 +183,8 @@ async function chat_reconnect(runtime) {
     assert.equal(await panel.locator('details').first().evaluate((element) => element.open), false);
     assert.equal(await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).isVisible(), false);
     await panel.getByText('查看待执行命令', { exact: true }).click();
-    assert.equal(await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).isVisible(), true);
-    assert.equal(await panel.getByText('Shell: powershell.exe', { exact: true }).isVisible(), true);
+    await panel.getByText('Get-ChildItem D:/project/images', { exact: true }).waitFor();
+    await panel.getByText('Shell: powershell.exe', { exact: true }).waitFor();
     await panel.getByRole('button', { name: '批准本次', exact: true }).click();
     await waitFor(() => approvalAnswers.length === 1);
     assert.equal(approvalAnswers[0].request_id, 'approval-live');
@@ -381,6 +381,9 @@ async function recovery_pagination(runtime) {
     page.on('pageerror', error => { errors.push(error.message); console.error(error.message); });
     let releaseLate;
     const row = id => ({ id, status: 'failed', error: id, created_at: 1, steps: [] });
+    await page.route('**/auth/session', route => route.fulfill({ json: { ok: true }, headers: {
+      'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
+    } }));
     await page.route('**/api/chat/runs?**', async route => {
       const query = new URL(route.request().url()).searchParams;
       const conversation = query.get('conversation');

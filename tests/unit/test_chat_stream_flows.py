@@ -20,11 +20,12 @@ from satrap.core.utils.TCBuilder import AsyncToolsManager, Tool, ToolsManager
 from satrap.display.recorder import _truncate_arguments
 from satrap.core.type import LLMCallResponse, LLMCallStreamEvent, TokenUsage
 from satrap.display import DisplayRecorder as _display_recorder_DisplayRecorder
-from satrap.edictum import SimpleSession
+from satrap.edictum import AsyncSimpleSession, SimpleSession
 
 async def test_slow_websocket_recovers_reply_and_pending_question(tmp_path):
     recorder = _display_stream_DisplayRecorder(str(tmp_path / "display.db"), "audit")
-    conv = cast(_Conversation, SimpleNamespace(conversation_id="audit", model="default", temperature=None, recorder=recorder, subscribers=set(), pending_user_inputs={}, task=None))
+    session = cast(AsyncSimpleSession, SimpleNamespace(ctx=SimpleNamespace(db_path=str(tmp_path / "chat.db"), conversation_id="audit_main")))
+    conv = _Conversation("audit", session, recorder, "default")
     service = ChatService.__new__(ChatService)
     service._conversations = {"audit": conv}
     service._orphan_queues = {}
@@ -510,7 +511,7 @@ def test_history_batch_queries_preserve_full_variants(tmp_path):
 @pytest.mark.parametrize("answer,expected", [("批准本次", "allow"), ("拒绝", "deny"), ("y", "deny"), ("all", "deny")])
 async def test_coding_approval_ui_result_binds_exact_pending_request(answer, expected):
     """Chat 使用待回答 ID 回填单次审批, 普通肯定文本不获得权限"""
-    from satrap.core.approval.contracts import ApprovalRequest
+    from satrap.core.type.approval import ApprovalRequest
     request = ApprovalRequest.create(session_id="approval-ui", turn_id="turn", actor_id="", tool="write_file",
         operation="file_write", risk=1, description="修改文件", mode="user", revision=0,
         action={"path": "test.txt", "before": "before", "after": "after"},
@@ -544,7 +545,7 @@ async def test_coding_approval_ui_result_binds_exact_pending_request(answer, exp
 
 async def test_coding_approval_ui_timeout_and_cancel_remove_pending_requests():
     """审批超时或取消清理待回填, 迟到批准不能复活"""
-    from satrap.core.approval.contracts import ApprovalRequest
+    from satrap.core.type.approval import ApprovalRequest
     request = ApprovalRequest.create(session_id="approval-ui", turn_id="", actor_id="", tool="shell",
         operation="shell", risk=2, description="命令", mode="user", revision=0,
         action={"command": "echo audit"}, evidence=[])

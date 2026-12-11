@@ -857,3 +857,92 @@ def test_exact_catalog_matches_full_directory_for_every_root_source(source, requ
         complete = conversation_records(connection)
         expected = [row for row in complete if row["conversation_id"] == requested or requested in row["context_ids"]]
         assert conversation_records(connection, requested=requested) == expected
+
+
+def test_conversation_records_uses_batch_adapter_metadata_once(monkeypatch):
+    """支持批量标签的适配器按整个目录合并查询一次, 而不是按路由逐条 N+1 查询"""
+    from satrap.core.config.conversation_catalog import conversation_records, filter_records
+    from satrap.core.platform import PlatformAdapter
+
+    calls: list[list[str]] = []
+
+    class BatchAdapter(PlatformAdapter):
+        display_name = "批量平台"
+        conversation_catalog_fields = {"target": "群聊目标"}
+
+        @classmethod
+        def conversation_catalog_metadata(cls, connection, route):
+            raise AssertionError("不应退回逐条标签查询")
+
+        @classmethod
+        def conversation_catalog_metadata_batch(cls, connection, routes):
+            calls.append([route["session_id"] for route in routes])
+            return [{"target": f"标签-{route['group_id']}"} for route in routes]
+
+    monkeypatch.setitem(registry._mapping, "batch-proto", BatchAdapter)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript(
+            "CREATE TABLE session_configs(session_id TEXT PRIMARY KEY);"
+            "CREATE TABLE context_sessions(context_key TEXT PRIMARY KEY, session_id TEXT, user_id TEXT, platform TEXT, provider_name TEXT, session_type TEXT);"
+        )
+        for index in range(5):
+            sid = f"s-{index}"
+            key = "scoped:v1:" + json.dumps(["bp", "edictum", "simple", "group", "bot", f"g-{index}", ""])
+            connection.execute("INSERT INTO session_configs VALUES (?)", (sid,))
+            connection.execute("INSERT INTO context_sessions VALUES (?, ?, '', 'bp', 'edictum', 'simple')", (key, sid))
+        rows = conversation_records(connection, {"id": "bp", "type": "batch-proto"})
+    assert len(calls) == 1
+    assert sorted(calls[0]) == [f"s-{i}" for i in range(5)]
+    assert len(filter_records(rows, "")) == 5
+    assert [r["conversation_id"] for r in filter_records(rows, "标签-g-3")] == ["s-3"]
+
+
+def test_conversation_data_catalog_cache_fingerprint_isolation_and_wal_invalidation(tmp_path, monkeypatch):
+    """ConversationDataService.catalog_records 按 DB+WAL 指纹与适配器签名缓存并隔离返回对象"""
+    from satrap.core.config import conversation_data as cd
+    from satrap.core.platform import PlatformAdapter
+
+    db_path = tmp_path / "wal_catalog.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE session_configs (session_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO session_configs VALUES ('alpha')")
+
+    cd.invalidate_conversation_catalog_cache(db_path)
+    calls = 0
+    orig = cd.conversation_records
+
+    def spy_records(connection, platform=None, requested=""):
+        nonlocal calls
+        calls += 1
+        return orig(connection, platform, requested)
+
+    monkeypatch.setattr(cd, "conversation_records", spy_records)
+    svc = ConversationDataService(db_path)
+    first = svc.catalog_records({"id": "qq", "type": "unknown"})
+    assert calls == 1
+    first[0]["title"] = "tampered"
+    second = svc.catalog_records({"id": "qq", "type": "unknown"})
+    assert calls == 1
+    assert second[0]["title"] == "alpha"
+
+    # WAL 模式下的原地新增写入必须让缓存立即失效
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("INSERT INTO session_configs VALUES ('beta')")
+    third = svc.catalog_records({"id": "qq", "type": "unknown"})
+    assert calls == 2
+    assert {item["conversation_id"] for item in third} == {"alpha", "beta"}
+
+    # 适配器签名变更也必须触发缓存未命中
+    class CustomAdapter(PlatformAdapter):
+        @classmethod
+        def conversation_catalog_metadata(cls, connection, route):
+            return {}
+
+    monkeypatch.setitem(registry._mapping, "dynamic-proto", CustomAdapter)
+    svc.catalog_records({"id": "dyn", "type": "dynamic-proto"})
+    assert calls == 3
+    monkeypatch.setitem(registry._mapping, "dynamic-proto", PlatformAdapter)
+    svc.catalog_records({"id": "dyn", "type": "dynamic-proto"})
+    assert calls == 4

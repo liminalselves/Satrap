@@ -857,3 +857,74 @@ async def test_no_password_login_race_retains_secure_cookie(tmp_path, monkeypatc
         assert len(hash_threads) >= 2
     finally:
         await server.stop()
+
+
+async def _read_http_response(reader: asyncio.StreamReader) -> tuple[dict[str, str], bytes, bytes]:
+    raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+    header_text = raw_head[:-4].decode("latin1")
+    lines = header_text.split("\r\n")
+    status_line = lines[0].encode("latin1")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    length = int(headers.get("content-length", "0"))
+    body = await asyncio.wait_for(reader.readexactly(length), timeout=5.0) if length > 0 else b""
+    return headers, status_line, body
+
+
+async def test_json_gzip_and_keep_alive_connection_reuse():
+    """大 JSON 响应按 Accept-Encoding 动态 Gzip 压缩, 且 HTTP/1.1 持久连接可复用并支持 Connection: close"""
+    import gzip
+
+    class _LargePayloadServer(_EchoServer):
+        async def _route(self, method: str, path: str, body: bytes) -> tuple[int, dict[str, Any]]:
+            if method == "GET" and path == "/api/large":
+                return 200, {"items": [f"satrap-payload-{index}" for index in range(120)]}
+            return await super()._route(method, path, body)
+
+    server = _LargePayloadServer()
+    port = await _start_server(server)
+    writer = None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(_request_bytes("POST", "/auth/session").replace(b"Connection: close\r\n", b""))
+        await writer.drain()
+        auth_headers, auth_status, _ = await _read_http_response(reader)
+        assert b"200" in auth_status
+        assert auth_headers.get("connection") == "keep-alive"
+        cookie = "Cookie: " + auth_headers["set-cookie"].split(";", 1)[0] + "\r\n"
+
+        # 同一连接第 2 次请求: 小响应不启用 gzip
+        writer.write(_request_bytes("GET", "/api/echo?x=ok", extra=cookie + "Accept-Encoding: gzip\r\n").replace(b"Connection: close\r\n", b""))
+        await writer.drain()
+        small_headers, small_status, small_body = await _read_http_response(reader)
+        assert b"200" in small_status
+        assert "content-encoding" not in small_headers
+        assert json.loads(small_body.decode("utf-8")) == {"ok": True, "q": "ok"}
+
+        # 同一连接第 3 次请求: 大 JSON 且带 Accept-Encoding: gzip 时返回压缩负载
+        writer.write(_request_bytes("GET", "/api/large", extra=cookie + "Accept-Encoding: gzip\r\n").replace(b"Connection: close\r\n", b""))
+        await writer.drain()
+        gzip_headers, gzip_status, gzip_body = await _read_http_response(reader)
+        assert b"200" in gzip_status
+        assert gzip_headers.get("content-encoding") == "gzip"
+        assert "accept-encoding" in gzip_headers.get("vary", "").lower()
+        decoded = json.loads(gzip.decompress(gzip_body).decode("utf-8"))
+        assert len(decoded["items"]) == 120
+        assert len(gzip_body) < len(json.dumps(decoded).encode("utf-8"))
+
+        # 同一连接第 4 次请求带 Connection: close: 返回未压缩负载并在响应后关闭连接
+        writer.write(_request_bytes("GET", "/api/large", extra=cookie))
+        await writer.drain()
+        plain_headers, plain_status, plain_body = await _read_http_response(reader)
+        assert b"200" in plain_status
+        assert plain_headers.get("connection") == "close"
+        assert "content-encoding" not in plain_headers
+        assert len(json.loads(plain_body.decode("utf-8"))["items"]) == 120
+        assert await asyncio.wait_for(reader.read(), timeout=5.0) == b""
+    finally:
+        if writer is not None:
+            writer.close()
+        await server.stop()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Bell, BellOff, FileJson, RefreshCw, ScanLine, X } from 'lucide-react';
 import { ApiError } from '@/api/client';
@@ -26,10 +26,15 @@ const recordedAtText = (value: string) => value.replace('T', ' ').slice(0, 19);
 
 export function GroupEvents() {
   const { adapterId, groupId, account, isRunning, historical, config, setConfig, reload } = useGroupContext();
-  const [params, setParams] = useSearchParams();
-  const eventLimit = params.get('eventLimit') === '100' ? 100 : 50;
-  const stage = params.get('stage') || '';
-  const requestId = params.get('requestId') || '';
+  const [params] = useSearchParams();
+  const urlEventLimit = params.get('eventLimit') === '100' ? 100 : 50;
+  const urlStage = params.get('stage') || '';
+  const urlRequestId = params.get('requestId') || '';
+  // 诊断筛选保留在组件本地状态, 避免每次按键改写 URL 触发 useDirtyGuard 确认弹窗及污染历史栈
+  const [eventLimit, setEventLimit] = useState<50 | 100>(urlEventLimit);
+  const [stage, setStage] = useState(urlStage);
+  const [requestId, setRequestId] = useState(urlRequestId);
+  const [detailRequestId, setDetailRequestId] = useState('');
   const eventConfig = config.explicit.events;
   const fromConfig = useCallback(() => Object.fromEntries(Object.entries(eventConfig || {}).map(([key, item]) =>
     [key, item.mode === 'value' ? String(item.value) : 'inherit'])), [eventConfig]);
@@ -38,12 +43,26 @@ export function GroupEvents() {
   const [events, setEvents] = useState<GroupEvent[]>([]);
   const [diagnostics, setDiagnostics] = useState<GroupDiagnostic[]>([]);
   const [detail, setDetail] = useState<Array<Record<string, unknown>> | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [conflict, setConflict] = useState(false);
+  const detailSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const dirty = JSON.stringify(draft) !== baseline;
   useDirtyGuard(dirty);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setEventLimit(urlEventLimit);
+    setStage(urlStage);
+    setRequestId(urlRequestId);
+  }, [urlEventLimit, urlStage, urlRequestId]);
+
   const eventRead = useMemo(() => new VersionedConfigRead([], async (signal) => {
     const [eventResult, diagnosticResult] = await Promise.allSettled([
       groupApi.events(adapterId, groupId, account, eventLimit, signal),
@@ -70,11 +89,22 @@ export function GroupEvents() {
       }
     }, { interval: 5000 });
     return () => poll.stop();
-  }, [account, isRunning, eventRead, refreshKey]);
-  const changeParam = (key: string, value: string) => {
-    const next = new URLSearchParams(params);
-    if (value) next.set(key, value); else next.delete(key);
-    setParams(next);
+  }, [account, isRunning, eventRead]);
+  const refreshNow = async (label: string) => {
+    if (!isRunning || !account || refreshing) return;
+    setRefreshing(true);
+    try {
+      const result = await eventRead.read();
+      if (!mountedRef.current) return;
+      setEvents(result.events);
+      setDiagnostics(result.diagnostics);
+      setError('');
+      toast.success(label);
+    } catch (caught) {
+      if (mountedRef.current) setError(errorText(caught));
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
   };
   const save = async () => {
     if (historical || busy || !dirty) return;
@@ -99,10 +129,16 @@ export function GroupEvents() {
     } finally { setBusy(false); }
   };
   const openDetail = async (id: string) => {
+    const seq = ++detailSeqRef.current;
     try {
       const result = await groupApi.diagnostic(adapterId, groupId, account, id);
-      setDetail(result.records); changeParam('requestId', id); setError('');
-    } catch (caught) { setError(errorText(caught)); }
+      if (detailSeqRef.current !== seq || !mountedRef.current) return;
+      setDetailRequestId(id);
+      setDetail(result.records);
+      setError('');
+    } catch (caught) {
+      if (detailSeqRef.current === seq && mountedRef.current) setError(errorText(caught));
+    }
   };
 
   return <div className="space-y-4 animate-fade">
@@ -141,18 +177,18 @@ export function GroupEvents() {
         </div>
         <div className="ml-auto flex items-center gap-2">
           <KitSelect className="field !h-8 !w-[122px] !text-[12px]" value={String(eventLimit)} aria-label="事件条数"
-            onChange={(value) => changeParam('eventLimit', value)}>
+            onChange={(value) => setEventLimit(value === '100' ? 100 : 50)}>
             <option value="50">最近 50 条</option><option value="100">最近 100 条</option>
           </KitSelect>
-          <Button size="sm" variant="ghost" icon={<RefreshCw className={`h-3.5 w-3.5 ${refreshKey > 0 ? 'transition-transform' : ''}`} />}
-            disabled={!isRunning} onClick={() => { setRefreshKey((value) => value + 1); toast.success('事件已刷新'); }}>刷新</Button>
+          <Button size="sm" variant="ghost" icon={<RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin-slow' : ''}`} />}
+            disabled={!isRunning || refreshing} onClick={() => void refreshNow('事件已刷新')}>刷新</Button>
         </div>
       </div>
       {!isRunning && <div className="p-4"><Note tone="orange">后端离线, 近期事件暂不可读取。</Note></div>}
       {isRunning && events.length === 0 ? (
         <EmptyState tint="pink" icon={<BellOff className="h-6 w-6" />} title="近期没有可见事件" description="事件仅在进程内保留, 可调整接收事件设置。" />
       ) : (
-        <ol className="relative space-y-0 px-4 py-2 before:absolute before:bottom-4 before:left-[27px] before:top-4 before:w-px before:bg-[var(--glass-border-strong)]" key={refreshKey}>
+        <ol className="relative space-y-0 px-4 py-2 before:absolute before:bottom-4 before:left-[27px] before:top-4 before:w-px before:bg-[var(--glass-border-strong)]">
           {events.map((event) => (
             <li key={event.id} className="relative flex gap-3 py-2">
               <span className="relative z-[1] mt-1.5 h-2.5 w-2.5 flex-none rounded-full border-2 border-[var(--bg-base)] bg-pink shadow-[0_0_8px_rgb(var(--rgb-pink)/0.7)]" />
@@ -177,14 +213,14 @@ export function GroupEvents() {
     <Card padding="lg">
       <SectionHead tint="pink" title="请求阶段诊断" icon={<ScanLine className="h-4 w-4" />}
         description="按阶段或请求 ID 过滤; 只做翻译, 不改变服务端结论"
-        actions={<Button size="sm" variant="ghost" icon={<RefreshCw className="h-3.5 w-3.5" />} disabled={!isRunning}
-          onClick={() => { setRefreshKey((value) => value + 1); toast.success('诊断记录已刷新'); }}>刷新</Button>} />
+        actions={<Button size="sm" variant="ghost" icon={<RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin-slow' : ''}`} />} disabled={!isRunning || refreshing}
+          onClick={() => void refreshNow('诊断记录已刷新')}>刷新</Button>} />
       <div className="mb-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
         <Input value={stage} placeholder="阶段筛选, 如 ingress" aria-label="阶段筛选" className="!h-8 !text-[12px]"
-          onChange={(event) => changeParam('stage', event.target.value)} />
+          onChange={(event) => setStage(event.target.value)} />
         <Input value={requestId} placeholder="请求 ID" aria-label="请求 ID" className="!h-8 !text-[12px]"
-          onChange={(event) => changeParam('requestId', event.target.value)} />
-        <Button size="sm" variant="ghost" onClick={() => { changeParam('stage', ''); changeParam('requestId', ''); }}>清除</Button>
+          onChange={(event) => setRequestId(event.target.value)} />
+        <Button size="sm" variant="ghost" onClick={() => { setStage(''); setRequestId(''); }}>清除</Button>
       </div>
       {diagnostics.length === 0 ? (
         <EmptyCard>此群暂无符合条件的诊断记录</EmptyCard>
@@ -214,13 +250,13 @@ export function GroupEvents() {
       )}
     </Card>
 
-    <Drawer open={detail !== null} onClose={() => setDetail(null)} label="阶段明细" width={600}>
+    <Drawer open={detail !== null} onClose={() => { detailSeqRef.current += 1; setDetail(null); }} label="阶段明细" width={600}>
       <div className="flex items-center gap-3 border-b border-line px-5 py-4 tint-pink">
         <span className="grid h-9 w-9 place-items-center rounded-xl bg-[rgb(var(--tint)/0.14)] text-tint"><FileJson className="h-[18px] w-[18px]" /></span>
-        <div className="min-w-0 flex-1"><h2 className="text-[15px] font-semibold text-fg">阶段明细</h2><p className="num truncate font-mono text-[11px] text-fg-4">{requestId}</p></div>
-        <IconButton label="关闭" shortcut="Esc" size="sm" onClick={() => setDetail(null)}><X className="h-4 w-4" /></IconButton>
+        <div className="min-w-0 flex-1"><h2 className="text-[15px] font-semibold text-fg">阶段明细</h2><p className="num truncate font-mono text-[11px] text-fg-4">{detailRequestId}</p></div>
+        <IconButton label="关闭" shortcut="Esc" size="sm" onClick={() => { detailSeqRef.current += 1; setDetail(null); }}><X className="h-4 w-4" /></IconButton>
       </div>
-      <div className="scroll min-h-0 flex-1 p-5">
+      <div className="scroll fade-edges min-h-0 flex-1 p-5">
         <div className="mb-2 flex gap-2"><CopyValue value={JSON.stringify(detail, null, 2)} label="复制明细" /><Badge tone="pink">只读</Badge></div>
         <pre className="scroll whitespace-pre-wrap rounded-xl border border-line bg-[rgb(0_0_0/0.22)] p-3.5 font-mono text-[12px] leading-[1.7] text-fg-2 [[data-theme=light]_&]:bg-[rgb(15_23_42/0.04)]">{JSON.stringify(detail, null, 2)}</pre>
       </div>

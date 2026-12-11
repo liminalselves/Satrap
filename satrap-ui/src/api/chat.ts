@@ -1,4 +1,11 @@
-import type { LLMConfig, PluginCapabilityKind, PluginCapabilityState } from './types';
+import type {
+  LLMConfig,
+  PluginCapabilityKind,
+  PluginCapabilityState,
+  PluginFrontendActionResponse,
+  PluginFrontendSlotName,
+  PluginFrontendSlotResponse,
+} from './types';
 import { getChatApiUrl } from '@/utils/constants';
 import { ensureApiSession, establishApiSession } from './auth';
 import type { SessionPluginSettings } from './pluginSettings';
@@ -100,12 +107,120 @@ export interface ContextTurnStats {
   total_api_cached_tokens?: number | null;
 }
 
+export interface TurnInputItem {
+  input_id: string;
+  turn_id?: number;
+  variant_index?: number;
+  kind: 'user_steer' | 'subagent_result' | 'shell_result' | string;
+  text: string;
+  status: 'queued' | 'applied' | 'discarded';
+}
+
+export interface SubagentMessageDelivery {
+  message_id: string;
+  status: 'queued' | 'applied' | 'discarded';
+}
+
+export interface SubagentSummaryItem {
+  ok?: boolean;
+  agent_id: string;
+  run_id: string;
+  dispatch?: string;
+  position?: number;
+  task: string;
+  role: 'explore' | 'worker' | string;
+  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'timed_out' | 'cancelled' | 'interrupted' | 'needs_attention' | string;
+  worktree_id?: string | null;
+  background?: boolean;
+  summary?: string;
+  error?: string;
+  step_id?: string;
+  messages?: SubagentMessageDelivery[];
+  step_count?: number;
+  current_tool?: string;
+  updated_at?: number;
+}
+
+export interface ShellJobSummaryItem {
+  job_id: string;
+  status: string;
+  execution?: number;
+  worktree_id?: string | null;
+  task_id?: string | null;
+  updated_at: number;
+  exit_code?: number | null;
+  error?: string;
+  stdout?: string;
+  stderr?: string;
+}
+
+export interface SubagentsListResponse {
+  ok: boolean;
+  agents: SubagentSummaryItem[];
+  next_cursor: string | null;
+  shell_jobs: ShellJobSummaryItem[];
+}
+
+export interface SubagentRunItem {
+  run_id: string;
+  status: string;
+  has_result: boolean;
+  error: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SubagentStepItem {
+  step_key: string;
+  kind: 'model' | 'tool' | string;
+  status: string;
+  recovery_policy: string;
+  tool_name: string;
+  arguments_preview: string;
+  result_preview: string;
+  result_truncated: boolean;
+}
+
+export interface SubagentMessageItem {
+  id: number;
+  role: 'system' | 'user' | 'assistant' | 'tool' | string;
+  content: string;
+  content_truncated: boolean;
+  reasoning_content: string;
+  reasoning_truncated: boolean;
+  tool_call_id: string;
+  tool_calls: { id: string; name: string; arguments: string }[];
+}
+
+export interface SubagentDetailResponse {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  agent?: SubagentSummaryItem & {
+    options?: {
+      role?: string;
+      tools?: string[];
+      model?: string | null;
+      background?: boolean;
+      max_turns?: number;
+      timeout_seconds?: number;
+    };
+  };
+  runs?: SubagentRunItem[];
+  steps?: SubagentStepItem[];
+  messages?: SubagentMessageItem[];
+  turn_inputs?: TurnInputItem[];
+}
+
 // 对话轮次 (对齐 display_turns)
 export interface ChatTurn {
   response_metadata?: ResponseMetadata | null;
   output_files?: OutputFile[];
   generating?: boolean;
   interrupted?: boolean;
+  turn_source?: 'user' | 'background';
+  worktree_id?: string | null;
+  turn_inputs?: TurnInputItem[];
   id: number;
   turn_index: number;
   user_input: string;
@@ -132,6 +247,8 @@ export interface ConversationItem {
   model?: string;
   think?: string;
   created_at?: number;
+  generating?: boolean;
+  waiting_user?: boolean;
 }
 
 export interface ChatHistoryItem extends ConversationItem {
@@ -291,23 +408,131 @@ export interface ApprovalPresentation {
   action: Record<string, unknown>;
 }
 
+// 任务文件变更摘要
+export interface WorkspaceTaskSummary {
+  task_id: string;
+  status: string;
+  created_at?: number;
+  file_count: number;
+  files_preview: string[];
+  undoable: boolean;
+  undone: boolean;
+}
+
+// 单条任务文件变更回执
+export interface WorkspaceTaskChangeItem {
+  path: string;
+  new_path: string | null;
+  operation: 'create' | 'modify' | 'move' | 'delete';
+  before_sha256: string | null;
+  after_sha256: string | null;
+  tool: string;
+  actor: 'main' | 'subagent';
+}
+
+// Git / 任务变更查询返回
+export interface WorkspaceChangesResponse {
+  ok: boolean;
+  scope: 'workspace' | 'task';
+  base?: string;
+  note?: string;
+  path?: string;
+  changes?: Array<{ path: string; status: string } | WorkspaceTaskChangeItem>;
+  untracked?: string[];
+  diff?: string;
+  truncated?: boolean;
+  task_id?: string;
+  next_offset?: number | null;
+  tasks?: WorkspaceTaskSummary[];
+  undoable?: boolean;
+  undone?: boolean;
+  error?: string;
+}
+
+// 安全撤销预览 / 执行结果
+export interface WorkspaceUndoResponse {
+  ok: boolean;
+  task_id?: string;
+  preview_id?: string;
+  status?: 'preview' | 'undone';
+  changed?: boolean;
+  files?: Array<{ path: string; operation?: string; summary?: string; diff?: string }>;
+  summary?: string;
+  error?: string;
+  error_type?: string;
+  code?: string;
+}
+
+// 受管 Worktree 状态条目
+export interface WorktreeItem {
+  worktree_id: string;
+  repository: string;
+  source: string;
+  base_commit: string;
+  ready: boolean;
+  exists: boolean;
+  dirty: boolean;
+  changed_count: number;
+  has_commits: boolean;
+  in_use: boolean;
+  updated_at?: number;
+}
+
+export interface WorktreesListResponse {
+  ok: boolean;
+  supported: boolean;
+  worktrees: WorktreeItem[];
+  error?: string;
+}
+
+export interface WorktreeDiffResponse {
+  ok?: boolean;
+  worktree_id?: string;
+  repository?: string;
+  source?: string;
+  base_commit?: string;
+  ready?: boolean;
+  patch?: string;
+  truncated?: boolean;
+  untracked?: string[];
+  omitted_paths?: string[];
+  error?: string;
+  code?: string;
+}
+
 // WS 推送事件
 export type ChatEvent = (
   | { type: 'snapshot'; model?: string | null; has_more?: boolean; next_before?: number | null; conversation_id: string; seq: number; stream_id: string; state: 'idle' | 'preparing' | 'running' | 'cancelling'; active_turn_id: number | null; turns: ChatTurn[]; pending_user_inputs: { request_id: string; question: string; options: string[]; approval?: ApprovalPresentation | null }[] }
   | { type: 'model_changed'; model: string; available: boolean }
   | { type: 'resync_required' }
   | { type: 'subscribed'; conversation_id: string }
-  | { type: 'turn_start'; user_input: string; turn_id: number; turn_index: number; variant_index: number; retry?: boolean }
+  | { type: 'turn_start'; user_input: string; turn_id: number; turn_index: number; variant_index: number; retry?: boolean; turn_source?: 'user' | 'background'; worktree_id?: string; base_commit?: string }
+  | { type: 'turn_input_update'; conversation_id?: string; input_id: string; turn_id?: number; variant_index?: number; kind: string; text: string; status: 'queued' | 'applied' | 'discarded' }
+  | { type: 'background_job_update'; conversation_id?: string; job_id: string; kind: string; status: string }
+  | { type: 'subagent_job_update'; conversation_id?: string; job_id: string; agent_id?: string; status: string; paused_by_user?: boolean }
   | { type: 'thinking_delta'; delta: string }
   | { type: 'content_delta'; delta: string }
   | { type: 'tool_start'; name: string; arguments: unknown; call_id: string }
   | { type: 'tool_end'; name: string; call_id: string; success: boolean }
   | { type: 'ask_user'; conversation_id: string; request_id: string; question: string; options?: string[]; approval?: ApprovalPresentation | null }
   | { type: 'ask_user_end'; conversation_id: string; request_id: string; status: 'answered' | 'timeout' | 'cancelled' }
-  | { type: 'turn_done'; response_metadata?: ResponseMetadata | null; answer: string; turn_id: number; turn_index: number; variant_index: number; variant_count: number; context_stats?: ContextTurnStats | null; output_files?: OutputFile[] }
+  | { type: 'plugin_frontend_update'; conversation_id?: string; plugin: string; slot: import('./types').PluginFrontendSlotName; item: import('./types').PluginFrontendPluginItem | null }
+  | { type: 'turn_done'; response_metadata?: ResponseMetadata | null; answer: string; turn_id: number; turn_index: number; variant_index: number; variant_count: number; context_stats?: ContextTurnStats | null; output_files?: OutputFile[]; turn_source?: 'user' | 'background' }
   | { type: 'variant_selected'; turn_index: number; variant_index: number }
   | { type: 'error'; response_metadata?: ResponseMetadata | null; error?: string; message?: string; turn_id?: number; turn_index?: number; variant_index?: number; variant_count?: number; context_stats?: ContextTurnStats | null; output_files?: OutputFile[] }
 ) & { seq?: number; stream_id?: string };
+
+export class ChatRequestError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ChatRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 // ==================== HTTP 请求 ====================
 
@@ -326,11 +551,39 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     await establishApiSession(baseUrl);
     resp = await send();
   }
-  const data = (await resp.json()) as T & { error?: string };
+  let data = {} as T & { error?: string; code?: string };
+  try {
+    data = (await resp.json()) as T & { error?: string; code?: string };
+  } catch (error) {
+    if (!resp.ok) {
+      throw new ChatRequestError(`请求失败: ${resp.status}`, resp.status);
+    }
+    throw error;
+  }
   if (!resp.ok) {
-    throw new Error(data.error || `请求失败: ${resp.status}`);
+    throw new ChatRequestError(data.error || `请求失败: ${resp.status}`, resp.status, data.code);
   }
   return data;
+}
+
+let conversationStatesEndpointSupported = true;
+
+/** 仅用于测试: 重置对话运行态接口 404 降级标记 */
+export function resetConversationStatesEndpointCache(): void {
+  conversationStatesEndpointSupported = true;
+}
+
+async function fetchConversationStatesFromHistory(
+  signal?: AbortSignal,
+): Promise<{ generating: string[]; waiting_user: string[] }> {
+  const result = await request<ChatHistoryResult>('GET', '/api/chat/history?page=1&page_size=100', undefined, signal);
+  const generating: string[] = [];
+  const waiting_user: string[] = [];
+  for (const item of result.items || []) {
+    if (item.generating) generating.push(item.conversation_id);
+    if (item.waiting_user) waiting_user.push(item.conversation_id);
+  }
+  return { generating, waiting_user };
 }
 
 function historyQueryString(query: ChatHistoryQuery = {}): string {
@@ -454,6 +707,22 @@ export const chatApi = {
   listConversationPage: (cursor?: string, filters: { search?: string; project_id?: string } = {}, signal?: AbortSignal) =>
     request<{ conversations: ConversationItem[]; has_more: boolean; next_cursor: string | null }>(
       'GET', '/api/chat/conversations/page?' + new URLSearchParams({ limit: '50', ...filters, ...(cursor ? { cursor } : {}) }), undefined, signal),
+  listConversationStates: async (signal?: AbortSignal) => {
+    if (!conversationStatesEndpointSupported) {
+      return fetchConversationStatesFromHistory(signal);
+    }
+    try {
+      return await request<{ generating: string[]; waiting_user: string[] }>(
+        'GET', '/api/chat/conversations/states', undefined, signal,
+      );
+    } catch (error) {
+      if (error instanceof ChatRequestError && (error.status === 404 || error.status === 405)) {
+        conversationStatesEndpointSupported = false;
+        return fetchConversationStatesFromHistory(signal);
+      }
+      throw error;
+    }
+  },
   getConversation: (id: string) => request<{ conversations: ConversationItem[] }>('GET', '/api/chat/conversations/page?' + new URLSearchParams({ conversation_id: id })),
 
   queryHistory: (query: ChatHistoryQuery = {}) =>
@@ -490,6 +759,7 @@ export const chatApi = {
     attachments?: Attachment[],
     preloadSettings?: ChatPreloadSettings,
     expectedModel?: string,
+    worktree?: { workspace_mode?: 'shared' | 'worktree'; base_ref?: string },
   ) =>
     request<{
       ok: boolean;
@@ -497,6 +767,8 @@ export const chatApi = {
       turn_id: number;
       turn_index: number;
       variant_index: number;
+      worktree_id?: string;
+      base_commit?: string;
       error?: string;
     }>('POST', '/api/chat/send', {
       conversation,
@@ -504,6 +776,8 @@ export const chatApi = {
       think,
       attachments,
       expected_model: expectedModel,
+      ...(worktree?.workspace_mode ? { workspace_mode: worktree.workspace_mode } : {}),
+      ...(worktree?.base_ref ? { base_ref: worktree.base_ref } : {}),
       ...(preloadSettings ? {
         model: preloadSettings.model,
         ...(preloadSettings.temperature !== undefined ? { temperature: preloadSettings.temperature } : {}),
@@ -515,6 +789,27 @@ export const chatApi = {
         max_iterations: preloadSettings.maxIterations,
       } : {}),
     }),
+
+  steer: (
+    conversation: string,
+    body: {
+      expected_turn_id: number;
+      expected_variant_index: number;
+      client_message_id: string;
+      text: string;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      input_id: string;
+      turn_id: number;
+      variant_index: number;
+      kind: string;
+      text: string;
+      status: 'queued' | 'applied' | 'discarded';
+      error?: string;
+      code?: string;
+    }>('POST', '/api/chat/steer', { conversation, ...body }),
 
   answerAskUser: (conversation: string, requestId: string, answer: string) =>
     request<{ ok: boolean; error?: string }>('POST', '/api/chat/ask-user/answer', {
@@ -546,11 +841,70 @@ export const chatApi = {
       { conversation, file_name: fileName, file_data: fileDataBase64 },
     ),
 
-  // Retry / Fork
+  // Retry / Fork / Runs / Subagents / Workspace
   listRuns: (conversation: string, cursor?: string, unfinished = false) =>
-    request<{ ok: boolean; runs: AgentRun[]; next_cursor: string | null }>("GET", `/api/chat/runs?conversation=${encodeURIComponent(conversation)}&limit=20&unfinished=${unfinished}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
-  manageRun: (conversation: string, runId: string, action: string, stepId?: string) =>
-    request<{ ok: boolean; error?: string }>("POST", "/api/chat/runs/action", { conversation, run_id: runId, action, step_id: stepId }),
+    request<{ ok: boolean; runs: AgentRun[]; next_cursor: string | null }>('GET', `/api/chat/runs?conversation=${encodeURIComponent(conversation)}&limit=20&unfinished=${unfinished}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+
+  manageRun: (conversation: string, runId: string, action: string, stepId?: string, agentId?: string) =>
+    request<{ ok: boolean; error?: string; code?: string }>(
+      'POST',
+      '/api/chat/runs/action',
+      { conversation, run_id: runId, action, step_id: stepId, ...(agentId ? { agent_id: agentId } : {}) },
+    ),
+
+  listSubagents: (conversation: string, limit = 30, cursor?: string) => {
+    const query = new URLSearchParams({ conversation, limit: String(limit) });
+    if (cursor) query.set('cursor', cursor);
+    return request<SubagentsListResponse>('GET', `/api/chat/subagents?${query.toString()}`);
+  },
+
+  getSubagentDetail: (conversation: string, agentId: string, runId?: string) => {
+    const query = new URLSearchParams({ conversation });
+    if (runId) query.set('run_id', runId);
+    return request<SubagentDetailResponse>(
+      'GET',
+      `/api/chat/subagents/${encodeURIComponent(agentId)}?${query.toString()}`,
+    );
+  },
+
+  pauseSubagent: (conversation: string, agentId: string) =>
+    request<{
+      ok: boolean;
+      agent_id: string;
+      run_id?: string;
+      job_id?: string;
+      status: string;
+      paused_by_user: boolean;
+      error?: string;
+      code?: string;
+    }>('POST', '/api/chat/subagents/pause', { conversation, agent_id: agentId }),
+
+  getWorkspaceChanges: (
+    conversation: string,
+    opts?: { scope?: 'workspace' | 'task'; taskId?: string; path?: string; offset?: number },
+  ) => {
+    const query = new URLSearchParams({ conversation, scope: opts?.scope ?? 'workspace' });
+    if (opts?.taskId) query.set('task_id', opts.taskId);
+    if (opts?.path) query.set('path', opts.path);
+    if (opts?.offset !== undefined) query.set('offset', String(opts.offset));
+    return request<WorkspaceChangesResponse>('GET', `/api/chat/workspace/changes?${query.toString()}`);
+  },
+
+  undoWorkspaceTask: (
+    conversation: string,
+    body: { task_id: string; operation: 'preview' | 'apply'; preview_id?: string },
+  ) =>
+    request<WorkspaceUndoResponse>('POST', '/api/chat/workspace/undo', { conversation, ...body }),
+
+  listWorktrees: (conversation: string) =>
+    request<WorktreesListResponse>('GET', `/api/chat/worktrees?conversation=${encodeURIComponent(conversation)}`),
+
+  manageWorktree: (conversation: string, worktreeId: string, operation: 'diff' | 'release') =>
+    request<WorktreeDiffResponse & { ok: boolean; worktree_id?: string }>(
+      'POST',
+      '/api/chat/worktree',
+      { conversation, worktree_id: worktreeId, operation },
+    ),
   retry: (conversation: string, think?: string, expectedModel?: string) =>
     request<{ ok: boolean; turn_id: number; turn_index: number; variant_index: number; error?: string }>(
       'POST', '/api/chat/retry', { conversation, think, expected_model: expectedModel },
@@ -596,6 +950,34 @@ export const chatApi = {
       'PUT',
       `/api/chat/plugins/${encodeURIComponent(name)}/config`,
       { config }
+    ),
+
+  getPluginFrontendSlot: (
+    slot: PluginFrontendSlotName,
+    params?: { conversation?: string; model?: string; plugin?: string },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({ slot });
+    if (params?.conversation) query.set('conversation', params.conversation);
+    if (params?.model) query.set('model', params.model);
+    if (params?.plugin) query.set('plugin', params.plugin);
+    return request<PluginFrontendSlotResponse>('GET', `/api/chat/plugins/frontend?${query.toString()}`, undefined, signal);
+  },
+
+  invokePluginFrontendAction: (
+    name: string,
+    body: {
+      action: string;
+      params?: Record<string, unknown>;
+      slot?: PluginFrontendSlotName;
+      conversation?: string;
+      model?: string;
+    },
+  ) =>
+    request<PluginFrontendActionResponse>(
+      'POST',
+      `/api/chat/plugins/${encodeURIComponent(name)}/frontend/action`,
+      body,
     ),
 
   // 记忆管理

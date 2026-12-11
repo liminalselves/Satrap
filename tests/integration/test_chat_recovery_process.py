@@ -30,7 +30,7 @@ def until(predicate, timeout=40):
     raise AssertionError("等待验收状态超时")
 
 
-@pytest.mark.parametrize("scenario", ["manual", "read", "model"])
+@pytest.mark.parametrize("scenario", ["manual", "read", "model", "worktree"])
 def test_http_chat_survives_process_kill(tmp_path, scenario):
     shutil.copytree(FIXTURES / "recovery_probe", tmp_path / "plugins" / "recovery_probe")
     token = uuid4().hex
@@ -60,7 +60,8 @@ def test_http_chat_survives_process_kill(tmp_path, scenario):
 
     def request(path, payload=None, expected=200):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        req = Request(f"http://127.0.0.1:{port}/api/chat/{path}", data=data,
+        uri = f"/api/chat/{path}" if not path.startswith("/") else path
+        req = Request(f"http://127.0.0.1:{port}{uri}", data=data,
                       headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         try:
             with urlopen(req, timeout=10) as response:
@@ -82,8 +83,22 @@ def test_http_chat_survives_process_kill(tmp_path, scenario):
 
     try:
         process, port = start()
-        cid = request("conversations", {})["conversation_id"]
-        request("send", {"conversation": cid, "text": "依次读取, 写入, 再读取资料"})
+        settings, workspace_settings = {}, {}
+        if scenario == "worktree":
+            git = shutil.which("git")
+            if git is None:
+                pytest.skip("需要本机 Git")
+            project = tmp_path / "project"
+            project.mkdir()
+            (project / "initial.txt").write_text("baseline", encoding="utf-8")
+            for command in (["init", "-q"], ["add", "initial.txt"],
+                            ["-c", "user.email=unit@example.test", "-c", "user.name=Unit", "commit", "-qm", "baseline"]):
+                subprocess.run([git, "-C", str(project), *command], check=True)
+            project_record = request("/api/projects", {"name": "probe", "root_path": str(project)})
+            settings = {"project_id": project_record["project"]["project_id"]}
+            workspace_settings = {"workspace_mode": "worktree"}
+        cid = request("conversations", settings)["conversation_id"]
+        sent = request("send", {"conversation": cid, "text": "依次读取, 写入, 再读取资料", **workspace_settings})
         until(lambda: (tmp_path / "blocked").exists())
         runs = request(f"runs?conversation={cid}")["runs"]
         run_id = runs[0]["id"]
@@ -122,7 +137,7 @@ def test_http_chat_survives_process_kill(tmp_path, scenario):
 
         turns = until(display_ready)
         assert len(turns) == 1 and turns[0]["variant_count"] == 1
-        expected = {"manual": (1, 2, 1, 3), "read": (1, 1, 2, 3), "model": (1, 1, 1, 4)}[scenario]
+        expected = {"manual": (1, 2, 1, 3), "read": (1, 1, 2, 3), "model": (1, 1, 1, 4), "worktree": (1, 1, 1, 4)}[scenario]
         assert counts() == expected
         if scenario == "model":
             attempts = [row["messages"] for row in events() if row.get("model") == 2]
@@ -138,6 +153,11 @@ def test_http_chat_survives_process_kill(tmp_path, scenario):
         until(variant_ready)
         assert counts() == tuple(a + b for a, b in zip(expected, (1, 1, 1, 3)))
         until(idle)
+        if scenario == "worktree":
+            assert sent["worktree_id"] == request("worktree", {
+                "conversation": cid, "operation": "diff", "worktree_id": sent["worktree_id"],
+            })["worktree_id"]
+            assert {row["worktree_id"] for row in events() if "model" in row} == {sent["worktree_id"]}
         fork = request("fork", {"conversation": cid, "turn_index": 1})["conversation_id"]
         assert request(f"runs?conversation={fork}")["runs"] == []
         request("runs/action", {**action, "conversation": fork}, expected=409)

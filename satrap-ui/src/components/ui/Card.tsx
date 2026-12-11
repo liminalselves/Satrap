@@ -1,6 +1,5 @@
-import { HTMLAttributes, forwardRef, useCallback } from 'react';
+import { HTMLAttributes, forwardRef } from 'react';
 import { cn } from '@/utils/cn';
-import { useGlassReflect } from '@/hooks/useGlassReflect';
 
 export interface CardProps extends HTMLAttributes<HTMLDivElement> {
   variant?: 'default' | 'accent' | 'purple' | 'teal' | 'pink' | 'orange' | 'green' | 'success' | 'warning' | 'error';
@@ -24,23 +23,9 @@ const variantClass = {
 
 const Card = forwardRef<HTMLDivElement, CardProps>(
   ({ className, variant = 'default', interactive = false, flowing = false, children, ...props }, forwardedRef) => {
-    const reflectRef = useGlassReflect<HTMLDivElement>({
-      reflectRange: 150,
-    });
-
-    // 合并 refs
-    const setRefs = useCallback((element: HTMLDivElement | null) => {
-      reflectRef(element);
-      if (typeof forwardedRef === 'function') {
-        forwardedRef(element);
-      } else if (forwardedRef) {
-        forwardedRef.current = element;
-      }
-    }, [forwardedRef, reflectRef]);
-
     return (
       <div
-        ref={setRefs}
+        ref={forwardedRef}
         className={cn(
           variantClass[variant],
           // 只有可交互磁片才上浮, 结构面板保持静止

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { statsApi, sourceStateLabels, type SourceCoverage } from '@/api/contracts';
-import type { EdictumSessionConfig, RuntimeSession, SessionClassConfig } from '@/api/types';
+import type { EdictumAvailablePlugin, EdictumSessionConfig, RuntimeSession, SessionClassConfig } from '@/api/types';
 
 /* ------------------------------------------------------------------ 文案与时区 */
 
@@ -77,6 +77,35 @@ export interface AgentEntry {
     as_of?: number | null;
     reason_code?: string | null;
   };
+}
+
+/**
+ * 流程配置里各 WF 实际使用的模型名 (节点设置优先, 其次流程默认), 去重后按出现顺序返回
+ *
+ * 非流程配置或无法读取时返回空数组
+ */
+export function flowModels(agent: Pick<AgentEntry, 'edictum_type' | 'params'>): string[] {
+  if (agent.edictum_type !== 'flow') return [];
+  const flow = agent.params?.flow as { nodes?: Array<{ type?: string; config?: Record<string, unknown> }>; defaults?: Record<string, { config?: Record<string, unknown> }> } | undefined;
+  const fallback = flow?.defaults?.react_workflow?.config?.model_name;
+  const names = (flow?.nodes ?? [])
+    .filter((node) => node.type === 'react_workflow')
+    .map((node) => String(node.config?.model_name || fallback || '').trim())
+    .filter(Boolean);
+  return [...new Set(names)];
+}
+
+/** 新建 Edictum 配置时预选的插件: simple 类默认带调试日志插件, 其他类型 (含流程) 不预选 */
+export function defaultCreatePlugins(typeName: string, availablePlugins: EdictumAvailablePlugin[]): EdictumSessionConfig['plugins'] {
+  const debug = ['simple', 'async_simple'].includes(typeName)
+    && availablePlugins.some((plugin) => plugin.name === 'debug_logger');
+  return debug ? [{ name: 'debug_logger', enabled: true, config: {}, capabilities: {} }] : [];
+}
+
+/** 卡片和列表上显示的模型: 流程显示各 WF 的模型, 其他配置显示顶层绑定 */
+export function agentModelLabel(agent: Pick<AgentEntry, 'edictum_type' | 'params' | 'model_name'>): string {
+  if (agent.edictum_type === 'flow') return flowModels(agent).join(', ');
+  return agent.model_name;
 }
 
 /** 后端目录附带的实例计数与更新时间; 运行服务离线时计数为 null */

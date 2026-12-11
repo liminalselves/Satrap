@@ -79,7 +79,11 @@ const LogRow = memo(function LogRow({ log, wrap, showTime, query, selected, onSe
       tabIndex={0}
       aria-pressed={selected}
       aria-label={`${log.level} ${source.name} ${body.slice(0, 90)}`}
-      onClick={() => onSelect(log)}
+      onClick={() => {
+        const selection = window.getSelection?.();
+        if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) return;
+        onSelect(log);
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -215,6 +219,8 @@ export function VirtualLogList({
   }, [wrap, showTime]);
 
   const offsets = useMemo(() => {
+    // revision 驱动行高测量变更后重算偏移
+    if (revision < 0) return [0];
     const values: number[] = [0];
     for (const log of logs) {
       const height = wrap ? heights.current.get(log.id) ?? WRAP_ESTIMATE : ROW_HEIGHT;

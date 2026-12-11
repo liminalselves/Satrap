@@ -12,8 +12,12 @@ import { startReflectEngine } from '@/hooks/reflectEngine';
 // 类名必须完整写出: Tailwind 按源码文本保留 @layer 内的规则, 拼接出的类名会被裁掉
 const BLOB_CLASSES = ['fluid-blob-1', 'fluid-blob-2', 'fluid-blob-3', 'fluid-blob-4', 'fluid-blob-5', 'fluid-blob-6', 'fluid-blob-7', 'fluid-blob-8'];
 
-function App() {
+function ToastHost() {
   const { toasts, closeToast } = useToasts();
+  return <ToastContainer toasts={toasts} onClose={closeToast} />;
+}
+
+function App() {
   const motion = usePrefsStore((state) => state.motion);
   useBackendStatusSync();
   const { glass, ambient } = useVisualEffects();
@@ -42,7 +46,7 @@ function App() {
 
       <ConfirmProvider><RouterProvider router={router} /></ConfirmProvider>
       <ApiSessionNotice />
-      <ToastContainer toasts={toasts} onClose={closeToast} />
+      <ToastHost />
       <PasswordGate />
     </>
   );

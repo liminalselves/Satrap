@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { AlertTriangle, CheckCircle2, Clock3, Copy, Save, X, Zap } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Badge, Button, Drawer, Field, IconButton, Input, Switch, Textarea } from '@/components/kit';
+import { Badge, Button, Drawer, Field, IconButton, Input, NumericInput, Switch, Textarea } from '@/components/kit';
 import type { FormField } from '@/components/common';
 import { Note, PlatformIcon, SectionHead } from './shared';
 import { Select as KitSelect } from '@/components/kit/Select';
@@ -103,15 +103,15 @@ function FieldControl({ field, value, onChange }: {
   if (field.type === 'number') {
     return (
       <Field label={field.label} required={field.required}>
-        <Input
-          type="number"
-          value={value === undefined || value === null ? '' : String(value)}
+        <NumericInput
+          allowEmpty
+          value={typeof value === 'number' ? value : value === '' || value === undefined || value === null ? '' : Number(value)}
           placeholder={field.placeholder}
           disabled={field.disabled}
           min={field.min}
           max={field.max}
           step={field.step ?? 'any'}
-          onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))}
+          onValueChange={(next) => onChange(next)}
         />
       </Field>
     );
@@ -176,9 +176,9 @@ export function PlatformEditor({
         <IconButton label="关闭" shortcut="Esc" size="sm" onClick={onClose}><X className="h-4 w-4" /></IconButton>
       </div>
 
-      <div className="scroll min-h-0 flex-1 px-5 py-4">
+      <div className="scroll fade-edges min-h-0 flex-1 px-5 py-4">
         {/* 分区快捷导航: 保留一次性可见的完整表单, 同时提供预览的分区结构 */}
-        <div className="-mx-1 mb-4 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="平台编辑分区">
+        <div className="fade-edges-x fade-edges-sm -mx-1 mb-4 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="平台编辑分区">
           {groups.map((group) => (
             <button key={group.section.key} type="button"
               onClick={() => document.getElementById(`platform-editor-${group.section.key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}

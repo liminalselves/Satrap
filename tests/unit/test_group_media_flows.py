@@ -9,12 +9,12 @@ import asyncio
 import pytest
 from satrap.core.config.platform_messages import ArchiveMessage, MessageScope, PlatformMessageStore
 from satrap.core.group_chat.assets import AssetStore, inspect_image, _LEASES
-from satrap.core.group_chat.types import GroupChatError
+from satrap.core.type.group_chat import GroupChatError
 from satrap.core.platform.onebot.outbound import OutboundTurns
 from support.media import png
 from unittest.mock import AsyncMock, Mock
 from satrap.core.call_context import bind_call_origin
-from satrap.core.group_chat.types import GroupChatLimits
+from satrap.core.type.group_chat import GroupChatLimits
 from satrap.core.components import Image as _group_chat_media_service_Image
 from support.group_reply import setup, owner, SCOPE, send_mock
 from satrap.core.storage import StorageLayout as _group_chat_media_service_StorageLayout
@@ -395,8 +395,6 @@ async def test_sandbox_image_import_scope_paths_and_live_permissions(tmp_path: P
             ({"path": "C:/Windows/private.png"}, "invalid_argument"),
             ({"path": "https://example.com/image.png"}, "invalid_argument"),
             ({"path": "image.png:stream"}, "invalid_argument"),
-            ({"path": "image.png", "root": str(foreign)}, "invalid_argument"),
-            ({"path": 12}, "invalid_argument"),
             ({"path": "missing.png"}, "asset_unavailable"),
             ({"path": "invalid.png"}, "invalid_media"),
             ({"path": "empty.png"}, "invalid_media"),
@@ -412,6 +410,9 @@ async def test_sandbox_image_import_scope_paths_and_live_permissions(tmp_path: P
         for arguments, expected in cases:
             result = await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", arguments)
             assert result["error"]["code"] == expected, (arguments, result)
+        for arguments in ({"path": "image.png", "root": str(foreign)}, {"path": 12}):
+            result = await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", arguments)
+            assert result["ok"] is False and result["error_type"] == "invalid_arguments", (arguments, result)
 
         with bind_tool_workflow(object()):
             assert (await instance.tools_manager.execute_tool("group_chat_import_sandbox_image", {"path": "image.png"}))["error"]["code"] == "wrong_executor"

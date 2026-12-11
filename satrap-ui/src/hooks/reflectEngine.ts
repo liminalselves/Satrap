@@ -1,15 +1,15 @@
 /**
  * 全局玻璃反光引擎
  *
- * 不需要每个组件注册: 自动追踪 DOM 中带 .surface / .tile / .ctl / .nav-item 的可见元素,
- * 单个 pointermove + rAF 写入 --mx / --my 与 data-near; 旧组件仍由 useGlassReflect 驱动.
- * 元素矩形按帧缓存, 滚动或尺寸变化时失效.
+ * 不需要每个组件注册: 自动追踪 DOM 中带 .surface / .tile / .ctl / .nav-item / .glass-card 的可见元素,
+ * 单个 pointermove + rAF 读写分离批处理写入 --mx / --my 与 data-near.
+ * 元素矩形按帧缓存, 滚动或容器尺寸变化时失效.
  */
 
-const SELECTOR = '.surface, .tile, .ctl, .nav-item';
+const SELECTOR = '.surface, .tile, .ctl, .nav-item, .glass-card';
 const NEAR_RANGE = 120;
 
-type Tracked = { el: HTMLElement; rect: DOMRect | null; near: boolean };
+type Tracked = { el: HTMLElement; rect: DOMRect | null; near: boolean; lastX: number; lastY: number };
 
 export function startReflectEngine(root: HTMLElement = document.body) {
   const tracked = new Map<HTMLElement, Tracked>();
@@ -31,36 +31,49 @@ export function startReflectEngine(root: HTMLElement = document.body) {
     }
   });
 
-  const add = (el: HTMLElement) => {
-    if (tracked.has(el)) return;
-    const item = { el, rect: null, near: false };
+  const add = (el: HTMLElement): boolean => {
+    if (el.dataset.noReflect === '1' || tracked.has(el)) return false;
+    const item: Tracked = { el, rect: null, near: false, lastX: NaN, lastY: NaN };
     tracked.set(el, item);
     io.observe(el);
+    return true;
   };
-  const remove = (el: HTMLElement) => {
+  const remove = (el: HTMLElement): boolean => {
     const item = tracked.get(el);
-    if (!item) return;
+    if (!item) return false;
     io.unobserve(el);
     visible.delete(item);
     tracked.delete(el);
+    return true;
   };
-  const scan = (node: Node, fn: (el: HTMLElement) => void) => {
-    if (!(node instanceof HTMLElement)) return;
-    if (node.matches(SELECTOR)) fn(node);
-    node.querySelectorAll<HTMLElement>(SELECTOR).forEach(fn);
+  const scan = (node: Node, fn: (el: HTMLElement) => boolean): boolean => {
+    if (!(node instanceof HTMLElement)) return false;
+    let changed = false;
+    if (node.matches(SELECTOR) && fn(node)) changed = true;
+    node.querySelectorAll<HTMLElement>(SELECTOR).forEach((el) => {
+      if (fn(el)) changed = true;
+    });
+    return changed;
   };
 
   const mo = new MutationObserver((records) => {
+    let changed = false;
     for (const record of records) {
-      record.addedNodes.forEach((n) => scan(n, add));
-      record.removedNodes.forEach((n) => scan(n, remove));
+      record.addedNodes.forEach((n) => {
+        if (scan(n, add)) changed = true;
+      });
+      record.removedNodes.forEach((n) => {
+        if (scan(n, remove)) changed = true;
+      });
     }
-    rectsDirty = true;
+    if (changed) rectsDirty = true;
   });
 
   function reset(item: Tracked) {
     if (!item.near) return;
     item.near = false;
+    item.lastX = NaN;
+    item.lastY = NaN;
     item.el.removeAttribute('data-near');
     item.el.style.removeProperty('--mx');
     item.el.style.removeProperty('--my');
@@ -68,24 +81,50 @@ export function startReflectEngine(root: HTMLElement = document.body) {
 
   function tick() {
     frame = 0;
+    if (px <= -999 || py <= -999) {
+      for (const item of visible) {
+        if (item.near) reset(item);
+      }
+      return;
+    }
+
+    // Phase 1 (纯读): 集中测量脏矩形, 避免循环内读写交替引发多次强制同步布局
+    if (rectsDirty) {
+      for (const item of visible) {
+        item.rect = item.el.getBoundingClientRect();
+      }
+      rectsDirty = false;
+    } else {
+      for (const item of visible) {
+        if (!item.rect) item.rect = item.el.getBoundingClientRect();
+      }
+    }
+
+    // Phase 2 (纯写): 仅在坐标或近距状态变化时更新内联样式与属性
     for (const item of visible) {
-      if (rectsDirty || !item.rect) item.rect = item.el.getBoundingClientRect();
-      const r = item.rect;
+      const r = item.rect!;
       const dx = Math.max(r.left - px, 0, px - r.right);
       const dy = Math.max(r.top - py, 0, py - r.bottom);
       const near = dx < NEAR_RANGE && dy < NEAR_RANGE;
       if (near) {
-        item.el.style.setProperty('--mx', `${px - r.left}px`);
-        item.el.style.setProperty('--my', `${py - r.top}px`);
+        const mx = Math.round(px - r.left);
+        const my = Math.round(py - r.top);
+        if (mx !== item.lastX) {
+          item.lastX = mx;
+          item.el.style.setProperty('--mx', `${mx}px`);
+        }
+        if (my !== item.lastY) {
+          item.lastY = my;
+          item.el.style.setProperty('--my', `${my}px`);
+        }
         if (!item.near) {
           item.near = true;
           item.el.setAttribute('data-near', '1');
         }
-      } else reset(item);
+      } else {
+        reset(item);
+      }
     }
-    rectsDirty = false;
-    document.documentElement.style.setProperty('--gx', `${px}px`);
-    document.documentElement.style.setProperty('--gy', `${py}px`);
   }
 
   const schedule = () => { if (!frame) frame = requestAnimationFrame(tick); };
@@ -96,7 +135,11 @@ export function startReflectEngine(root: HTMLElement = document.body) {
     schedule();
   };
   const onLeave = () => { px = py = -9999; schedule(); };
-  const invalidate = () => { rectsDirty = true; schedule(); };
+  const invalidate = () => {
+    rectsDirty = true;
+    if (px > -999 && py > -999) schedule();
+  };
+  const markDirty = () => { rectsDirty = true; };
 
   scan(root, add);
   mo.observe(root, { childList: true, subtree: true });
@@ -104,17 +147,19 @@ export function startReflectEngine(root: HTMLElement = document.body) {
   document.addEventListener('pointerleave', onLeave);
   window.addEventListener('scroll', invalidate, { passive: true, capture: true });
   window.addEventListener('resize', invalidate);
-  // 过渡动画期间元素会移动, 低频刷新矩形
-  const timer = window.setInterval(() => { rectsDirty = true; }, 250);
+  root.addEventListener('transitionend', markDirty, { passive: true });
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(markDirty) : null;
+  ro?.observe(root);
 
   return () => {
     mo.disconnect();
     io.disconnect();
+    ro?.disconnect();
     cancelAnimationFrame(frame);
-    clearInterval(timer);
     window.removeEventListener('pointermove', onMove);
     document.removeEventListener('pointerleave', onLeave);
     window.removeEventListener('scroll', invalidate, { capture: true });
     window.removeEventListener('resize', invalidate);
+    root.removeEventListener('transitionend', markDirty);
   };
 }

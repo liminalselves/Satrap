@@ -20,14 +20,14 @@ import time
 
 from satrap.core.utils.async_worker import BoundedAsyncWorker, WorkerBusyError
 from satrap.core.storage.layout import StorageLayout
-from .contracts import JsonValue, Service, SourceState
+from satrap.core.type.telemetry import JsonValue, Service, SourceState
 from .query import ActivityQuery, MetricQuery, local_activity, local_metrics, merge_activity, merge_metrics
 from .store import SettingsConflict, SettingsStore, TelemetryStore, json_text
 
 from satrap.core.log import logger
 
-QUERY_WORKERS = BoundedAsyncWorker("telemetry-read", workers=2, capacity=8)
-SOURCE_WORKERS = BoundedAsyncWorker("telemetry-source", workers=3, capacity=12)
+QUERY_WORKERS = BoundedAsyncWorker("telemetry-read", workers=4, capacity=32)
+SOURCE_WORKERS = BoundedAsyncWorker("telemetry-source", workers=4, capacity=24)
 SourceFetcher = Callable[[Service, str], dict[str, JsonValue]]
 _CACHE: OrderedDict[tuple[Path, str], tuple[float, int, dict[str, JsonValue]]] = OrderedDict()
 _CACHE_BYTES = 0
@@ -162,9 +162,9 @@ async def _source(service: Service, layout: StorageLayout, query: MetricQuery | 
                 or not isinstance(sources[0], dict) or sources[0].get("service") != service):
             raise ValueError("统计来源归属或窗口不符")
         if isinstance(query, ActivityQuery):
-            await QUERY_WORKERS.run(merge_activity, query, [payload])
+            merge_activity(query, [payload])
         else:
-            await QUERY_WORKERS.run(merge_metrics, query, [payload])
+            merge_metrics(query, [payload])
         _note_source(service, None)
         return payload
     except SourceUnavailable as error:
@@ -185,7 +185,7 @@ async def _source(service: Service, layout: StorageLayout, query: MetricQuery | 
             return payload
         except (OSError, ValueError, sqlite3.Error, WorkerBusyError):
             reason = "local_snapshot_unavailable"
-    empty = await QUERY_WORKERS.run(_local, TelemetryStore(layout.root / "telemetry" / ".absent" / f"{service}.sqlite", service), query)
+    empty = _local(TelemetryStore(layout.root / "telemetry" / ".absent" / f"{service}.sqlite", service), query)
     sources = cast(list[dict[str, JsonValue]], empty["sources"])
     sources[0].update(state=state, reason_code=reason)
     empty["warnings"] = [f"{service} 统计不可用: {reason}"]
@@ -239,7 +239,7 @@ async def telemetry_response(method: str, path: str, service: Service, layout: S
         view = "activity" if activity else params.get("view", "overview") if local else parsed.path.rsplit("/", 1)[-1]
         cache_key = json_text([view, params])
         if aggregate:
-            cached = await QUERY_WORKERS.run(_cached, layout.root, cache_key)
+            cached = _cached(layout.root, cache_key)
             if cached is not None:
                 return 200, cached
         query = ActivityQuery.parse(params) if activity else MetricQuery.parse(params, view)
@@ -253,7 +253,7 @@ async def telemetry_response(method: str, path: str, service: Service, layout: S
             return 503, {"error": "统计来源均不可用", "code": "sources_unavailable"}
         result = (await QUERY_WORKERS.run(merge_activity, query, responses) if isinstance(query, ActivityQuery)
                   else await QUERY_WORKERS.run(merge_metrics, query, responses))
-        await QUERY_WORKERS.run(_remember, layout.root, cache_key, result)
+        _remember(layout.root, cache_key, result)
         return 200, result
     except SettingsConflict as error:
         _, revision = await QUERY_WORKERS.run(SettingsStore().read)

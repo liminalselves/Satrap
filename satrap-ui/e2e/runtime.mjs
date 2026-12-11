@@ -40,10 +40,20 @@ export async function mockConfigVersions(page, origin, version) {
     assert.ok(paths[resource], `未声明的快照资源: ${resource}`);
     const token = version();
     const target = url.origin + paths[resource];
-    const response = await page.evaluate(async (target) => {
-      const response = await fetch(target, { credentials: 'include' });
-      return { status: response.status, body: await response.json() };
-    }, target);
+    let response;
+    try {
+      response = await page.evaluate(async (target) => {
+        const response = await fetch(target, { credentials: 'include' });
+        return { status: response.status, body: await response.json() };
+      }, target);
+    } catch (error) {
+      // 导航或关闭上下文会取消在途快照读取, 不应成为未处理的场景外异常
+      if (page.isClosed() || /Execution context was destroyed|Target (?:page, context or browser has been )?closed/i.test(String(error))) {
+        await route.abort('aborted').catch(() => {});
+        return;
+      }
+      throw error;
+    }
     assert.equal(response.status, 200, `快照正文夹具请求失败: ${resource}`);
     const data = resource === 'plugin_catalog' ? response.body.plugins : response.body;
     assert.ok(data && typeof data === 'object' && (resource === 'plugin_catalog' ? Array.isArray(data)

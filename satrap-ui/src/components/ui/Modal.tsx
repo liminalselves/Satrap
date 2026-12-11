@@ -1,7 +1,10 @@
-import { useEffect, useCallback, useId, useRef, useState } from 'react';
+import { useEffect, useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { getFocusableElements, registerEscapeLayer } from '@/utils/overlayStack';
+import { useScrollEdges } from '@/hooks/useScrollEdges';
+import { usePresence } from '@/hooks/usePresence';
 import { Button } from './Button';
 
 export interface ModalProps {
@@ -35,21 +38,28 @@ export function Modal({
   const id = idRef.current;
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   // 本 Modal 的层级, 打开时分配(后打开者更高)
   const [zIndex, setZIndex] = useState(Z_BASE);
 
   const isTop = useCallback(() => modalStack[modalStack.length - 1] === id, [id]);
 
-  // 进出栈 + 分配层级
+  // 进出栈 + 分配层级 + 注册统一 Escape 栈
   useEffect(() => {
     if (!open) return;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     modalStack.push(id);
     setZIndex(++zCounter);
     document.body.style.overflow = 'hidden';
-    const first = dialogRef.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])');
+    const first = dialogRef.current?.querySelector<HTMLElement>('[data-autofocus]')
+      ?? getFocusableElements(dialogRef.current)[0];
     (first || dialogRef.current)?.focus();
+    const unregisterEscape = registerEscapeLayer(() => {
+      if (isTop()) onCloseRef.current();
+    });
     return () => {
+      unregisterEscape();
       const idx = modalStack.indexOf(id);
       if (idx !== -1) modalStack.splice(idx, 1);
       if (modalStack.length === 0) {
@@ -58,18 +68,16 @@ export function Modal({
       }
       previousFocus?.focus();
     };
-  }, [open, id]);
+  }, [open, id, isTop]);
 
-  // Escape 仅栈顶响应
+  // Tab 焦点陷阱 (Escape 已交由全局 Escape 栈按 LIFO 处理)
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isTop()) onClose();
       if (e.key !== 'Tab' || !isTop()) return;
       const dialog = dialogRef.current;
       if (!dialog) return;
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
-        .filter((element) => element.getClientRects().length > 0);
+      const focusable = getFocusableElements(dialog);
       if (focusable.length === 0) { e.preventDefault(); dialog.focus(); return; }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
@@ -81,9 +89,11 @@ export function Modal({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose, isTop]);
+  }, [open, isTop]);
 
-  if (!open) return null;
+  const { mounted, state } = usePresence(open, 180);
+  if (!mounted) return null;
+  const closing = state === 'closing';
 
   const sizeClasses = {
     sm: 'max-w-sm',
@@ -95,8 +105,8 @@ export function Modal({
   };
 
   return createPortal(
-    <div className="fixed inset-0 flex items-center justify-center p-4" style={{ zIndex }}>
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-[6px] animate-fade [[data-theme=light]_&]:bg-white/40" aria-hidden onClick={() => { if (isTop()) onClose(); }} />
+    <div className={cn('fixed inset-0 flex items-center justify-center p-4', closing && 'pointer-events-none')} style={{ zIndex }}>
+      <div className={cn('absolute inset-0 bg-black/40 backdrop-blur-[6px] [[data-theme=light]_&]:bg-white/40', closing ? 'animate-fade-out' : 'animate-fade')} aria-hidden onClick={() => { if (isTop()) onClose(); }} />
       <div
         ref={dialogRef}
         className={cn(
@@ -107,7 +117,7 @@ export function Modal({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
         tabIndex={-1}
-        style={{ animation: 'dialog-in 420ms var(--ease-out) both' }}
+        style={{ animation: closing ? 'dialog-out 180ms var(--ease-standard) forwards' : 'dialog-in 420ms var(--ease-out) both' }}
       >
         {(title || showClose) && (
           <div className="flex items-center justify-between mb-4 shrink-0">
@@ -120,9 +130,7 @@ export function Modal({
           </div>
         )}
         {/* 上下负边距留出卡片悬停阴影的空间, 不改变内容位置 */}
-        <div className="scroll -mx-6 -my-3 min-h-0 flex-1 px-6 py-3">
-          {children}
-        </div>
+        <UiModalScrollBody>{children}</UiModalScrollBody>
         {footer && (
           <div className="-mx-6 mt-3 flex shrink-0 items-center justify-end gap-2 border-t border-line px-6 pt-4">
             {footer}
@@ -131,5 +139,15 @@ export function Modal({
       </div>
     </div>,
     document.body
+  );
+}
+
+function UiModalScrollBody({ children }: { children: ReactNode }) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useScrollEdges(bodyRef);
+  return (
+    <div ref={bodyRef} className="scroll fade-edges -mx-6 -my-3 min-h-0 flex-1 px-6 py-3">
+      {children}
+    </div>
   );
 }

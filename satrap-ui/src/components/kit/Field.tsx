@@ -1,4 +1,4 @@
-import { cloneElement, useId, type InputHTMLAttributes, type ReactElement, type ReactNode, type TextareaHTMLAttributes, forwardRef } from 'react';
+import { cloneElement, useId, useState, type InputHTMLAttributes, type ReactElement, type ReactNode, type TextareaHTMLAttributes, forwardRef } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { cn } from '@/utils/cn';
 
@@ -62,5 +62,99 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(
   function Textarea({ className, ...props }, ref) {
     return <textarea ref={ref} className={cn('field', className)} {...props} />;
+  },
+);
+
+export interface NumericInputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange'> {
+  value: number | '' | null | undefined;
+  /** 输入有效数字时触发; allowEmpty=true 时清空会传入 undefined */
+  onValueChange: (value: number | undefined) => void;
+  /** 允许空值即时上报 (可选字段); false 时清空仅保留本地输入态, 失焦再恢复或调用 onEmptyBlur */
+  allowEmpty?: boolean;
+  /** allowEmpty=false 且失焦时内容仍为空时触发 (如恢复继承或置空) */
+  onEmptyBlur?: () => void;
+  /** 为 true 时不附带默认 .field 类名, 供使用 .glass-input 等样式的表单复用 */
+  unstyled?: boolean;
+  leading?: ReactNode;
+  trailing?: ReactNode;
+}
+
+function normalizeNumericValue(value: number | '' | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 受控数字输入框: 编辑期间保留原始文本草稿, 避免键入 0.05 / - / 退格清空时被 React 强行改写或弹回旧值;
+ * 当外部 value 变化 (如撤销/重置/切换对象) 时立即同步外部值。
+ */
+export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(
+  function NumericInput({ value, onValueChange, allowEmpty = false, onEmptyBlur, unstyled = false, onBlur, leading, trailing, ...props }, ref) {
+    const normalized = normalizeNumericValue(value);
+    const [prevProp, setPrevProp] = useState<number | undefined>(normalized);
+    const [edit, setEdit] = useState<{ text: string; committed: number | undefined; badInput: boolean } | null>(null);
+
+    if (!Object.is(normalized, prevProp)) {
+      setPrevProp(normalized);
+      if (edit && !Object.is(normalized, edit.committed)) {
+        setEdit(null);
+      }
+    }
+
+    const displayValue = edit !== null ? edit.text : (normalized === undefined ? '' : String(normalized));
+
+    const handleChange: InputHTMLAttributes<HTMLInputElement>['onChange'] = (event) => {
+      const raw = event.target.value;
+      const badInput = Boolean(event.target.validity?.badInput);
+      if (badInput) {
+        // 用户正在键入 "-" / "1." 等未完成数字: 保持 input.value 为 "" 避免 React 抹掉浏览器中的未完成文本
+        setEdit({ text: '', committed: normalized, badInput: true });
+        return;
+      }
+      if (raw === '') {
+        if (allowEmpty) {
+          setEdit({ text: '', committed: undefined, badInput: false });
+          onValueChange(undefined);
+        } else {
+          setEdit({ text: '', committed: normalized, badInput: false });
+        }
+        return;
+      }
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        setEdit({ text: raw, committed: parsed, badInput: false });
+        onValueChange(parsed);
+      } else {
+        setEdit({ text: raw, committed: normalized, badInput: false });
+      }
+    };
+
+    const handleBlur: InputHTMLAttributes<HTMLInputElement>['onBlur'] = (event) => {
+      const currentEdit = edit;
+      if (currentEdit?.badInput) {
+        event.currentTarget.value = '';
+      }
+      setEdit(null);
+      if (currentEdit && currentEdit.text === '' && !currentEdit.badInput && !allowEmpty) {
+        onEmptyBlur?.();
+      }
+      onBlur?.(event);
+    };
+
+    if (unstyled) {
+      return <input ref={ref} type="number" {...props} value={displayValue} onChange={handleChange} onBlur={handleBlur} />;
+    }
+
+    return (
+      <Input
+        ref={ref}
+        type="number"
+        leading={leading}
+        trailing={trailing}
+        {...props}
+        value={displayValue}
+        onChange={handleChange}
+        onBlur={handleBlur}
+      />
+    );
   },
 );

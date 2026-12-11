@@ -72,7 +72,8 @@ export function DecisionModal({ open, items, approve, initialNote = '', now, bus
           </p>
         </div>
 
-        <div className="scroll max-h-[260px] space-y-1.5 rounded-xl border border-line bg-glass p-2">
+        <div className="overflow-hidden rounded-xl border border-line bg-glass">
+          <div className="scroll fade-edges fade-edges-sm max-h-[260px] space-y-1.5 p-2">
           {items.map((item) => {
             const ok = isActionable(item, now);
             return (
@@ -94,6 +95,7 @@ export function DecisionModal({ open, items, approve, initialNote = '', now, bus
               </div>
             );
           })}
+          </div>
         </div>
 
         {blocked.length > 0 && (

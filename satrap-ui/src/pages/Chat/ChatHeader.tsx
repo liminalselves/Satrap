@@ -1,17 +1,22 @@
-import { ArrowLeft, Moon, PanelLeft, Settings2, Sun } from 'lucide-react';
+import { memo } from 'react';
+import { ArrowLeft, Moon, PanelLeft, PanelRight, Settings2, Sun } from 'lucide-react';
 import { Badge } from '@/components/kit/Badge';
 import { Logo } from '@/components/common/Logo';
 import { cn } from '@/utils/cn';
 
 export type ChatTheme = 'dark' | 'light';
 
-export function ChatHeader({
+export const ChatHeader = memo(function ChatHeader({
   theme,
   title,
   subtitle,
   rounds,
   listOpen,
   onToggleList,
+  rightSidebarAvailable,
+  rightSidebarOpen,
+  rightSidebarBadge,
+  onToggleRightSidebar,
   onBack,
   onToggleTheme,
   onSettings,
@@ -22,6 +27,10 @@ export function ChatHeader({
   rounds?: number;
   listOpen: boolean;
   onToggleList: () => void;
+  rightSidebarAvailable?: boolean;
+  rightSidebarOpen?: boolean;
+  rightSidebarBadge?: string;
+  onToggleRightSidebar?: () => void;
   onBack: () => void;
   onToggleTheme: (origin?: { x: number; y: number }) => void;
   onSettings: () => void;
@@ -62,6 +71,26 @@ export function ChatHeader({
             <span className="num">{rounds} 轮</span>
           </Badge>
         )}
+        {rightSidebarAvailable && onToggleRightSidebar && (
+          <button
+            type="button"
+            title={rightSidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'}
+            aria-label={rightSidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'}
+            aria-expanded={Boolean(rightSidebarOpen)}
+            onClick={onToggleRightSidebar}
+            className={cn(
+              'ctl ctl-ghost inline-flex h-8 items-center gap-1.5 px-2',
+              rightSidebarOpen && 'bg-glass-hover text-accent',
+            )}
+          >
+            <PanelRight className="h-4 w-4" />
+            {rightSidebarBadge && (
+              <span className="num rounded-full bg-[rgb(var(--rgb-accent)/0.16)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-accent">
+                {rightSidebarBadge}
+              </span>
+            )}
+          </button>
+        )}
         <button
           type="button"
           title="对话设置"
@@ -83,4 +112,4 @@ export function ChatHeader({
       </div>
     </header>
   );
-}
+});

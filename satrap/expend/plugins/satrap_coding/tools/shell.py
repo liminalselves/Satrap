@@ -1,5 +1,6 @@
 """编程工具的固定 Shell 参数, 授权说明与子进程执行"""
 from __future__ import annotations
+from dataclasses import dataclass
 import subprocess
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import signal
 import sys
 import threading
 import time
-from typing import IO
+from typing import Callable, IO, Literal
 
 from satrap.expend.plugins.satrap_coding.core.command_gate import classify_command
 from satrap.core.approval.policy import RiskLevel
@@ -123,6 +124,7 @@ class _OutputTail:
         - stream: 子进程 stdout 或 stderr 的二进制管道
         """
         self.stream = stream
+        self.lock = threading.Lock()
         self.buffer = bytearray()
         self.truncated = False
         self.thread = threading.Thread(target=self._drain, name="coding-shell-output", daemon=True)
@@ -130,11 +132,20 @@ class _OutputTail:
 
     def _drain(self) -> None:
         """持续读取有界块, 避免进程管道堵塞或完整输出占满内存"""
-        while block := self.stream.read(8192):
-            self.buffer.extend(block)
-            if len(self.buffer) > _OUTPUT_BYTES:
-                del self.buffer[:-_OUTPUT_BYTES]
-                self.truncated = True
+        read = getattr(self.stream, "read1", self.stream.read)
+        while block := read(8192):
+            with self.lock:
+                self.buffer.extend(block)
+                if len(self.buffer) > _OUTPUT_BYTES:
+                    del self.buffer[:-_OUTPUT_BYTES]
+                    self.truncated = True
+
+    def snapshot(self) -> str:
+        """读取已收集的 UTF-8 输出尾部, 不等待管道关闭"""
+        with self.lock:
+            data, truncated = bytes(self.buffer), self.truncated
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return ("(输出已截断, 仅保留末尾)\n" if truncated or len(text) > _OUTPUT_CHARS else "") + text[-_OUTPUT_CHARS:]
 
     def finish(self) -> str:
         """
@@ -147,9 +158,7 @@ class _OutputTail:
         if self.thread.is_alive():
             return "(输出管道未关闭, 后代进程可能保留了管道)"
         self.stream.close()
-        text = self.buffer.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        truncated = self.truncated or len(text) > _OUTPUT_CHARS
-        return ("(输出已截断, 仅保留末尾)\n" if truncated else "") + text[-_OUTPUT_CHARS:]
+        return self.snapshot()
 
 
 def _stop_shell(process: subprocess.Popen[bytes]) -> None:
@@ -177,10 +186,123 @@ def _stop_shell(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
+def _start_shell(
+    args: list[str], workdir: Path, allow: frozenset[str], *, check: Callable[[], None] | None = None,
+) -> subprocess.Popen[bytes]:
+    """
+    启动使用 UTF-8 的隐藏命令进程, 启动前保留原调用的审批作用域
+
+    参数:
+    - args: 已批准的命令参数
+    - workdir: 执行目录
+    - allow: 当前工具实例显式放行的环境变量名
+    - check: 紧邻实际启动时复核权限与取消状态, 默认由调用者完成
+    """
+    env = sanitized_child_env(allow=allow, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env = {key: value for key, value in env.items()
+           if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not key.startswith("BASH_FUNC_")}
+    if os.name != "nt":
+        locale = "C.UTF-8" if sys.platform.startswith("linux") else "en_US.UTF-8"
+        env.update(LANG=locale, LC_ALL=locale)
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+    launch = args
+    if os.name == "nt" and Path(args[0]).name.lower() == "cmd.exe":
+        launch = [sys.executable, "-I", "-B", "-X", "utf8", "-c", _CMD_BOOTSTRAP, *args]
+    if check is not None:
+        check()
+    return subprocess.Popen(
+        launch, cwd=str(workdir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=False, env=env, close_fds=True, start_new_session=os.name != "nt", startupinfo=startupinfo,
+        creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0,
+        # cmd 的 chcp 需要真实控制台, 创建隐藏控制台以隔离代码页并保持 UTF-8
+    )
+
+
+@dataclass(frozen=True)
+class ShellResult:
+    """命令退出并完成进程与管道收尾后的结构化结果"""
+
+    status: Literal["completed", "failed", "timed_out", "cancelled"]
+    """正常退出、执行失败、达到超时或响应取消"""
+    exit_code: int | None
+    """本机退出码, 进程启动或管理失败时可为空"""
+    stdout: str = ""
+    """标准输出的有界 UTF-8 尾部"""
+    stderr: str = ""
+    """标准错误的有界 UTF-8 尾部"""
+    error: str = ""
+    """异常退出时供调用者使用的说明"""
+
+    def foreground_text(self) -> str:
+        """按原有前台 Shell 工具协议渲染结果"""
+        if self.error:
+            return self.error
+        if self.exit_code == 0:
+            return self.stdout or "(无输出)"
+        return f"退出码 {self.exit_code}:\n{self.stderr or self.stdout}"
+
+
+def _wait_shell(
+    process: subprocess.Popen[bytes], timeout: int, cancelled: threading.Event | None = None,
+    *, publish_output: Callable[[Callable[[], tuple[str, str]]], None] | None = None,
+    started_at: float | None = None,
+) -> ShellResult:
+    """
+    排空已启动进程的输出, 处理超时和取消后回收进程
+
+    参数:
+    - process: 已完成审批和启动的专属子进程
+    - timeout: 已批准的执行时限秒数
+    - cancelled: 可从另一个线程设置的取消通知
+    - publish_output: 接收线程安全的标准输出与错误尾部快照读取器
+    - started_at: 命令创建时的单调时钟, 跨线程交接时沿用该起点
+    """
+    assert process.stdout is not None and process.stderr is not None
+    output_reader: _OutputTail | None = None
+    error_reader: _OutputTail | None = None
+    stop: Literal["cancelled", "timed_out"] | None = None
+    finished = False
+    try:
+        output_reader = _OutputTail(process.stdout)
+        error_reader = _OutputTail(process.stderr)
+        if publish_output is not None:
+            output_snapshot, error_snapshot = output_reader.snapshot, error_reader.snapshot
+            publish_output(lambda: (output_snapshot(), error_snapshot()))
+        deadline = (time.monotonic() if started_at is None else started_at) + timeout
+        while process.poll() is None or output_reader.thread.is_alive() or error_reader.thread.is_alive():
+            if cancelled is not None and cancelled.is_set():
+                stop = "cancelled"
+                break
+            if time.monotonic() >= deadline:
+                stop = "timed_out"
+                break
+            time.sleep(0.02)
+        finished = True
+    finally:
+        if not finished or stop is not None:
+            _stop_shell(process)
+        else:
+            process.wait()
+        stdout = output_reader.finish() if output_reader is not None else ""
+        stderr = error_reader.finish() if error_reader is not None else ""
+        if output_reader is None:
+            process.stdout.close()
+        if error_reader is None:
+            process.stderr.close()
+    if stop is not None:
+        reason = "执行已取消" if stop == "cancelled" else f"执行超时 ({timeout}s)"
+        return ShellResult(stop, process.returncode, stdout, stderr, reason)
+    return ShellResult("completed" if process.returncode == 0 else "failed", process.returncode, stdout, stderr)
+
+
 def _run_shell(args: list[str], workdir: Path, timeout: int, allow: frozenset[str] = frozenset(),
                *, cancelled: threading.Event | None = None) -> str:
     """
-    以 UTF-8 执行已经批准的固定参数, 同步和异步工具共用
+    同步执行已经批准的固定参数, 前台同步和异步工具共用
 
     参数:
     - args: 已批准的命令参数
@@ -188,70 +310,10 @@ def _run_shell(args: list[str], workdir: Path, timeout: int, allow: frozenset[st
     - timeout: 超时秒数
     - allow: 当前工具实例显式放行的环境变量名
     - cancelled: 异步取消通知, 默认 None 表示只按超时回收
-
-    返回:
-    - str: 有界输出或执行错误说明
     """
     try:
         if cancelled is not None and cancelled.is_set():
             return "执行已取消"
-        env = sanitized_child_env(allow=allow, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-        env = {key: value for key, value in env.items()
-               if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not key.startswith("BASH_FUNC_")}
-        if os.name != "nt":
-            locale = "C.UTF-8" if sys.platform.startswith("linux") else "en_US.UTF-8"
-            env.update(LANG=locale, LC_ALL=locale)
-        startupinfo = None
-        if os.name == "nt":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-        launch: list[str] | str = args
-        if os.name == "nt" and Path(args[0]).name.lower() == "cmd.exe":
-            launch = [sys.executable, "-I", "-B", "-X", "utf8", "-c", _CMD_BOOTSTRAP, *args]
-        process: subprocess.Popen[bytes] = subprocess.Popen(
-            launch,
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=False,
-            env=env, close_fds=True, start_new_session=os.name != "nt",
-            startupinfo=startupinfo,
-            creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0,
-            # cmd 的 chcp 需要真实控制台, 创建隐藏控制台以隔离代码页并保持 UTF-8
-        )
-        assert process.stdout is not None and process.stderr is not None
-        output_reader: _OutputTail | None = None
-        error_reader: _OutputTail | None = None
-        reason = ""
-        finished = False
-        try:
-            output_reader = _OutputTail(process.stdout)
-            error_reader = _OutputTail(process.stderr)
-            deadline = time.monotonic() + timeout
-            while process.poll() is None or output_reader.thread.is_alive() or error_reader.thread.is_alive():
-                if cancelled is not None and cancelled.is_set():
-                    reason = "执行已取消"
-                    break
-                if time.monotonic() >= deadline:
-                    reason = f"执行超时 ({timeout}s)"
-                    break
-                time.sleep(0.02)
-            finished = True
-        finally:
-            if not finished or reason:
-                _stop_shell(process)
-            else:
-                process.wait()
-            output = output_reader.finish() if output_reader is not None else ""
-            error = error_reader.finish() if error_reader is not None else ""
-            if output_reader is None:
-                process.stdout.close()
-            if error_reader is None:
-                process.stderr.close()
-        if reason:
-            return reason
-        if process.returncode == 0:
-            return output or "(无输出)"
-        return f"退出码 {process.returncode}:\n{error or output}"
+        return _wait_shell(_start_shell(args, workdir, allow), timeout, cancelled).foreground_text()
     except OSError as error:
         return f"错误: 执行失败: {error}"

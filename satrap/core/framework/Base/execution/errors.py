@@ -4,7 +4,7 @@
 普通与可恢复执行使用相同的失败契约, 任务状态由执行记录层另行保存
 """
 
-from satrap.core.type import LLMErrorInfo
+from satrap.core.type.model import LLMErrorInfo
 
 
 class AgentExecutionError(RuntimeError):
@@ -25,5 +25,14 @@ class ModelCallError(AgentExecutionError):
         super().__init__(error if isinstance(error, str) else error.text)
 
 
-class ModelProtocolError(AgentExecutionError):
+class ModelProtocolError(ModelCallError):
     """模型响应违反当前执行阶段的协议"""
+
+    def __init__(self, message: str) -> None:
+        """
+        将模型协议错误转换为宿主可展示的稳定错误类型
+
+        参数:
+        - message: 已脱敏的错误说明
+        """
+        super().__init__(LLMErrorInfo("model_protocol_error", message))

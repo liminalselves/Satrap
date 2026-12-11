@@ -57,20 +57,26 @@ export function InstallPluginModal({ onClose, onInstalled }: { onClose: () => vo
       return;
     }
     setBusy(true);
+    const oldToken = token.current;
+    token.current = '';
+    setPreview(undefined);
     setFilename(file.name);
     try {
-      if (token.current) await controlApi.discardPluginPreview(token.current);
-      token.current = '';
-      setPreview(undefined);
+      // 旧预览凭据可能已过期, 丢弃失败不应阻断上传新压缩包
+      if (oldToken) await controlApi.discardPluginPreview(oldToken).catch(() => {});
       const result = await controlApi.previewPluginInstall(file);
       if (!active.current) {
-        await controlApi.discardPluginPreview(result.token);
+        await controlApi.discardPluginPreview(result.token).catch(() => {});
         return;
       }
       token.current = result.token;
       setPreview(result);
-    } catch (err) { if (active.current) setError(pluginError(err)); }
-    finally { if (active.current) setBusy(false); }
+    } catch (err) {
+      if (active.current) {
+        setFilename('');
+        setError(pluginError(err));
+      }
+    } finally { if (active.current) setBusy(false); }
   };
 
   const install = async () => {

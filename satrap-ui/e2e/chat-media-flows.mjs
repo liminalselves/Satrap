@@ -78,7 +78,9 @@ async function chat_history_media(runtime) {
       const openMs = performance.now() - started;
       const items = page.locator('.chat-message-item');
       const scroll = items.first().locator('xpath=ancestor::div[contains(@class,"overflow-y-auto")][1]');
-      const settle = () => page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 450)));
+      const settle = () => page.evaluate(() => new Promise((resolve) => {
+        setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(resolve)), 450);
+      }));
       await settle();
       assert.equal(mediaReads, 0, '长历史不能自动请求全部媒体');
       assert.equal(await items.count(), count);
@@ -156,11 +158,13 @@ async function chat_history_media(runtime) {
         const untouched = structuredClone(fixture.turns[249]);
         await page.goto(origin + '/conversations?platform=chat&conversation=benchmark-active');
         await page.getByRole('button', { name: 'Chat 展示历史', exact: true }).click();
+        const historyReader = page.getByRole('region', { name: '对话详情', exact: true });
+        await historyReader.getByRole('button', { name: '编辑第 1 项', exact: true }).waitFor();
         for (let index = 1; index <= 5; index++) {
-          await page.getByRole('button', { name: '下一页消息', exact: true }).click();
-          await page.getByRole('button', { name: `编辑第 ${index * 50 + 1} 项`, exact: true }).waitFor();
+          await historyReader.getByRole('button', { name: '下一页', exact: true }).click();
+          await historyReader.getByRole('button', { name: `编辑第 ${index * 50 + 1} 项`, exact: true }).waitFor();
         }
-        await page.getByRole('button', { name: '编辑第 251 项', exact: true }).click();
+        await historyReader.getByRole('button', { name: '编辑第 251 项', exact: true }).click();
         const dialog = page.getByRole('dialog');
         assert.equal(await dialog.getByLabel('助手回复', { exact: true }).inputValue(), fixture.turns[250].answer);
         await dialog.getByLabel('助手回复', { exact: true }).fill('长历史第251轮编辑结果');
@@ -227,7 +231,7 @@ async function chat_media(runtime) {
       const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
       recorder.start();
       canvas.getContext('2d').fillRect(0, 0, 64, 64);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       recorder.stop();
       await stopped;
       stream.getTracks().forEach((track) => track.stop());
@@ -262,6 +266,7 @@ async function chat_media(runtime) {
         '/api/chat/models': { models: ['benchmark-model'] },
         '/api/chat/models/detail': { ok: true, models: { 'benchmark-model': { supports_visual_input: true } } },
         '/api/chat/plugins': { plugins: [] },
+        '/api/chat/plugins/frontend': { ok: true, slot: url.searchParams.get('slot') || 'chat-bar', items: [] },
         '/api/projects': { projects: [] },
       };
       if (url.pathname === '/api/chat/media') {
@@ -309,7 +314,7 @@ async function chat_media(runtime) {
     await page.locator('video').waitFor();
     await page.waitForFunction(() => document.querySelector('video')?.readyState >= 1);
     assert.equal(await page.locator('video').evaluate((element) => element.controls && element.paused), true);
-    await page.locator('video').evaluate((element) => element.play());
+    await page.locator('video').evaluate((element) => { element.loop = true; return element.play(); });
     await page.getByRole('button', { name: '收起', exact: true }).click();
     mediaRemoved = true;
     await page.getByRole('button', { name: '预览', exact: true }).last().click();
@@ -400,6 +405,7 @@ async function chat_fork_projects(runtime) {
         '/api/chat/models': { models: ['benchmark-model'] },
         '/api/chat/models/detail': { ok: true, models: { 'benchmark-model': { name: 'benchmark-model', model: 'benchmark-model' } } },
         '/api/chat/plugins': { plugins: [] },
+        '/api/chat/plugins/frontend': { ok: true, slot: url.searchParams.get('slot') || 'chat-bar', items: [] },
         '/api/chat/history': { items: [cold], total: 1, page: 1, page_size: 50, mode: 'hot', storage_size_bytes: 0 },
         '/api/chat/runs': { ok: true, runs: [], next_cursor: null },
         '/api/projects': { projects: [
@@ -578,6 +584,7 @@ async function chat_sidebar_state(runtime) {
       '/api/chat/health': { ok: true, conversations: fixture.conversations.length },
       '/api/chat/models': { models: ['benchmark-model'] }, '/api/chat/models/detail': { ok: true, models: { 'benchmark-model': { name: 'benchmark-model', model: 'benchmark-model' } } },
       '/api/chat/plugins': { plugins: [] }, '/api/chat/runs': { runs: [] },
+      '/api/chat/plugins/frontend': { ok: true, slot: url.searchParams.get('slot') || 'chat-bar', items: [] },
       '/api/chat/turns': { turns: fixture.turns },
         '/api/chat/turns/page': turnPageResponse(route.request().url(), fixture.turns), '/api/projects': { projects },
     };
@@ -589,23 +596,33 @@ async function chat_sidebar_state(runtime) {
   const selector = page.getByLabel('筛选对话项目');
   const afterRender = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const row = (title) => page.locator('div.text-sm.truncate').filter({ hasText: new RegExp(`^${title}$`) }).locator('..').locator('..');
+  const clickMove = async (title) => {
+    const target = row(title);
+    await target.hover();
+    await target.getByTitle('移入/移出项目', { exact: true }).click();
+  };
+  const deleteProject = async (workspace) => {
+    const target = page.getByTitle(workspace, { exact: true }).locator('..');
+    await target.hover();
+    await target.getByTitle('删除项目 (仅解绑会话, 磁盘文件不动)', { exact: true }).click();
+  };
   const moved = () => row('甲会话');
   const moveToB = async () => {
-    await moved().getByTitle('移入/移出项目', { exact: true }).click();
+    await clickMove('甲会话');
     await page.getByRole('dialog', { name: '移动会话到项目', exact: true }).getByRole('button', { name: /项目乙/ }).click();
   };
   try {
     await page.goto(origin + '/chat');
     await openConversation(page, '甲会话');
     const moveRefreshEntered = new Promise((resolve) => { enterMoveRefresh = resolve; });
-    await row('乙会话').getByTitle('移入/移出项目', { exact: true }).click();
+    await clickMove('乙会话');
     await page.getByRole('dialog', { name: '移动会话到项目', exact: true }).getByRole('button', { name: /项目甲/ }).click();
     await waitForRequestEntry(moveRefreshEntered); await afterRender();
     assert.equal(await row('乙会话').count(), 1, '非活跃会话在移动后的刷新在途时仍保留入口');
     releaseMoveRefresh();
     await page.getByRole('alert').filter({ hasText: '非活跃移动刷新失败' }).waitFor();
     assert.equal(await row('乙会话').count(), 1, '移动成功但刷新失败时保留非活跃会话入口');
-    await row('乙会话').getByTitle('移入/移出项目', { exact: true }).click();
+    await clickMove('乙会话');
     await page.getByRole('dialog', { name: '移动会话到项目', exact: true }).getByRole('button', { name: /项目乙/ }).click();
     await page.getByRole('alert').filter({ hasText: '非活跃移动刷新失败' }).waitFor({ state: 'hidden' });
     delayPage = true;
@@ -637,7 +654,7 @@ async function chat_sidebar_state(runtime) {
     await page.getByRole('alert').filter({ hasText: '当前刷新失败' }).waitFor();
     await moveToB();
     await page.getByRole('alert').filter({ hasText: '当前刷新失败' }).waitFor({ state: 'hidden' });
-    await page.getByTitle('b-workspace', { exact: true }).locator('..').getByTitle('删除项目 (仅解绑会话, 磁盘文件不动)', { exact: true }).click();
+    await deleteProject('b-workspace');
     await finishConfirmation(page);
     await page.waitForFunction(() => document.querySelector('[aria-label="筛选对话项目"]')?.getAttribute('data-value') === '');
     await page.locator('div.text-sm.truncate').filter({ hasText: /^乙会话$/ }).waitFor();
@@ -645,7 +662,7 @@ async function chat_sidebar_state(runtime) {
     await page.getByRole('button', { name: '加载更多对话', exact: true }).click();
     await row('第二页会话').waitFor();
     const movePaged = async (title) => {
-      await row(title).getByTitle('移入/移出项目', { exact: true }).click();
+      await clickMove(title);
       await page.getByRole('dialog', { name: '移动会话到项目', exact: true }).getByRole('button', { name: /项目甲/ }).click();
     };
     failSecondPage = true;
@@ -673,7 +690,7 @@ async function chat_sidebar_state(runtime) {
     assert.equal(await row('待移除会话').count(), 0, '刷新后移除服务端已删除的会话');
     assert.equal(await page.getByRole('button', { name: '加载更多对话', exact: true }).count(), 0);
     const projectPagesRefreshed = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/chat/conversations/page' && new URL(response.url()).searchParams.get('cursor') === '150');
-    await page.getByTitle('a-workspace', { exact: true }).locator('..').getByTitle('删除项目 (仅解绑会话, 磁盘文件不动)', { exact: true }).click();
+    await deleteProject('a-workspace');
     await finishConfirmation(page);
     await projectPagesRefreshed; await afterRender();
     assert.equal(await row('第二页会话').count(), 1);

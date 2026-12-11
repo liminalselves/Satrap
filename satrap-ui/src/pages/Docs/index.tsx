@@ -43,9 +43,11 @@ export function Docs() {
         description="使用说明, 随当前版本一起发布"
       />
       <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
-        <aside className="lg:sticky lg:top-0 lg:max-h-[calc(100vh-7rem)] lg:self-start lg:overflow-y-auto">
-          <Card padding="sm">
-            <DocOutline pages={docPages} current={page} />
+        <aside className="lg:sticky lg:top-0 lg:self-start">
+          <Card padding="sm" className="lg:flex lg:max-h-[calc(100vh-7rem)] lg:flex-col lg:overflow-hidden">
+            <div className="scroll fade-edges fade-edges-sm min-h-0 flex-1">
+              <DocOutline pages={docPages} current={page} />
+            </div>
           </Card>
         </aside>
         <Card padding="lg" className="min-w-0">

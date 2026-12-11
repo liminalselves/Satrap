@@ -1,33 +1,69 @@
 """异步模型调用入口"""
+from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 import inspect
-
-from openai import AsyncOpenAI, APIError
+import sys
 from typing import (
-    List,
-    Dict,
+    TYPE_CHECKING,
     Any,
+    AsyncIterator,
+    Dict,
+    List,
+    Literal,
     Optional,
     Union,
-    Literal,
-    AsyncIterator,
     cast,
 )
 
-from satrap.core.type import LLMCallResponse, LLMCallStreamEvent, safe_getattr_str
+if TYPE_CHECKING:
+    from openai import APIError, AsyncOpenAI
+
+from satrap.core.type.model import LLMCallResponse, LLMCallStreamEvent
+from satrap.core.utils.attributes import safe_getattr_str
+
+from .base import _LLMBase, _default_ssl_context
+from .errors import is_openai_api_error
 from .utils import (
     _stream_usage_option_unsupported,
     prepare_structured_messages,
 )
-from .base import _LLMBase
 
 from satrap.core.log import logger
 
+_OPENAI_EXPORTS = frozenset({"AsyncOpenAI", "APIError"})
 
-class AsyncLLM(_LLMBase[AsyncOpenAI]):
+
+def __getattr__(name: str) -> Any:
+    """按需导出 OpenAI SDK 异步类型, 兼容 monkeypatch 与类型延迟加载。"""
+    if name in _OPENAI_EXPORTS:
+        value = getattr(import_module("openai"), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """返回完整导出成员。"""
+    return sorted({*globals(), *_OPENAI_EXPORTS})
+
+
+class AsyncLLM(_LLMBase["AsyncOpenAI"]):
     def _create_client(self, api_key: str, timeout: float) -> AsyncOpenAI:
-        return AsyncOpenAI(api_key=api_key, base_url=self.base_url, timeout=timeout)
+        client_cls = globals().get("AsyncOpenAI") or __getattr__("AsyncOpenAI")
+        openai_mod = sys.modules.get("openai")
+        if openai_mod is not None and client_cls is openai_mod.AsyncOpenAI:
+            return cast(
+                "AsyncOpenAI",
+                client_cls(
+                    api_key=api_key,
+                    base_url=self.base_url,
+                    timeout=timeout,
+                    http_client=openai_mod.DefaultAsyncHttpxClient(verify=_default_ssl_context()),
+                ),
+            )
+        return cast("AsyncOpenAI", client_cls(api_key=api_key, base_url=self.base_url, timeout=timeout))
 
     async def _complete(self, **request: Any) -> Any:
         """
@@ -83,10 +119,6 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
             )  # 发起网络请求并等待结果
 
             return self._parse_text_response(response, model)
-
-        except APIError as e:
-            self._report_error(e)
-            return False if self.return_false else ""
 
         except Exception as e:
             self._report_error(e)
@@ -148,10 +180,6 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
                     if content:
                         yield content
 
-        except APIError as e:
-            self._report_error(e)
-            yield False if self.return_false else ""
-
         except Exception as e:
             self._report_error(e)
             yield False if self.return_false else ""
@@ -205,10 +233,6 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
             )  # 使用注入了格式提示的消息列表发起请求
 
             return self._parse_text_response(response, model)
-
-        except APIError as e:
-            self._report_error(e)
-            return False if self.return_false else ""
 
         except Exception as e:
             self._report_error(e)
@@ -274,10 +298,6 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
 
             parsed = self._parse_response(response, model)
             return False if parsed.error_info is not None and self.return_false else parsed
-
-        except APIError as e:
-            info = self._report_error(e)
-            return False if self.return_false else LLMCallResponse(type="error", content=info.text, error_info=info)
 
         except Exception as e:
             info = self._report_error(e)
@@ -366,11 +386,12 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
                             except Exception as error:
                                 logger.warning(f"[AsyncLLM] 关闭响应流失败: {type(error).__name__}")
                     break
-                except APIError as error:
+                except Exception as error:
                     if (
-                        not received_chunk
+                        is_openai_api_error(error)
+                        and not received_chunk
                         and "stream_options" in request_params
-                        and _stream_usage_option_unsupported(error)
+                        and _stream_usage_option_unsupported(cast("APIError", error))
                     ):
                         request_params.pop("stream_options", None)
                         logger.warning(
@@ -389,12 +410,6 @@ class AsyncLLM(_LLMBase[AsyncOpenAI]):
                 response=response,
                 finish_reason=accumulator.finish_reason,
             )
-
-        except APIError as e:
-            info = self._report_error(e)
-            response = False if self.return_false else LLMCallResponse(type="error", content=info.text, error_info=info)
-            yield LLMCallStreamEvent(kind="error", error=info.text, error_info=info, response=response)
-            yield LLMCallStreamEvent(kind="done", response=response, finish_reason="error")
 
         except Exception as e:
             info = self._report_error(e)
